@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Galaxy Forge — Three.js Showcase</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; touch-action: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,0.82);
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        font-weight: 200; letter-spacing: 0.22em; }
+  .back { top: 22px; left: 24px; }
+  .back a { pointer-events: auto; color: rgba(255,255,255,0.7); text-decoration: none;
+            font-size: 12px; text-transform: uppercase; transition: color .3s; }
+  .back a:hover { color: #fff; }
+  .title { bottom: 28px; left: 28px; }
+  .title h1 { margin: 0 0 8px; font-size: clamp(22px, 4vw, 40px); font-weight: 100;
+              text-transform: uppercase; text-shadow: 0 0 24px rgba(140,160,255,0.35); }
+  .title p { margin: 0; font-size: 11px; opacity: 0.6; letter-spacing: 0.18em; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div class="ui back"><a href="../index.html">← Gallery</a></div>
+<div class="ui title">
+  <h1>Galaxy Forge</h1>
+  <p>Drag to orbit · Scroll to zoom · Click to send a shockwave</p>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const SMALL = innerWidth < 700;
+const N = SMALL ? 125000 : 250000;
+const STARS = SMALL ? 4000 : 9000;
+const R = 40;
+const ARMS = 4;
+const PR = Math.min(devicePixelRatio, 2);
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(PR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 4000);
+const camStart = new THREE.Vector3(0, 160, 260);
+const camEnd = new THREE.Vector3(0, 28, 64);
+camera.position.copy(camStart);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.35;
+controls.minDistance = 8;
+controls.maxDistance = 300;
+controls.enablePan = false;
+let introActive = true;
+controls.addEventListener('start', () => { introActive = false; });
+
+// ---------- galaxy particles ----------
+const gauss = () => {
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+};
+
+const params = new Float32Array(N * 3);   // radius, angle, height
+const colors = new Float32Array(N * 3);
+const sizes = new Float32Array(N);
+const seeds = new Float32Array(N);
+const posDummy = new Float32Array(N * 3); // required by three for draw count; real position built in shader
+
+const cCore = new THREE.Color(1.0, 0.86, 0.66);
+const cWarm = new THREE.Color(1.0, 0.52, 0.22);
+const cBlue = new THREE.Color(0.32, 0.52, 1.0);
+const cMag = new THREE.Color(0.78, 0.30, 1.0);
+const cHII = new THREE.Color(1.0, 0.36, 0.62);
+const tmp = new THREE.Color();
+const armC = new THREE.Color();
+const smooth = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+
+for (let i = 0; i < N; i++) {
+  let r, ang, h, size = 0.6 + Math.random() * 0.9, bright = 1.0;
+  const k = i / N;
+  if (k < 0.16) { // bulge
+    const x = gauss() * R * 0.07, z = gauss() * R * 0.07, y = gauss() * R * 0.045;
+    r = Math.hypot(x, z); ang = Math.atan2(z, x); h = y;
+    bright = 1.2;
+  } else if (k < 0.32) { // diffuse disk haze
+    r = R * Math.pow(Math.random(), 0.75);
+    ang = Math.random() * Math.PI * 2;
+    h = gauss() * (0.4 + 1.2 * (1 - r / R));
+    bright = 0.45; size *= 0.8;
+  } else { // spiral arms
+    const arm = i % ARMS;
+    r = R * (0.06 + 0.94 * Math.pow(Math.random(), 1.25));
+    ang = arm / ARMS * Math.PI * 2 + (r / R) * 5.2 + gauss() * (0.16 + 0.1 * (1 - r / R));
+    r += gauss() * 1.1;
+    r = Math.abs(r);
+    h = gauss() * (0.25 + 0.7 * (1 - r / R));
+  }
+  const f = r / R;
+  armC.copy(cBlue).lerp(cMag, Math.min(1, Math.max(0, 0.5 + 0.5 * Math.sin(ang * 1.5 + f * 9.0) + gauss() * 0.15)));
+  tmp.copy(cCore).lerp(cWarm, smooth(0.0, 0.14, f)).lerp(armC, smooth(0.08, 0.5, f));
+  if (k >= 0.32 && Math.random() < 0.025 && f > 0.15) { tmp.copy(cHII); size *= 2.4; bright = 1.6; }
+  const b = bright * (0.7 + Math.random() * 0.6);
+  colors[i * 3] = tmp.r * b; colors[i * 3 + 1] = tmp.g * b; colors[i * 3 + 2] = tmp.b * b;
+  params[i * 3] = r; params[i * 3 + 1] = ang; params[i * 3 + 2] = h;
+  sizes[i] = size;
+  seeds[i] = Math.random();
+}
+
+const gGeo = new THREE.BufferGeometry();
+gGeo.setAttribute('position', new THREE.BufferAttribute(posDummy, 3));
+gGeo.setAttribute('aParams', new THREE.BufferAttribute(params, 3));
+gGeo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+gGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+gGeo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+
+const waves = [0, 1, 2].map(() => new THREE.Vector4(0, 0, -1000, 0));
+const gMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 },
+    uSize: { value: SMALL ? 150 : 120 },
+    uPixelRatio: { value: PR },
+    uIntensity: { value: SMALL ? 0.55 : 0.4 },
+    uWaves: { value: waves },
+  },
+  vertexShader: /* glsl */`
+    uniform float uTime;
+    uniform float uSize;
+    uniform float uPixelRatio;
+    uniform vec4 uWaves[3];
+    attribute vec3 aParams;
+    attribute vec3 aColor;
+    attribute float aSize;
+    attribute float aSeed;
+    varying vec3 vColor;
+    varying float vBoost;
+    void main() {
+      float r = aParams.x;
+      // differential rotation: core spins faster, arms nearly rigid so the spiral survives
+      float omega = 0.04 + 0.10 * exp(-r * 0.15);
+      float ang = aParams.y + uTime * omega;
+      vec3 p = vec3(cos(ang) * r, aParams.z, sin(ang) * r);
+
+      float disp = 0.0;
+      for (int i = 0; i < 3; i++) {
+        vec4 w = uWaves[i];
+        float age = uTime - w.z;
+        if (age > 0.0 && age < 8.0) {
+          vec2 dv = p.xz - w.xy;
+          float d = length(dv);
+          float ring = age * 14.0;
+          float fall = w.w * exp(-age * 0.45);
+          float f = exp(-pow((d - ring) * 0.35, 2.0)) * fall;
+          p.xz += (dv / max(d, 0.001)) * f * 1.6;
+          p.y += f * 2.2 * sin(aSeed * 6.2831 + d * 0.3);
+          disp += f;
+        }
+      }
+      vBoost = disp;
+
+      float tw = 0.75 + 0.25 * sin(uTime * (1.5 + aSeed * 3.0) + aSeed * 100.0);
+      vColor = aColor * tw;
+
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = min(uSize * aSize * uPixelRatio * (1.0 + disp * 1.2) / -mv.z, 48.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uIntensity;
+    varying vec3 vColor;
+    varying float vBoost;
+    void main() {
+      float d = length(gl_PointCoord - vec2(0.5));
+      if (d > 0.5) discard;
+      float a = pow(1.0 - d * 2.0, 2.2);
+      vec3 col = vColor * (1.0 + vBoost * 2.5) + vec3(0.6, 0.75, 1.0) * vBoost * 0.6;
+      gl_FragColor = vec4(col * uIntensity, a);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+});
+const galaxyPoints = new THREE.Points(gGeo, gMat);
+galaxyPoints.frustumCulled = false;
+
+const galaxy = new THREE.Group();
+galaxy.rotation.set(0.12, 0, -0.08);
+galaxy.add(galaxyPoints);
+scene.add(galaxy);
+
+// ---------- glowing core (procedural canvas gradient) ----------
+function glowTexture(stops) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  stops.forEach(([o, col]) => grad.addColorStop(o, col));
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 256, 256);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const coreMat = new THREE.SpriteMaterial({
+  map: glowTexture([[0, 'rgba(255,250,235,1)'], [0.15, 'rgba(255,215,160,0.9)'], [0.4, 'rgba(255,140,60,0.25)'], [1, 'rgba(0,0,0,0)']]),
+  blending: THREE.AdditiveBlending, depthWrite: false, transparent: true,
+});
+const core = new THREE.Sprite(coreMat);
+const CORE_SCALE = 10;
+core.scale.setScalar(CORE_SCALE);
+galaxy.add(core);
+const haloMat = new THREE.SpriteMaterial({
+  map: glowTexture([[0, 'rgba(255,190,140,0.35)'], [0.35, 'rgba(160,110,255,0.10)'], [1, 'rgba(0,0,0,0)']]),
+  blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.8,
+});
+const halo = new THREE.Sprite(haloMat);
+halo.scale.setScalar(R * 1.4);
+galaxy.add(halo);
+
+// ---------- background starfield ----------
+const sPos = new Float32Array(STARS * 3);
+const sCol = new Float32Array(STARS * 3);
+const sSeed = new Float32Array(STARS);
+for (let i = 0; i < STARS; i++) {
+  const v = new THREE.Vector3(gauss(), gauss(), gauss()).normalize().multiplyScalar(600 + Math.random() * 500);
+  sPos.set([v.x, v.y, v.z], i * 3);
+  tmp.setHSL(0.55 + Math.random() * 0.15 - (Math.random() < 0.3 ? 0.5 : 0), 0.5, 0.75 + Math.random() * 0.25);
+  sCol.set([tmp.r, tmp.g, tmp.b], i * 3);
+  sSeed[i] = Math.random();
+}
+const sGeo = new THREE.BufferGeometry();
+sGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+sGeo.setAttribute('aColor', new THREE.BufferAttribute(sCol, 3));
+sGeo.setAttribute('aSeed', new THREE.BufferAttribute(sSeed, 1));
+const sMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uPixelRatio: { value: PR } },
+  vertexShader: /* glsl */`
+    uniform float uTime;
+    uniform float uPixelRatio;
+    attribute vec3 aColor;
+    attribute float aSeed;
+    varying vec3 vColor;
+    void main() {
+      float tw = 0.55 + 0.45 * sin(uTime * (0.8 + aSeed * 2.5) + aSeed * 60.0);
+      vColor = aColor * tw * (0.25 + aSeed * aSeed * 0.9);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = (1.0 + aSeed * aSeed * 2.5) * uPixelRatio;
+    }
+  `,
+  fragmentShader: /* glsl */`
+    varying vec3 vColor;
+    void main() {
+      float d = length(gl_PointCoord - vec2(0.5));
+      if (d > 0.5) discard;
+      gl_FragColor = vec4(vColor, 1.0 - d * 2.0);
+    }
+  `,
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+});
+const stars = new THREE.Points(sGeo, sMat);
+stars.renderOrder = -1;
+scene.add(stars);
+
+// ---------- nebula sky sphere ----------
+const nMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 } },
+  vertexShader: /* glsl */`
+    varying vec3 vDir;
+    void main() {
+      vDir = normalize(position);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uTime;
+    varying vec3 vDir;
+    float hash(vec3 p) {
+      p = fract(p * 0.3183099 + 0.1);
+      p *= 17.0;
+      return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+    }
+    float noise(vec3 x) {
+      vec3 i = floor(x);
+      vec3 f = fract(x);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(mix(hash(i + vec3(0.0, 0.0, 0.0)), hash(i + vec3(1.0, 0.0, 0.0)), f.x),
+                     mix(hash(i + vec3(0.0, 1.0, 0.0)), hash(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+                 mix(mix(hash(i + vec3(0.0, 0.0, 1.0)), hash(i + vec3(1.0, 0.0, 1.0)), f.x),
+                     mix(hash(i + vec3(0.0, 1.0, 1.0)), hash(i + vec3(1.0, 1.0, 1.0)), f.x), f.y), f.z);
+    }
+    float fbm(vec3 p) {
+      float v = 0.0;
+      float a = 0.5;
+      for (int i = 0; i < 5; i++) {
+        v += a * noise(p);
+        p = p * 2.03 + vec3(1.7, 9.2, 3.1);
+        a *= 0.5;
+      }
+      return v;
+    }
+    void main() {
+      vec3 d = normalize(vDir);
+      vec3 q = d * 2.2 + vec3(0.0, uTime * 0.004, 0.0);
+      float n = fbm(q + fbm(q * 1.7) * 1.4);
+      float m = fbm(d * 4.0 + vec3(5.0));
+      float cloud = smoothstep(0.42, 0.85, n);
+      vec3 col = mix(vec3(0.16, 0.04, 0.26), vec3(0.03, 0.10, 0.28), m);
+      col = mix(col, vec3(0.30, 0.08, 0.18), smoothstep(0.55, 0.8, m) * 0.6);
+      gl_FragColor = vec4(col * cloud * 0.22, 1.0);
+    }
+  `,
+  side: THREE.BackSide, depthWrite: false,
+});
+const nebula = new THREE.Mesh(new THREE.SphereGeometry(1500, 48, 32), nMat);
+nebula.renderOrder = -2;
+scene.add(nebula);
+
+// ---------- post-processing ----------
+const composer = new EffectComposer(renderer);
+composer.setPixelRatio(PR);
+composer.setSize(innerWidth, innerHeight);
+composer.addPass(new RenderPass(scene, camera));
+const BLOOM = 0.6;
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), BLOOM, 0.65, 0.12);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------- shockwave on click / tap (not on drag) ----------
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const plane = new THREE.Plane();
+const hit = new THREE.Vector3();
+const clock = new THREE.Clock();
+let waveIdx = 0, flash = 0;
+let down = null;
+renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 8) { down = null; return; }
+  down = null;
+  ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  galaxy.updateMatrixWorld();
+  // galactic plane in world space
+  plane.normal.set(0, 1, 0).applyQuaternion(galaxy.quaternion);
+  plane.constant = 0;
+  let x = 0, z = 0;
+  if (raycaster.ray.intersectPlane(plane, hit)) {
+    galaxy.worldToLocal(hit);
+    if (Math.hypot(hit.x, hit.z) < R * 1.5) { x = hit.x; z = hit.z; }
+  }
+  waves[waveIdx].set(x, z, clock.getElapsedTime(), 1);
+  waveIdx = (waveIdx + 1) % waves.length;
+  flash = 1;
+});
+
+// ---------- resize ----------
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- loop ----------
+const INTRO = 5.5;
+const ease = (t) => 1 - Math.pow(1 - t, 3);
+let lastT = 0;
+renderer.setAnimationLoop(() => {
+  // getElapsedTime() resets getDelta(), so derive dt ourselves
+  const t = clock.getElapsedTime();
+  const dt = Math.min(t - lastT, 0.1);
+  lastT = t;
+  gMat.uniforms.uTime.value = t;
+  sMat.uniforms.uTime.value = t;
+  nMat.uniforms.uTime.value = t;
+
+  if (introActive) {
+    const k = Math.min(t / INTRO, 1);
+    camera.position.lerpVectors(camStart, camEnd, ease(k));
+    if (k >= 1) introActive = false;
+  }
+
+  flash = Math.max(0, flash - dt * 1.4);
+  core.scale.setScalar(CORE_SCALE * (1 + flash * 0.7 + 0.03 * Math.sin(t * 2.0)));
+  bloom.strength = BLOOM + flash * 0.9;
+  stars.rotation.y = t * 0.003;
+
+  controls.update();
+  composer.render();
+});
+</script>
+</body>
+</html>
