@@ -1,0 +1,1011 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Savanna Sunset — Three Wonders</title>
+<meta name="demo:title" content="Savanna Sunset">
+<meta name="demo:description" content="Elephants, giraffes and zebra cross the golden grassland as the sun sinks behind the acacias.">
+<meta name="demo:tags" content="Procedural animation, Stylised rendering">
+<meta name="demo:engine" content="playcanvas">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; width: 100%; height: 100%; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; text-shadow: 0 1px 14px rgba(0,0,0,.35); }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .75; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5.6vw, 60px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .2em; opacity: .55; }
+  .info { right: 26px; bottom: 30px; text-align: right; display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
+  #aname { font-size: 15px; letter-spacing: .16em; opacity: 0; transition: opacity .6s; }
+  #tod { pointer-events: auto; cursor: pointer; font: inherit; font-size: 12px; letter-spacing: .2em; text-transform: uppercase; color: rgba(255,255,255,.88);
+    background: rgba(20,10,20,.22); border: 1px solid rgba(255,255,255,.28); border-radius: 999px; padding: 9px 18px; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  #tod:hover { background: rgba(255,255,255,.12); }
+  @media (max-width: 700px) { .title p { max-width: 70vw; line-height: 1.6; } .info { top: 16px; bottom: auto; right: 16px; } }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Savanna Sunset</h1><p>Drag to orbit · scroll or pinch to zoom · tap an animal to follow</p></div>
+<div class="ui info"><div id="aname"></div><button id="tod">Sunset · 해질녘</button></div>
+<canvas id="c"></canvas>
+<script type="module">
+import * as pc from 'https://cdn.jsdelivr.net/npm/playcanvas@2.24.4/build/playcanvas.mjs';
+
+const SMALL = innerWidth < 700;
+const canvas = document.getElementById('c');
+const app = new pc.Application(canvas, { graphicsDeviceOptions: { antialias: false, powerPreference: 'high-performance' } });
+const device = app.graphicsDevice;
+device.maxPixelRatio = Math.min(devicePixelRatio, SMALL ? 1.5 : 1.6);
+app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
+app.setCanvasResolution(pc.RESOLUTION_AUTO);
+addEventListener('resize', () => app.resizeCanvas());
+
+// ---------------- utils ----------------
+const TAU = Math.PI * 2, DEG = 180 / Math.PI;
+const V = (x, y, z) => new pc.Vec3(x, y, z);
+function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const R0 = rng(11);
+const lerp = (a, b, t) => a + (b - a) * t;
+const mix3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+function hash2(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y) { const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy; const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  return lerp(lerp(hash2(ix, iy), hash2(ix + 1, iy), ux), lerp(hash2(ix, iy + 1), hash2(ix + 1, iy + 1), ux), uy); }
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const scl3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const len3 = a => Math.hypot(a[0], a[1], a[2]);
+const norm3 = a => { const l = len3(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+// ---------------- terrain ----------------
+const WATER = { x: -3, z: 2, rx: 11, rz: 8, y: -0.32 }, FIRE = [19.6, -2];
+function waterD(x, z) { const dx = (x - WATER.x) / WATER.rx, dz = (z - WATER.z) / WATER.rz, a = Math.atan2(dz, dx);
+  return Math.hypot(dx, dz) / (1 + 0.1 * Math.sin(3 * a + 1) + 0.06 * Math.sin(5 * a + 2)); }
+function H(x, z) {
+  let h = 0.9 * Math.sin(x * 0.021 + 1.3) * Math.sin(z * 0.018 + 0.4) + 0.45 * Math.sin(x * 0.052 + z * 0.037) + 0.35 * (vnoise(x * 0.06, z * 0.06) - 0.5);
+  const r = Math.hypot(x, z);
+  h += sstep(150, 420, r) * (6 + 14 * vnoise(x * 0.012 + 5, z * 0.012));
+  const w = waterD(x, z);
+  const hb = Math.max(WATER.y + 0.6 * (w - 1), WATER.y - 0.7);
+  return lerp(h, hb, sstep(2.0, 1.25, w));
+}
+
+// ---------------- geometry builder (smooth lofts, optional skin weights) ----------------
+class Geo {
+  constructor() { this.P = []; this.C = []; this.U = []; this.BI = []; this.BW = []; this.I = []; this.groups = []; this.M = null; }
+  get n() { return this.P.length / 3; }
+  vert(p, c, u, v, w) {
+    if (this.M) { const q = this.M.transformPoint(V(p[0], p[1], p[2])); p = [q.x, q.y, q.z]; }
+    this.P.push(p[0], p[1], p[2]); this.C.push(clamp(c[0] * 255, 0, 255), clamp(c[1] * 255, 0, 255), clamp(c[2] * 255, 0, 255), 255); this.U.push(u, v);
+    const bi = [0, 0, 0, 0], bw = [0, 0, 0, 0];
+    if (w) { const e = Object.entries(w).filter(x => x[1] > 0.001).sort((a, b) => b[1] - a[1]).slice(0, 4); let s = 0; e.forEach(([k, x], i) => { bi[i] = +k; bw[i] = x; s += x; }); for (let i = 0; i < 4; i++) bw[i] /= s || 1; } else bw[0] = 1;
+    this.BI.push(...bi); this.BW.push(...bw); return this.n - 1;
+  }
+  // keys: {p:[x,y,z], r:number|[rx,ry], c?, c2?, w?}
+  loft(K, o = {}) {
+    const seg = o.seg ?? 16, sub = o.sub ?? 3, nk = K.length;
+    const R = k => typeof k.r === 'number' ? [k.r, k.r] : k.r;
+    const lw = (a, b, t) => { const r = {}; for (const k in a) r[k] = (r[k] || 0) + a[k] * (1 - t); for (const k in b) r[k] = (r[k] || 0) + b[k] * t; return r; };
+    const cr = (p0, p1, p2, p3, t) => { const t2 = t * t, t3 = t2 * t; return p1.map((_, i) => 0.5 * (2 * p1[i] + (-p0[i] + p2[i]) * t + (2 * p0[i] - 5 * p1[i] + 4 * p2[i] - p3[i]) * t2 + (-p0[i] + 3 * p1[i] - 3 * p2[i] + p3[i]) * t3)); };
+    const S = [];
+    const C = k => k.c ?? o.c ?? [1, 1, 1], C2 = k => k.c2 ?? o.c2 ?? null, Wt = k => k.w ?? o.w ?? null;
+    for (let k = 0; k < nk - 1; k++) for (let s = 0; s < sub; s++) {
+      const t = s / sub, a = K[k], b = K[k + 1], ra = R(a), rb = R(b), c2a = C2(a), c2b = C2(b);
+      S.push({ p: cr(K[Math.max(0, k - 1)].p, a.p, b.p, K[Math.min(nk - 1, k + 2)].p, t), r: [lerp(ra[0], rb[0], t), lerp(ra[1], rb[1], t)],
+        c: mix3(C(a), C(b), t), c2: c2a && c2b ? mix3(c2a, c2b, t) : null, w: Wt(a) && Wt(b) ? lw(Wt(a), Wt(b), t) : null });
+    }
+    const L = K[nk - 1]; S.push({ p: L.p, r: R(L), c: C(L), c2: C2(L), w: Wt(L) });
+    const T = S.map((_, i) => norm3(sub3(S[Math.min(S.length - 1, i + 1)].p, S[Math.max(0, i - 1)].p)));
+    let up = o.up; if (!up) up = Math.abs(T[0][1]) > 0.7 ? [0, 0, 1] : [0, 1, 0];
+    const capN = 4, tipIdx = [];
+    if (o.cap0 !== false) { const s0 = S[0], t0 = T[0], rr = (s0.r[0] + s0.r[1]) / 2 * (o.capL0 ?? o.capL ?? 0.9), add = [];
+      for (let k = capN; k >= 1; k--) { const th = k / capN * Math.PI / 2; add.push({ ...s0, cap: k / capN, p: add3(s0.p, scl3(t0, -Math.sin(th) * rr)), r: [s0.r[0] * Math.cos(th), s0.r[1] * Math.cos(th)] }); }
+      S.unshift(...add); T.unshift(...add.map(() => t0)); tipIdx.push(0); }
+    if (o.cap1 !== false) { const s1 = S[S.length - 1], t1 = T[T.length - 1], rr = (s1.r[0] + s1.r[1]) / 2 * (o.capL1 ?? o.capL ?? 0.9);
+      for (let k = 1; k <= capN; k++) { const th = k / capN * Math.PI / 2; S.push({ ...s1, cap: k / capN, p: add3(s1.p, scl3(t1, Math.sin(th) * rr)), r: [s1.r[0] * Math.cos(th), s1.r[1] * Math.cos(th)] }); T.push(t1); }
+      tipIdx.push(S.length - 1); }
+    const tile = o.tile ?? 1, avgR = S.reduce((a, s) => a + (s.r[0] + s.r[1]) / 2, 0) / S.length, vS = o.vS ?? (o.tile ? Math.max(1, Math.round(TAU * avgR / tile)) : 1);
+    let arc = (o.u0 ?? 0) * tile; const base = [];
+    for (let i = 0; i < S.length; i++) {
+      const s = S[i]; if (i && !s.cap && !S[i - 1].cap) arc += len3(sub3(s.p, S[i - 1].p));
+      let side = cross3(T[i], up); if (len3(side) < 1e-4) side = cross3(T[i], [1, 0, 0]); side = norm3(side); const vert = cross3(side, T[i]);
+      base.push(this.n);
+      for (let j = 0; j <= seg; j++) {
+        const a = j / seg * TAU + (o.rot ?? 0), ca = Math.cos(a), sa = Math.sin(a);
+        let off = add3(scl3(side, ca * s.r[0]), scl3(vert, sa * s.r[1]));
+        let p = add3(s.p, off);
+        if (o.disp) { const k = o.disp(p, sa, ca); p = add3(s.p, scl3(off, k)); }
+        let col = s.c2 ? mix3(s.c2, s.c, sstep(-0.75, 0.25, sa)) : s.c;
+        if (o.colFn) col = o.colFn(col, sa, ca, p, i / (S.length - 1));
+        this.vert(p, col, (arc + (s.cap ? sa * s.r[1] * Math.min(1, s.cap * 2) * (o.capU ?? 0) : 0)) / tile, j / seg * vS, s.w);
+      }
+      this.groups.push([base[i], base[i] + seg]);
+    }
+    for (const ti of tipIdx) { const g = []; for (let j = 0; j <= seg; j++) g.push(base[ti] + j); this.groups.push(g); }
+    for (let i = 0; i < S.length - 1; i++) for (let j = 0; j < seg; j++) {
+      const A = base[i] + j, B = A + 1, Cc = base[i + 1] + j + 1, D = base[i + 1] + j;
+      this.I.push(A, Cc, B, A, D, Cc);
+    }
+    return this;
+  }
+  ellip(c, r, col, w, o = {}) { // ellipsoid along dir (default z)
+    const d = norm3(o.dir ?? [0, 0, 1]), e = 0.001;
+    return this.loft([{ p: add3(c, scl3(d, -e)), r: [r[0], r[1]], c: col, c2: o.c2, w }, { p: add3(c, scl3(d, e)), r: [r[0], r[1]], c: col, c2: o.c2, w }],
+      { sub: 1, seg: o.seg ?? 18, capL: r[2] / ((r[0] + r[1]) / 2), up: o.up, disp: o.disp, colFn: o.colFn, tile: o.tile });
+  }
+  normals() {
+    const P = this.P, N = new Float32Array(P.length), I = this.I;
+    for (let t = 0; t < I.length; t += 3) {
+      const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+      const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      for (const k of [a, b, c]) { N[k] += nx; N[k + 1] += ny; N[k + 2] += nz; }
+    }
+    for (const g of this.groups) { let x = 0, y = 0, z = 0; for (const i of g) { x += N[i * 3]; y += N[i * 3 + 1]; z += N[i * 3 + 2]; } for (const i of g) { N[i * 3] = x; N[i * 3 + 1] = y; N[i * 3 + 2] = z; } }
+    for (let i = 0; i < N.length; i += 3) { const l = Math.hypot(N[i], N[i + 1], N[i + 2]) || 1; N[i] /= l; N[i + 1] /= l; N[i + 2] /= l; }
+    return N;
+  }
+  mesh(skinned) {
+    const m = new pc.Mesh(device);
+    m.setPositions(new Float32Array(this.P)); m.setNormals(this.normals()); m.setColors32(new Uint8Array(this.C)); m.setUvs(0, new Float32Array(this.U));
+    if (skinned) { m.setVertexStream(pc.SEMANTIC_BLENDINDICES, new Uint8Array(this.BI), 4, this.n, pc.TYPE_UINT8); m.setVertexStream(pc.SEMANTIC_BLENDWEIGHT, new Float32Array(this.BW), 4); }
+    m.setIndices(new Uint32Array(this.I)); m.update(pc.PRIMITIVE_TRIANGLES); return m;
+  }
+}
+const mat4 = (t, e, s) => new pc.Mat4().setTRS(V(...t), new pc.Quat().setFromEulerAngles(...(e || [0, 0, 0])), typeof s === 'number' ? V(s, s, s) : V(...(s || [1, 1, 1])));
+
+// ---------------- shader chunks (shared by all lit materials) ----------------
+const SKYFN = `
+uniform vec3 uTop; uniform vec3 uMid; uniform vec3 uHor; uniform vec3 uGlow; uniform vec3 uSunDir;
+vec3 skyBase(vec3 d){
+  float y = d.y, hy = max(y, 0.0), g = max(dot(d, uSunDir), 0.0);
+  vec3 c = mix(uHor, uMid, smoothstep(0.0, 0.13, hy));
+  c = mix(c, uTop, smoothstep(0.08, 0.5, hy));
+  c = mix(c, uGlow, pow(g, 4.0) * 0.45 * (1.0 - smoothstep(0.0, 0.3, hy)));
+  c += uGlow * (pow(g, 18.0) * 0.3 + pow(g, 140.0) * 0.6);
+  c += uGlow * 0.1 * exp(-abs(y) * 30.0) * (0.3 + 0.7 * g);
+  c = mix(c, uHor * 0.72 + uGlow * 0.12 * g, smoothstep(0.0, -0.1, y));
+  return c;
+}`;
+const FOG_CHUNK = `
+float dBlendModeFogFactor = 1.0;
+#ifdef VERTEXSHADER
+float getFogFactor(float depth) { return 1.0; }
+vec3 addFog(vec3 color, float depth) { return color; }
+#else
+uniform vec3 uCamPos; uniform float uFogD; uniform float uFogK;
+${SKYFN}
+float getFogFactor() { return 1.0; }
+vec3 addFog(vec3 color) {
+  vec3 v = vPositionW - uCamPos; float dist = length(v); vec3 d = v / max(dist, 0.001);
+  float f = 1.0 - exp(-pow(dist * uFogD * uFogK, 1.5));
+  f *= mix(1.0, 0.6, smoothstep(10.0, 220.0, vPositionW.y));
+  return mix(color, skyBase(normalize(vec3(d.x, clamp(d.y, -0.03, 0.05), d.z))), f);
+}
+#endif`;
+const DIFF_CHUNK = `
+uniform float uRimK; uniform float uTransK; uniform float uWrap;
+float getLightDiffuse(vec3 worldNormal, vec3 viewDir, vec3 lightDirNorm) {
+  float nl = dot(worldNormal, -lightDirNorm);
+  float d = max((nl + uWrap) / (1.0 + uWrap), 0.0);
+  float bl = max(dot(lightDirNorm, viewDir), 0.0);
+  float rim = pow(1.0 - abs(dot(worldNormal, viewDir)), 3.0);
+  return d + uRimK * rim * (0.15 + bl * bl * 1.6) + uTransK * pow(bl, 5.0);
+}`;
+const AMB_CHUNK = `
+uniform vec3 uAmbTop; uniform vec3 uAmbBot; uniform vec4 uFire;
+void addAmbient(vec3 worldNormal) {
+  dDiffuseLight += mix(uAmbBot, uAmbTop, worldNormal.y * 0.5 + 0.5);
+  vec3 fd = uFire.xyz - vPositionW; float fl = length(fd);
+  dDiffuseLight += vec3(1.0, 0.5, 0.2) * uFire.w * (0.35 + 0.65 * max(dot(worldNormal, fd / max(fl, 0.01)), 0.0)) / (1.0 + fl * fl * 0.09) * smoothstep(16.0, 6.0, fl);
+}`;
+const GRASS_TRANSFORM = `
+uniform float uTime; uniform vec2 uWind;
+vec4 evalWorldPosition(vec3 vertexPosition, mat4 modelMatrix) {
+  vec3 localPos = getLocalPosition(vertexPosition);
+  vec4 posW = modelMatrix * vec4(localPos, 1.0);
+  float k = vertexPosition.y * vertexPosition.y;
+  float ph = dot(posW.xz, vec2(0.13, 0.05));
+  float w = sin(uTime * 1.5 - ph * 2.2) * 0.45 + sin(uTime * 0.63 - ph * 0.7 + 1.3) * 0.6 + 0.55;
+  posW.xz += uWind * w * k * 0.3 + vec2(sin(uTime * 3.1 + posW.x * 3.0), cos(uTime * 2.7 + posW.z * 3.0)) * 0.025 * k;
+  posW.y -= w * w * k * 0.05;
+  return posW;
+}
+vec4 getPosition() {
+  dModelMatrix = getModelMatrix();
+  vec4 posW = evalWorldPosition(vertex_position.xyz, dModelMatrix);
+  dPositionW = posW.xyz;
+  return matrix_viewProjection * posW;
+}
+vec3 getWorldPosition() { return dPositionW; }`;
+
+function litMat(o = {}) {
+  const m = new pc.StandardMaterial();
+  m.diffuse = new pc.Color(1, 1, 1); m.diffuseVertexColor = true; m.vertexColorGamma = true;
+  m.useMetalness = true; m.metalness = 0; m.gloss = o.gloss ?? 0.22;
+  if (o.map) m.diffuseMap = o.map;
+  if (o.emissive) { m.emissive = new pc.Color(...o.emissive); m.emissiveIntensity = o.ei ?? 1; if (o.emVC) m.emissiveVertexColor = true; }
+  if (o.cull !== undefined) m.cull = o.cull;
+  const ch = m.getShaderChunks(pc.SHADERLANGUAGE_GLSL);
+  ch.set('lightDiffuseLambertPS', DIFF_CHUNK); ch.set('ambientPS', AMB_CHUNK); ch.set('fogPS', FOG_CHUNK);
+  if (o.transform) ch.set('transformVS', o.transform);
+  m.setParameter('uRimK', o.rim ?? 0.5); m.setParameter('uTransK', o.trans ?? 0); m.setParameter('uWrap', o.wrap ?? 0.2); m.setParameter('uFogK', o.fogK ?? 1);
+  m.update(); return m;
+}
+function canvasTex(w, h, fn) {
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const ctx = cv.getContext('2d'), img = ctx.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const c = fn(x / w, y / h), i = (y * w + x) * 4; img.data[i] = c[0]; img.data[i + 1] = c[1]; img.data[i + 2] = c[2]; img.data[i + 3] = 255; }
+  ctx.putImageData(img, 0, 0);
+  const t = new pc.Texture(device, { width: w, height: h, format: pc.PIXELFORMAT_SRGBA8, mipmaps: true, addressU: pc.ADDRESS_REPEAT, addressV: pc.ADDRESS_REPEAT,
+    minFilter: pc.FILTER_LINEAR_MIPMAP_LINEAR, magFilter: pc.FILTER_LINEAR, anisotropy: 8 });
+  t.setSource(cv); return t;
+}
+// zebra stripes: stripes vary along u (length of each limb), lightly warped around v
+const zebraTex = canvasTex(256, 128, (u, v) => {
+  const s = Math.sin(TAU * (u * 4 + 0.09 * Math.sin(TAU * v * 2 + 0.5) + 0.04 * Math.sin(TAU * v * 5)));
+  const belly = sstep(0.12, 0.03, Math.abs(v - 0.75));
+  const k = sstep(-0.12 - belly * 0.6, 0.02 - belly * 0.6, s);
+  return mix3([238, 232, 220], [22, 20, 20], k);
+});
+// giraffe reticulated patches (tileable worley)
+const giraffeTex = (() => { const G = 6, pts = []; const r = rng(5);
+  for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) pts.push([(i + 0.2 + r() * 0.6) / G, (j + 0.2 + r() * 0.6) / G, 0.8 + r() * 0.4]);
+  return canvasTex(256, 256, (u, v) => {
+    let d1 = 9, d2 = 9, sh = 1;
+    const ci = Math.floor(u * G), cj = Math.floor(v * G);
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+      const ii = (ci + di + G) % G, jj = (cj + dj + G) % G, p = pts[jj * G + ii];
+      const px = p[0] + Math.floor((ci + di) / G) * 1 + (ci + di < 0 ? 0 : 0), py = p[1] + Math.floor((cj + dj) / G);
+      const d = Math.hypot(u - px, v - py);
+      if (d < d1) { d2 = d1; d1 = d; sh = p[2]; } else if (d < d2) d2 = d;
+    }
+    const e = sstep(0.012, 0.024, d2 - d1);
+    return mix3([236, 214, 168], [150 * sh, 72 * sh, 28 * sh], e);
+  }); })();
+
+const matVC = litMat({ rim: 0.55 });
+const matAnimal = litMat({ rim: 1.25, gloss: 0.28 });
+const matZebra = litMat({ rim: 0.9, gloss: 0.28, map: zebraTex });
+const matGiraffe = litMat({ rim: 0.9, gloss: 0.28, map: giraffeTex });
+const matTree = litMat({ rim: 0.7, trans: 0.25, wrap: 0.35 });
+const matGround = litMat({ rim: 0.0, wrap: 0.1, gloss: 0.12 });
+const matGrass = litMat({ rim: 0.25, trans: 0.9, wrap: 0.5, gloss: 0.3, cull: pc.CULLFACE_NONE, transform: GRASS_TRANSFORM });
+const matFar = litMat({ rim: 0.3, wrap: 0.3, fogK: 0.36, emissive: [0.1, 0.06, 0.09], emVC: true });
+const matHill = litMat({ rim: 0.3, wrap: 0.3, fogK: 0.62 });
+const matEmber = litMat({ rim: 0.2, emissive: [1, 0.35, 0.08], ei: 0, emVC: true });
+
+// ---------------- scene, layers, camera, lights ----------------
+const L = app.scene.layers, worldLayer = L.getLayerById(pc.LAYERID_WORLD);
+const grassLayer = new pc.Layer({ name: 'Grass' }), waterLayer = new pc.Layer({ name: 'Water' });
+L.insertOpaque(grassLayer, L.getOpaqueIndex(worldLayer) + 1);
+L.insertOpaque(waterLayer, L.getOpaqueIndex(worldLayer) + 2);
+
+function addMesh(parent, mesh, material, o = {}) {
+  const e = new pc.Entity(); const mi = new pc.MeshInstance(mesh, material);
+  if (o.nocull) mi.cull = false;
+  e.addComponent('render', { meshInstances: [mi], castShadows: o.cast ?? true, receiveShadows: o.receive ?? true, layers: o.layers ?? [pc.LAYERID_WORLD] });
+  parent.addChild(e); return e;
+}
+
+const cam = new pc.Entity('cam');
+cam.addComponent('camera', { fov: SMALL ? 56 : 40, nearClip: 0.3, farClip: 3000, clearColor: new pc.Color(0, 0, 0),
+  layers: [pc.LAYERID_WORLD, pc.LAYERID_DEPTH, pc.LAYERID_SKYBOX, grassLayer.id, waterLayer.id, pc.LAYERID_IMMEDIATE, pc.LAYERID_UI] });
+app.root.addChild(cam);
+
+const sun = new pc.Entity('sun');
+sun.addComponent('light', { type: 'directional', castShadows: true, shadowResolution: SMALL ? 1024 : 2048, shadowDistance: 110, numCascades: SMALL ? 2 : 3,
+  cascadeDistribution: 0.6, shadowType: pc.SHADOW_PCF5_32F, shadowBias: 0.35, normalOffsetBias: 0.06, intensity: 2.5,
+  layers: [pc.LAYERID_WORLD, grassLayer.id, waterLayer.id] });
+app.root.addChild(sun);
+app.scene.fog.type = pc.FOG_EXP2; app.scene.fog.density = 0.001;
+app.scene.ambientLight = new pc.Color(0, 0, 0);
+
+// ---------------- sky ----------------
+const NOISE = `
+float h21(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+float h31(vec3 p){ p=fract(p*0.3183099+0.1); p*=17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float vn(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h21(i),h21(i+vec2(1,0)),f.x), mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x), f.y); }
+float fbm(vec2 p){ float a=0.5, s=0.0; for(int i=0;i<5;i++){ s+=a*vn(p); p=p*2.03+vec2(1.7,9.2); a*=0.5; } return s; }`;
+function shaderMat(name, vs, fs, attrs, o = {}) {
+  const m = new pc.ShaderMaterial({ uniqueName: name, vertexGLSL: vs, fragmentGLSL: fs, attributes: attrs });
+  m.blendType = o.blend ?? pc.BLEND_NONE; m.depthWrite = o.depthWrite ?? true; m.cull = o.cull ?? pc.CULLFACE_NONE; m.update(); return m;
+}
+const skyMat = shaderMat('savsky', `
+attribute vec3 aPosition; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; varying vec3 vDir;
+void main(){ vDir = aPosition; gl_Position = matrix_viewProjection * (matrix_model * vec4(aPosition,1.0)); }`, `
+${SKYFN}
+${NOISE}
+uniform vec3 uDisc; uniform vec3 uMoonDir; uniform float uNight; uniform float uTime; uniform float uSunR;
+varying vec3 vDir;
+void main(){
+  vec3 d = normalize(vDir); float y = d.y; float g = max(dot(d, uSunDir), 0.0);
+  vec3 c = skyBase(d);
+  if (y > 0.0) {
+    vec2 q = d.xz / (y + 0.1);
+    float n = fbm(q * vec2(0.5, 1.7) + vec2(uTime * 0.006, 0.0));
+    float band = smoothstep(0.5, 0.74, n) * smoothstep(0.015, 0.07, y) * (1.0 - smoothstep(0.16, 0.5, y));
+    vec3 cc = mix(uMid * 0.72 + uTop * 0.25, uGlow * 1.55, pow(g, 2.2));
+    cc = mix(cc, uTop * 0.5, uNight * 0.7);
+    c = mix(c, cc, band * 0.85);
+  }
+  float a = acos(clamp(dot(d, uSunDir), -1.0, 1.0));
+  vec3 upS = normalize(vec3(0.0, 1.0, 0.0) - uSunDir * uSunDir.y);
+  float sy = dot(d - uSunDir, upS) / uSunR;
+  float f = fract(sy * 2.4 + 0.35);
+  float line = smoothstep(0.0, 0.05, f) * smoothstep(0.24, 0.18, f) * smoothstep(0.3, -0.6, sy);
+  float disc = smoothstep(uSunR, uSunR * 0.985, a) * (1.0 - line * 0.8);
+  vec3 dc = uDisc * mix(vec3(1.08, 0.9, 0.62), vec3(0.95, 0.42, 0.36), smoothstep(1.0, -1.0, sy)) * (1.0 - 0.22 * pow(a / uSunR, 2.0));
+  c = mix(c, dc, disc * smoothstep(-0.04, 0.0, y));
+  if (uNight > 0.01) {
+    vec3 gg = d * 230.0; vec3 id = floor(gg); float h = h31(id);
+    vec3 o = vec3(h31(id + 1.7), h31(id + 3.1), h31(id + 5.3)) - 0.5;
+    float st = step(0.962, h) * smoothstep(0.26, 0.0, length(fract(gg) - 0.5 - o * 0.45));
+    st *= 0.55 + 0.45 * sin(uTime * (1.0 + h * 4.0) + h * 90.0);
+    float mwd = dot(d, normalize(vec3(0.35, 0.5, -0.8)));
+    float mw = exp(-mwd * mwd * 22.0) * (0.35 + 0.65 * fbm(d.xz * 5.0 / (abs(d.y) + 0.35) + 3.0));
+    vec3 sc = vec3(0.85, 0.9, 1.0) * st * 2.4 + vec3(0.32, 0.3, 0.55) * mw * 0.16;
+    c += sc * uNight * smoothstep(0.0, 0.18, y);
+    float md = max(dot(d, uMoonDir), 0.0);
+    c += (vec3(1.0, 0.96, 0.86) * smoothstep(0.99955, 0.9997, md) * 3.5 + vec3(0.25, 0.32, 0.62) * pow(md, 50.0) * 0.5) * uNight;
+  }
+  gl_FragColor = vec4(c, 1.0);
+}`, { aPosition: pc.SEMANTIC_POSITION }, { cull: pc.CULLFACE_FRONT, depthWrite: false });
+const sky = addMesh(app.root, pc.Mesh.fromGeometry(device, new pc.SphereGeometry({ radius: 1, latitudeBands: 48, longitudeBands: 64 })), skyMat, { cast: false, receive: false, nocull: true });
+sky.setLocalScale(2200, 2200, 2200);
+
+// ---------------- ground ----------------
+{
+  const g = new Geo(), NR = SMALL ? 120 : 180, NS = SMALL ? 160 : 240;
+  for (let i = 0; i <= NR; i++) {
+    const t = i / NR, r = 1500 * Math.pow(t, 2.2);
+    for (let j = 0; j <= NS; j++) {
+      const a = j / NS * TAU, x = Math.cos(a) * r, z = Math.sin(a) * r, h = H(x, z), w = waterD(x, z);
+      const n = vnoise(x * 0.07, z * 0.07), n2 = vnoise(x * 0.27 + 7, z * 0.27);
+      let c = mix3([0.4, 0.31, 0.2], [0.52, 0.41, 0.26], n);
+      c = mix3(c, [0.56, 0.36, 0.22], sstep(0.55, 0.85, n2) * 0.45);
+      c = mix3(c, [0.78, 0.6, 0.32], sstep(55, 105, r) * 0.9);
+      c = mix3(c, [0.47, 0.4, 0.32], sstep(1.8, 1.15, w));
+      c = mix3(c, [0.22, 0.19, 0.16], sstep(1.12, 0.96, w));
+      c = mix3(c, [0.5, 0.36, 0.26], sstep(250, 500, r) * 0.7);
+      g.vert([x, h, z], c, 0, 0, null);
+    }
+    g.groups.push([g.n - NS - 1, g.n - 1]);
+  }
+  { const gr = []; for (let j = 0; j <= NS; j++) gr.push(j); g.groups.push(gr); }
+  for (let i = 0; i < NR; i++) for (let j = 0; j < NS; j++) { const A = i * (NS + 1) + j, B = A + 1, C = A + NS + 2, D = A + NS + 1; g.I.push(A, B, C, A, C, D); }
+  addMesh(app.root, g.mesh(), matGround, { cast: false, nocull: true });
+}
+
+// ---------------- water (planar reflection) ----------------
+const reflCam = new pc.Entity('refl');
+reflCam.addComponent('camera', { fov: cam.camera.fov, nearClip: 0.3, farClip: 3000, priority: -1, clearColor: new pc.Color(0, 0, 0),
+  layers: [pc.LAYERID_WORLD], gammaCorrection: pc.GAMMA_NONE, toneMapping: pc.TONEMAP_LINEAR });
+app.root.addChild(reflCam);
+let reflRT = null, reflW = 0, reflH = 0;
+function ensureRT() {
+  const w = Math.max(64, (device.width * 0.5) | 0), h = Math.max(64, (device.height * 0.5) | 0);
+  if (w === reflW && h === reflH) return;
+  reflW = w; reflH = h;
+  if (reflRT) { reflRT.colorBuffer.destroy(); reflRT.destroy(); }
+  const tex = new pc.Texture(device, { width: w, height: h, format: pc.PIXELFORMAT_RGBA16F, mipmaps: false, minFilter: pc.FILTER_LINEAR, magFilter: pc.FILTER_LINEAR, addressU: pc.ADDRESS_CLAMP_TO_EDGE, addressV: pc.ADDRESS_CLAMP_TO_EDGE });
+  reflRT = new pc.RenderTarget({ colorBuffer: tex, depth: true });
+  reflCam.camera.renderTarget = reflRT; waterMat.setParameter('uRefl', tex);
+}
+const waterMat = shaderMat('savwater', `
+attribute vec3 aPosition; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; varying vec3 vW;
+void main(){ vec4 w = matrix_model * vec4(aPosition, 1.0); vW = w.xyz; gl_Position = matrix_viewProjection * w; }`, `
+${SKYFN}
+uniform sampler2D uRefl; uniform mat4 uReflVP; uniform vec3 uCamPos; uniform float uTime; uniform vec3 uDisc; uniform vec4 uWaterE; uniform float uNight;
+varying vec3 vW;
+float hf(vec2 q, float t){ return sin(q.x*2.1+t*1.4)*0.5 + sin(q.y*2.7-t*1.2+q.x*0.6)*0.5 + sin((q.x+q.y)*4.3+t*2.3)*0.22 + sin((q.x-q.y*0.7)*7.1-t*3.1)*0.1; }
+void main(){
+  vec2 p = vW.xz; float t = uTime, e = 0.06;
+  vec2 gq = vec2(hf(p+vec2(e,0.0),t)-hf(p-vec2(e,0.0),t), hf(p+vec2(0.0,e),t)-hf(p-vec2(0.0,e),t)) / (2.0*e);
+  vec3 N = normalize(vec3(-gq.x*0.018, 1.0, -gq.y*0.018));
+  vec3 Vd = normalize(uCamPos - vW);
+  vec4 rc = uReflVP * vec4(vW, 1.0);
+  vec2 uv = rc.xy / rc.w * 0.5 + 0.5 + N.xz * 0.35;
+  vec3 refl = texture2D(uRefl, clamp(uv, vec2(0.001), vec2(0.999))).rgb;
+  float fr = 0.35 + 0.65 * pow(1.0 - max(dot(N, Vd), 0.0), 4.0);
+  vec3 deep = vec3(0.045, 0.04, 0.035);
+  vec3 col = mix(deep, refl * 0.92, fr);
+  vec3 R = reflect(-Vd, N);
+  col += uDisc * pow(max(dot(R, uSunDir), 0.0), 700.0) * 0.5 * (1.0 - uNight);
+  vec2 dq = (p - uWaterE.xy) / uWaterE.zw;
+  float w = length(dq) / (1.0 + 0.1*sin(3.0*atan(dq.y, dq.x)+1.0) + 0.06*sin(5.0*atan(dq.y, dq.x)+2.0));
+  col *= mix(1.0, 0.55, smoothstep(0.8, 1.02, w));
+  gl_FragColor = vec4(col, 1.0);
+}`, { aPosition: pc.SEMANTIC_POSITION });
+waterMat.setParameter('uWaterE', [WATER.x, WATER.z, WATER.rx, WATER.rz]);
+{
+  const g = new Geo(), NS = 96, NR = 8;
+  for (let i = 0; i <= NR; i++) for (let j = 0; j <= NS; j++) { const a = j / NS * TAU, r = i / NR * 1.35;
+    g.vert([WATER.x + Math.cos(a) * WATER.rx * r, WATER.y, WATER.z + Math.sin(a) * WATER.rz * r], [1, 1, 1], 0, 0, null); }
+  for (let i = 0; i < NR; i++) for (let j = 0; j < NS; j++) { const A = i * (NS + 1) + j, B = A + 1, C = A + NS + 2, D = A + NS + 1; g.I.push(A, B, C, A, C, D); }
+  addMesh(app.root, g.mesh(), waterMat, { cast: false, receive: false, layers: [waterLayer.id] });
+}
+
+// ---------------- trees, mounds, rocks, mountains ----------------
+const canopyDisp = s => (p) => 1 + 0.28 * (vnoise(p[0] * 1.1 + s, p[2] * 1.1 + p[1] * 0.7) - 0.5) + 0.12 * (vnoise(p[0] * 3.1, p[2] * 3.1 + s) - 0.5);
+function acacia(g, seed, big = 1) {
+  const r = rng(seed), bark = [0.3, 0.22, 0.17], lean = (r() - 0.5) * 0.8;
+  const top = [lean * 0.6, 2.4 + r() * 0.6, (r() - 0.5) * 0.4];
+  g.loft([{ p: [0, -0.3, 0], r: 0.34 }, { p: [lean * 0.2, 1.0, 0], r: 0.25 }, { p: top, r: 0.21 }], { c: bark, seg: 10, cap0: false });
+  const nb = 4 + Math.floor(r() * 3), canopyY = 5.3 + r() * 0.8, R = 4.6 * big;
+  for (let i = 0; i < nb; i++) {
+    const a = i / nb * TAU + r() * 0.6, d1 = 1.2 + r() * 0.8, d2 = R * (0.45 + r() * 0.35);
+    g.loft([{ p: top, r: 0.17 }, { p: [top[0] + Math.cos(a) * d1, top[1] + 1.4 + r() * 0.5, top[2] + Math.sin(a) * d1], r: 0.12 },
+      { p: [Math.cos(a) * d2, canopyY - 0.3, Math.sin(a) * d2], r: 0.06 }], { c: bark, seg: 7, sub: 4 });
+  }
+  const leaf = (c, sa) => mix3([0.15, 0.17, 0.07], [0.42, 0.44, 0.16], sstep(-0.6, 0.8, sa));
+  g.ellip([0, canopyY + 0.15, 0], [R * 0.9, 0.62, R * 0.8], [1, 1, 1], null, { up: [0, 1, 0], disp: canopyDisp(seed), colFn: leaf, seg: 22 });
+  for (let i = 0; i < 7; i++) { const a = i / 7 * TAU + r(), d = R * (0.5 + r() * 0.35), s = 1.4 + r() * 1.2;
+    g.ellip([Math.cos(a) * d, canopyY + 0.1 + r() * 0.5, Math.sin(a) * d], [s * 1.2, 0.42 + r() * 0.2, s], [1, 1, 1], null, { up: [0, 1, 0], disp: canopyDisp(seed + i), colFn: leaf, seg: 16 }); }
+}
+function baobab(g, seed) {
+  const r = rng(seed), bark = [0.56, 0.46, 0.43];
+  const groove = p => 1 + 0.05 * Math.sin(Math.atan2(p[2], p[0]) * 9 + p[1] * 0.3) + 0.06 * (vnoise(p[0] * 0.8, p[1] * 0.6 + p[2]) - 0.5);
+  g.loft([{ p: [0, -0.5, 0], r: 2.3 }, { p: [0, 1.5, 0], r: 2.15 }, { p: [0.1, 4.5, 0], r: 1.75 }, { p: [0.15, 7.2, 0.05], r: 1.3 }, { p: [0.1, 8.6, 0], r: 0.95 }],
+    { c: bark, seg: 26, cap0: false, capL: 0.4, disp: groove });
+  for (let i = 0; i < 8; i++) { const a = i / 8 * TAU + r() * 0.4, d = 2.4 + r() * 1.6;
+    g.loft([{ p: [Math.cos(a) * 0.4, 8.2, Math.sin(a) * 0.4], r: 0.5 }, { p: [Math.cos(a) * d * 0.6, 9.6 + r(), Math.sin(a) * d * 0.6], r: 0.32 },
+      { p: [Math.cos(a) * d, 10.4 + r() * 1.4, Math.sin(a) * d], r: 0.12 }], { c: bark, seg: 9 });
+    for (let k = 0; k < 2; k++) { const b = a + (r() - 0.5) * 1.4, e = d * 0.75; g.loft([{ p: [Math.cos(a) * e, 10.0 + r() * 0.6, Math.sin(a) * e], r: 0.1 },
+      { p: [Math.cos(b) * (e + 1.2), 11.3 + r(), Math.sin(b) * (e + 1.2)], r: 0.04 }], { c: bark, seg: 6 }); }
+  }
+}
+function mound(g, seed) {
+  const r = rng(seed), c = [0.58, 0.42, 0.3], lump = s => p => 1 + 0.18 * (vnoise(p[0] * 2.2 + s, p[1] * 2.2 + p[2] * 2.2) - 0.5);
+  const h = 2.6 + r() * 1.4;
+  g.loft([{ p: [0, -0.2, 0], r: 1.15 }, { p: [0.1, h * 0.25, 0], r: 0.8 }, { p: [0.2, h * 0.55, 0.1], r: 0.5 }, { p: [0.1, h * 0.85, 0.05], r: 0.28 }, { p: [0.18, h, 0], r: 0.15 }],
+    { c, c2: [0.42, 0.29, 0.21], seg: 14, cap0: false, disp: lump(seed), up: [0, 0, 1] });
+  g.loft([{ p: [0.6, -0.2, 0.4], r: 0.55 }, { p: [0.7, h * 0.3, 0.45], r: 0.32 }, { p: [0.8, h * 0.55, 0.5], r: 0.14 }], { c, seg: 10, cap0: false, disp: lump(seed + 3), up: [0, 0, 1] });
+}
+const sceneryGeo = new Geo(), farGeo = new Geo();
+function place(g, fn, x, z, s, ry, seed, sink = 0) { g.M = mat4([x, H(x, z) - sink, z], [0, ry, 0], s); fn(g, seed); g.M = null; }
+const TREES = [[-10, 14, 1.15, 0], [-27, 23, 0.95, 70], [15, 31, 0.85, 120], [-60, -8, 1.0, 200], [9, -40, 0.9, 30], [36, 22, 0.8, 300], [-60, 40, 1.1, 10], [48, -12, 0.85, 90]];
+TREES.forEach(([x, z, s, ry], i) => place(sceneryGeo, acacia, x, z, s, ry, 100 + i, 0));
+place(sceneryGeo, baobab, -36, -18, 1.0, 40, 7);
+const MOUNDS = [[11, 7], [-15, -9], [24, 13], [4, 25], [-40, 30], [35, -30], [-28, -40], [-6, -24]];
+MOUNDS.forEach(([x, z], i) => place(sceneryGeo, mound, x, z, 0.8 + hash2(i, 3) * 0.5, i * 47, 300 + i));
+// kopje (granite outcrop) for the lions
+const KOP = { x: 28, z: -18 };
+const BOULDERS = [[0, 1.0, 0, 4.4, 2.5, 3.6, 10], [-3.2, 0.5, 2.4, 2.6, 1.7, 2.2, 40], [3.0, 0.3, 2.2, 2.4, 1.5, 2.0, 70], [1.5, 0.4, -3.0, 2.8, 1.6, 2.2, 15], [-2.8, 0.2, -2.4, 2.0, 1.3, 1.9, 80]];
+for (const [bx, by, bz, rx, ry, rz, rot] of BOULDERS) {
+  const x = KOP.x + bx, z = KOP.z + bz; sceneryGeo.M = mat4([x, H(x, z) + by, z], [0, rot, 0], 1);
+  sceneryGeo.ellip([0, 0, 0], [rx, ry, rz], [0.6, 0.5, 0.45], null, { up: [0, 1, 0], c2: [0.4, 0.33, 0.32], seg: 24,
+    disp: p => 1 + 0.08 * (vnoise(p[0] * 0.9 + rot, p[2] * 0.9 + p[1]) - 0.5), colFn: (c, sa, ca, p) => mix3(c, [0.48, 0.44, 0.34], sstep(0.6, 0.8, vnoise(p[0] * 2, p[2] * 2 + p[1])) * 0.5) });
+  sceneryGeo.M = null;
+}
+const kopTop = (dx, dz) => { const b = BOULDERS[0]; const q = 1 - (dx / b[3]) ** 2 - (dz / b[5]) ** 2; return H(KOP.x, KOP.z) + b[1] + b[4] * Math.sqrt(Math.max(0, q)) - 0.05; };
+// scattered rocks
+for (let i = 0; i < 26; i++) { const a = R0() * TAU, d = 8 + R0() * 60, x = Math.cos(a) * d + 4, z = Math.sin(a) * d; if (waterD(x, z) < 1.3 || x > 18 || Math.hypot(x - FIRE[0], z - FIRE[1]) < 4) continue; const s = 0.3 + R0() * 0.6;
+  sceneryGeo.M = mat4([x, H(x, z), z], [0, R0() * 360, 0], 1); sceneryGeo.ellip([0, 0, 0], [s * 1.3, s * 0.7, s], [0.55, 0.47, 0.42], null, { up: [0, 1, 0], seg: 10 }); sceneryGeo.M = null; }
+// campfire
+const emberGeo = new Geo();
+{ const [fx, fz] = FIRE, fy = H(fx, fz);
+  for (let i = 0; i < 9; i++) { const a = i / 9 * TAU; emberGeo.M = mat4([fx + Math.cos(a) * 0.75, fy + 0.05, fz + Math.sin(a) * 0.75], [0, a * DEG, 0], 1);
+    emberGeo.ellip([0, 0, 0], [0.2, 0.15, 0.18], [0.1, 0.09, 0.085], null, { up: [0, 1, 0], seg: 8 }); emberGeo.M = null; }
+  for (let i = 0; i < 4; i++) { const a = i / 4 * TAU + 0.3; emberGeo.loft([{ p: [fx + Math.cos(a) * 0.6, fy + 0.08, fz + Math.sin(a) * 0.6], r: 0.08 }, { p: [fx + Math.cos(a) * 0.05, fy + 0.35, fz + Math.sin(a) * 0.05], r: 0.06 }],
+    { c: [0.22, 0.12, 0.07], seg: 8, sub: 1 }); }
+}
+addMesh(app.root, sceneryGeo.mesh(), matTree);
+const camp = addMesh(app.root, emberGeo.mesh(), matEmber, { cast: false });
+// horizon acacias
+for (let i = 0; i < (SMALL ? 26 : 44); i++) { const a = R0() * TAU, d = 85 + Math.pow(R0(), 0.7) * 230, x = Math.cos(a) * d, z = Math.sin(a) * d;
+  place(farGeo, acacia, x, z, 0.8 + R0() * 0.7, R0() * 360, 500 + i, 0.2); }
+addMesh(app.root, farGeo.mesh(), matTree, { cast: false });
+// distant hills and the snow-capped mountain
+{
+  const g = new Geo();
+  for (let i = 0; i < 26; i++) { const a = i / 26 * TAU + R0() * 0.2, d = 470 + R0() * 260, x = Math.cos(a) * d, z = Math.sin(a) * d, w = 90 + R0() * 120, h = 14 + R0() * 40;
+    g.M = mat4([x, H(x, z) - 6, z], [0, -a * DEG, 0], 1); g.ellip([0, 0, 0], [w * 0.5, h, w], [0.42, 0.3, 0.3], null, { up: [0, 1, 0], seg: 16, c2: [0.3, 0.22, 0.25] }); g.M = null; }
+  addMesh(app.root, g.mesh(), matHill, { cast: false });
+  const m = new Geo(), MX = -1150, MZ = -560, rough = s => p => 1 + 0.16 * (vnoise(p[0] * 0.012 + s, p[2] * 0.012 + p[1] * 0.01) - 0.5) + 0.05 * Math.sin(Math.atan2(p[2] - MZ, p[0] - MX) * 23);
+  const snowFn = top => (c, sa, ca, p) => { const n = vnoise(p[0] * 0.02, p[2] * 0.02) * 30 + Math.sin(Math.atan2(p[2] - MZ, p[0] - MX) * 17) * 10; return p[1] > top + n ? [0.98, 0.94, 0.96] : mix3([0.34, 0.27, 0.32], [0.48, 0.36, 0.38], p[1] / top); };
+  m.loft([{ p: [MX, -20, MZ], r: 420 }, { p: [MX, 50, MZ], r: 300 }, { p: [MX, 120, MZ], r: 170 }, { p: [MX, 180, MZ], r: 88 }, { p: [MX, 208, MZ], r: 55 }, { p: [MX, 214, MZ], r: 34 }],
+    { seg: 64, sub: 4, cap0: false, capL: 0.25, disp: rough(1), colFn: snowFn(165) });
+  m.loft([{ p: [MX + 260, -20, MZ - 150], r: 200 }, { p: [MX + 260, 70, MZ - 150], r: 100 }, { p: [MX + 265, 125, MZ - 148], r: 38 }, { p: [MX + 262, 142, MZ - 150], r: 12 }],
+    { seg: 40, sub: 4, cap0: false, capL: 0.6, disp: rough(5), colFn: snowFn(150) });
+  addMesh(app.root, m.mesh(), matFar, { cast: false });
+}
+
+// ---------------- grass (instanced tufts with wind) ----------------
+{
+  const PAL = [[[0.3, 0.2, 0.09], [0.84, 0.64, 0.3], [1.0, 0.88, 0.58]], [[0.26, 0.22, 0.1], [0.7, 0.64, 0.34], [0.94, 0.9, 0.64]], [[0.26, 0.15, 0.08], [0.78, 0.5, 0.26], [0.98, 0.76, 0.46]]];
+  const tuft = (seed, pal) => {
+    const r = rng(seed), P = [], N = [], C = [], I = [], B = SMALL ? 6 : 8;
+    for (let b = 0; b < B; b++) {
+      const ps = r() * TAU, rb = r() * 0.14, bx = Math.cos(ps) * rb, bz = Math.sin(ps) * rb, la = ps + (r() - 0.5) * 1.2, lx = Math.cos(la), lz = Math.sin(la);
+      const hb = 0.55 + r() * 0.45, lean = 0.15 + r() * 0.35, w0 = 0.03 + r() * 0.018, wx = -lz, wz = lx, j = 0.9 + r() * 0.2, i0 = P.length / 3;
+      const n = norm3([lx * 0.5, 1, lz * 0.5]);
+      for (let k = 0; k <= 4; k++) { const t = k / 4, px = bx + lx * Math.pow(t, 1.6) * lean * hb, pz = bz + lz * Math.pow(t, 1.6) * lean * hb, py = hb * t, w = w0 * Math.pow(1 - t, 0.7);
+        const c = (t < 0.5 ? mix3(pal[0], pal[1], t * 2) : mix3(pal[1], pal[2], (t - 0.5) * 2)).map(x => clamp(x * j * 255, 0, 255));
+        const nv = k === 4 ? 1 : 2;
+        for (let s = 0; s < nv; s++) { const sg = nv === 1 ? 0 : (s ? 0.5 : -0.5); P.push(px + wx * w * sg, py, pz + wz * w * sg); N.push(...n); C.push(c[0], c[1], c[2], 255); }
+      }
+      for (let k = 0; k < 3; k++) { const a = i0 + k * 2; I.push(a, a + 1, a + 3, a, a + 3, a + 2); }
+      I.push(i0 + 6, i0 + 7, i0 + 8);
+    }
+    const m = new pc.Mesh(device); m.setPositions(new Float32Array(P)); m.setNormals(new Float32Array(N)); m.setColors32(new Uint8Array(C)); m.setIndices(new Uint16Array(I)); m.update(); return m;
+  };
+  const inst = [[], [], []], count = SMALL ? 16000 : 42000, RG = 88, GX = 8, q = new pc.Quat(), mm = new pc.Mat4(), r = rng(77);
+  const blocked = (x, z) => waterD(x, z) < 1.12 || Math.hypot(x - KOP.x, z - KOP.z) < 4.6 || Math.hypot(x - FIRE[0], z - FIRE[1]) < 1.1 || TREES.some(t => Math.hypot(x - t[0], z - t[1]) < 0.6) || MOUNDS.some(t => Math.hypot(x - t[0], z - t[1]) < 1.2) || Math.hypot(x + 36, z + 18) < 2.6;
+  for (let i = 0; i < count; i++) {
+    const nearC = i % 3 === 0, a = r() * TAU, d = Math.sqrt(r()) * (nearC ? 30 : RG), x = (nearC ? 18 : GX) + Math.cos(a) * d, z = (nearC ? -2 : 0) + Math.sin(a) * d; if (blocked(x, z)) continue;
+    const n = vnoise(x * 0.05, z * 0.05), v = n > 0.62 ? 1 : (vnoise(x * 0.11 + 9, z * 0.11) > 0.66 ? 2 : 0);
+    const tall = (0.65 + 0.8 * vnoise(x * 0.09 + 3, z * 0.09)) * sstep(1.12, 1.7, waterD(x, z)) * (0.5 + 0.5 * sstep(1.1, 5, Math.hypot(x - FIRE[0], z - FIRE[1]))) * (0.75 + r() * 0.5), sx = 0.9 + r() * 0.5;
+    if (tall < 0.12) continue;
+    const wx = nearC ? sx : sx * (1.3 + 0.5 * sstep(20, 70, Math.hypot(x - 18, z + 2)));
+    mm.setTRS(V(x, H(x, z) - 0.04, z), q.setFromEulerAngles(0, r() * 360, 0), V(wx, tall * (nearC ? 1 : 1.12), wx));
+    for (const f of mm.data) inst[v].push(f);
+  }
+  const ge = new pc.Entity(); app.root.addChild(ge);
+  inst.forEach((arr, k) => { if (!arr.length) return;
+    const vb = new pc.VertexBuffer(device, pc.VertexFormat.getDefaultInstancingFormat(device), arr.length / 16, { data: new Float32Array(arr) });
+    const mi = new pc.MeshInstance(tuft(900 + k, PAL[k]), matGrass); mi.setInstancing(vb); mi.cull = false;
+    const e = new pc.Entity(); e.addComponent('render', { meshInstances: [mi], castShadows: false, receiveShadows: true, layers: [grassLayer.id] }); ge.addChild(e); });
+}
+
+// ---------------- animals: skinned procedural meshes ----------------
+function makeDef(bones, build, mat, aabb) {
+  const idx = {}; bones.forEach((b, i) => idx[b[0]] = i);
+  const W = o => { const r = {}; for (const k in o) r[idx[k]] = o[k]; return r; };
+  const g = new Geo(); build(g, W);
+  const ibp = bones.map(b => new pc.Mat4().setTranslate(-b[2][0], -b[2][1], -b[2][2]));
+  const mesh = g.mesh(true), skin = new pc.Skin(device, ibp, bones.map(b => b[0])); mesh.skin = skin;
+  return { bones, idx, mesh, skin, mat, aabb: new pc.BoundingBox(V(...aabb[0]), V(...aabb[1])) };
+}
+const legBones = (F, Hd) => { const out = []; for (const [n, s] of [['L', 1], ['R', -1]]) {
+  out.push(['F' + n + 'u', 'body', [s * F[0], F[1], F[2]]], ['F' + n + 'l', 'F' + n + 'u', [s * F[0], F[3], F[4]]]);
+  out.push(['H' + n + 'u', 'body', [s * Hd[0], Hd[1], Hd[2]]], ['H' + n + 'l', 'H' + n + 'u', [s * Hd[0], Hd[3], Hd[4]]]); } return out; };
+
+// --- African elephant
+const ELE = makeDef([
+  ['root', null, [0, 0, 0]], ['body', 'root', [0, 2.15, 0]], ['neck', 'body', [0, 2.5, 1.2]], ['head', 'neck', [0, 2.6, 1.7]],
+  ['t1', 'head', [0, 2.1, 2.22]], ['t2', 't1', [0, 1.42, 2.34]], ['t3', 't2', [0, 0.82, 2.42]],
+  ['earL', 'head', [0.72, 3.0, 1.5]], ['earR', 'head', [-0.72, 3.0, 1.5]], ['tail', 'body', [0, 2.7, -1.6]],
+  ...legBones([0.56, 1.95, 0.88, 1.0, 0.91], [0.55, 2.0, -1.0, 1.0, -1.03])
+], (g, W) => {
+  const top = [0.5, 0.45, 0.43], skin = [0.38, 0.35, 0.35], mud = [0.42, 0.31, 0.26];
+  g.loft([
+    { p: [0, 2.25, -1.66], r: [0.6, 0.7], w: W({ body: 1 }) }, { p: [0, 2.22, -1.3], r: [0.86, 0.94] }, { p: [0, 2.14, -0.78], r: [0.95, 0.97] },
+    { p: [0, 2.18, -0.15], r: [0.98, 1.0] }, { p: [0, 2.25, 0.45], r: [0.96, 1.04] }, { p: [0, 2.33, 0.95], r: [0.84, 0.97], w: W({ body: 0.8, neck: 0.2 }) },
+    { p: [0, 2.44, 1.28], r: [0.62, 0.8], w: W({ body: 0.3, neck: 0.7 }) }], { c: top, c2: skin, w: W({ body: 1 }), seg: 30, sub: 4, capL1: 0.5 });
+  g.loft([
+    { p: [0, 2.48, 1.15], r: [0.6, 0.76], w: W({ neck: 1 }) }, { p: [0, 2.66, 1.55], r: [0.6, 0.74], w: W({ neck: 0.35, head: 0.65 }) },
+    { p: [0, 2.74, 1.86], r: [0.55, 0.66], w: W({ head: 1 }) }, { p: [0, 2.42, 2.13], r: [0.4, 0.48], w: W({ head: 1 }) },
+    { p: [0, 1.98, 2.26], r: [0.27, 0.27], w: W({ head: 0.5, t1: 0.5 }) }, { p: [0, 1.42, 2.34], r: [0.21, 0.21], w: W({ t1: 0.5, t2: 0.5 }) },
+    { p: [0, 0.88, 2.42], r: [0.16, 0.16], w: W({ t2: 0.5, t3: 0.5 }) }, { p: [0, 0.42, 2.5], r: [0.12, 0.12], w: W({ t3: 1 }) },
+    { p: [0, 0.2, 2.64], r: [0.1, 0.1], w: W({ t3: 1 }) }], { c: top, c2: skin, seg: 24, sub: 4, cap0: false, capL1: 0.6 });
+  g.ellip([0, 1.98, 1.93], [0.32, 0.27, 0.32], skin, W({ head: 1 }));
+  for (const s of [1, -1]) {
+    g.loft([{ p: [s * 0.24, 2.02, 2.06], r: 0.075 }, { p: [s * 0.29, 1.58, 2.4], r: 0.06 }, { p: [s * 0.27, 1.42, 2.74], r: 0.035 }, { p: [s * 0.22, 1.46, 2.94], r: 0.015 }],
+      { c: [0.92, 0.86, 0.72], w: W({ head: 1 }), seg: 10, cap0: false });
+    g.ellip([s * 0.47, 2.62, 2.0], [0.05, 0.04, 0.05], [0.08, 0.06, 0.05], W({ head: 1 }), { seg: 8 });
+    const ear = s > 0 ? 'earL' : 'earR';
+    g.loft([{ p: [s * 0.74, 3.25, 1.2], r: [0.05, 0.28] }, { p: [s * 0.8, 2.97, 1.02], r: [0.06, 0.62] }, { p: [s * 0.88, 2.5, 0.98], r: [0.06, 0.66] },
+      { p: [s * 0.95, 2.07, 1.06], r: [0.055, 0.45] }, { p: [s * 0.98, 1.7, 1.18], r: [0.045, 0.18] }],
+      { c: [0.42, 0.37, 0.37], c2: [0.32, 0.28, 0.28], w: W({ [ear]: 1 }), seg: 14, sub: 4, up: [0, 0, 1], capL: 0.5 });
+    for (const [n, x, z, z2] of [['F', 0.56, 0.88, 0.91], ['H', 0.55, -1.0, -1.03]]) {
+      const u = n + (s > 0 ? 'L' : 'R') + 'u', l = n + (s > 0 ? 'L' : 'R') + 'l';
+      g.loft([{ p: [s * x * 0.7, 2.35, z], r: 0.36, w: W({ body: 0.7, [u]: 0.3 }), c: mix3(top, skin, 0.5) }, { p: [s * x, 1.85, z], r: 0.43, w: W({ [u]: 1 }), c: skin },
+        { p: [s * x, 1.35, z + 0.02], r: 0.37, w: W({ [u]: 1 }), c: skin }, { p: [s * x, 1.0, z2], r: 0.34, w: W({ [u]: 0.5, [l]: 0.5 }), c: mix3(skin, mud, 0.4) },
+        { p: [s * x, 0.6, z2 - 0.01], r: 0.31, w: W({ [l]: 1 }), c: mud }, { p: [s * x, 0.2, z2], r: 0.31, w: W({ [l]: 1 }), c: mud },
+        { p: [s * x, 0.05, z2 + 0.02], r: 0.36, w: W({ [l]: 1 }), c: [0.36, 0.27, 0.22] }], { seg: 18, sub: 3, capL0: 0.6, capL1: 0.12, up: [0, 0, 1] });
+    }
+  }
+  g.loft([{ p: [0, 2.8, -1.58], r: 0.07 }, { p: [0, 2.3, -1.82], r: 0.05 }, { p: [0, 1.62, -1.86], r: 0.04 }], { c: skin, w: W({ tail: 1 }), seg: 8 });
+  g.ellip([0, 1.49, -1.86], [0.07, 0.14, 0.07], [0.15, 0.12, 0.1], W({ tail: 1 }), { dir: [0, 1, 0] });
+}, matAnimal, [[0, 1.8, 0.3], [1.5, 1.9, 2.8]]);
+
+// --- giraffe
+const GIR = makeDef([
+  ['root', null, [0, 0, 0]], ['body', 'root', [0, 2.65, 0]], ['n1', 'body', [0, 3.0, 0.72]], ['n2', 'n1', [0, 3.95, 1.18]], ['head', 'n2', [0, 4.9, 1.6]], ['tail', 'body', [0, 2.75, -0.88]],
+  ...legBones([0.25, 2.55, 0.55, 1.28, 0.58], [0.24, 2.45, -0.65, 1.22, -0.78])
+], (g, W) => {
+  const c = [1, 0.96, 0.92], hoof = [0.15, 0.12, 0.1], mane = [0.32, 0.18, 0.1];
+  g.loft([{ p: [0, 2.6, -0.98], r: [0.33, 0.4] }, { p: [0, 2.64, -0.62], r: [0.44, 0.5] }, { p: [0, 2.7, -0.1], r: [0.48, 0.56] }, { p: [0, 2.84, 0.4], r: [0.46, 0.62] }, { p: [0, 3.0, 0.78], r: [0.36, 0.5], w: W({ body: 0.6, n1: 0.4 }) }],
+    { c, w: W({ body: 1 }), seg: 24, sub: 4, tile: 1.3, capL1: 0.5, capU: 1 });
+  const neckK = [[0, 2.98, 0.6, 0.3, 0.42, { body: 0.5, n1: 0.5 }], [0, 3.42, 0.9, 0.22, 0.3, { n1: 1 }], [0, 3.95, 1.16, 0.17, 0.22, { n1: 0.5, n2: 0.5 }], [0, 4.45, 1.42, 0.14, 0.17, { n2: 1 }], [0, 4.86, 1.6, 0.12, 0.14, { n2: 0.4, head: 0.6 }]];
+  g.loft(neckK.map(k => ({ p: k.slice(0, 3), r: [k[3], k[4]], w: W(k[5]) })), { c, seg: 18, sub: 4, tile: 1.3, cap0: false, capL1: 0.6 });
+  g.loft(neckK.map(k => ({ p: [0, k[1] + k[4] * 0.92, k[2] - k[4] * 0.45], r: [0.025, 0.06], w: W(k[5]) })), { c: mane, seg: 8, sub: 4, up: [1, 0, 0] });
+  g.loft([{ p: [0, 4.95, 1.52], r: [0.13, 0.15] }, { p: [0, 4.98, 1.74], r: [0.12, 0.14] }, { p: [0, 4.85, 2.04], r: [0.085, 0.1] }, { p: [0, 4.74, 2.2], r: [0.07, 0.075] }],
+    { c, w: W({ head: 1 }), seg: 16, tile: 1.3, capL1: 0.7 });
+  for (const s of [1, -1]) {
+    g.loft([{ p: [s * 0.05, 5.05, 1.6], r: 0.03 }, { p: [s * 0.07, 5.24, 1.58], r: 0.025 }], { c: [0.4, 0.28, 0.18], w: W({ head: 1 }), seg: 8 });
+    g.ellip([s * 0.075, 5.27, 1.58], [0.04, 0.04, 0.04], [0.12, 0.08, 0.06], W({ head: 1 }), { seg: 8 });
+    g.loft([{ p: [s * 0.11, 5.02, 1.55], r: [0.03, 0.05] }, { p: [s * 0.3, 5.04, 1.48], r: [0.02, 0.04] }], { c, w: W({ head: 1 }), seg: 8 });
+    g.ellip([s * 0.12, 4.98, 1.82], [0.03, 0.03, 0.03], [0.05, 0.04, 0.04], W({ head: 1 }), { seg: 8 });
+    const fu = s > 0 ? 'FLu' : 'FRu', fl = s > 0 ? 'FLl' : 'FRl', hu = s > 0 ? 'HLu' : 'HRu', hl = s > 0 ? 'HLl' : 'HRl', x = 0.25 * s, xh = 0.24 * s;
+    g.loft([{ p: [x * 0.8, 2.85, 0.55], r: 0.21, w: W({ body: 0.6, [fu]: 0.4 }) }, { p: [x, 2.4, 0.55], r: 0.16, w: W({ [fu]: 1 }) }, { p: [x, 1.8, 0.56], r: 0.1, w: W({ [fu]: 1 }) },
+      { p: [x, 1.28, 0.58], r: 0.09, w: W({ [fu]: 0.5, [fl]: 0.5 }) }, { p: [x, 0.7, 0.58], r: 0.06, w: W({ [fl]: 1 }) }, { p: [x, 0.14, 0.6], r: 0.07, w: W({ [fl]: 1 }) },
+      { p: [x, 0.04, 0.63], r: 0.08, w: W({ [fl]: 1 }), c: hoof }], { c, seg: 12, sub: 3, cap0: false, capL1: 0.2, tile: 0.9 });
+    g.loft([{ p: [xh * 0.8, 2.75, -0.66], r: 0.25, w: W({ body: 0.6, [hu]: 0.4 }) }, { p: [xh, 2.15, -0.6], r: 0.17, w: W({ [hu]: 1 }) }, { p: [xh, 1.62, -0.72], r: 0.1, w: W({ [hu]: 1 }) },
+      { p: [xh, 1.22, -0.78], r: 0.085, w: W({ [hu]: 0.5, [hl]: 0.5 }) }, { p: [xh, 0.62, -0.7], r: 0.06, w: W({ [hl]: 1 }) }, { p: [xh, 0.14, -0.66], r: 0.07, w: W({ [hl]: 1 }) },
+      { p: [xh, 0.04, -0.62], r: 0.08, w: W({ [hl]: 1 }), c: hoof }], { c, seg: 12, sub: 3, cap0: false, capL1: 0.2, tile: 0.9 });
+  }
+  g.loft([{ p: [0, 2.85, -0.92], r: 0.045 }, { p: [0, 2.2, -1.02], r: 0.035 }, { p: [0, 1.6, -1.02], r: 0.03 }], { c: [0.7, 0.5, 0.35], w: W({ tail: 1 }), seg: 7 });
+  g.ellip([0, 1.45, -1.02], [0.06, 0.16, 0.06], [0.1, 0.07, 0.05], W({ tail: 1 }), { dir: [0, 1, 0] });
+}, matGiraffe, [[0, 2.8, 0.5], [1.0, 2.8, 2.0]]);
+
+// --- zebra & wildebeest share a horse-like skeleton
+const EQB = [['root', null, [0, 0, 0]], ['body', 'root', [0, 1.1, 0]], ['neck', 'body', [0, 1.28, 0.55]], ['head', 'neck', [0, 1.6, 0.93]], ['tail', 'body', [0, 1.25, -0.78]],
+  ...legBones([0.16, 1.0, 0.5, 0.52, 0.52], [0.16, 1.05, -0.55, 0.5, -0.65])];
+function equidLegs(g, W, c, hoof, thick = 1) {
+  for (const s of [1, -1]) {
+    const fu = s > 0 ? 'FLu' : 'FRu', fl = s > 0 ? 'FLl' : 'FRl', hu = s > 0 ? 'HLu' : 'HRu', hl = s > 0 ? 'HLl' : 'HRl', x = 0.16 * s;
+    g.loft([{ p: [x * 0.8, 1.22, 0.5], r: 0.13 * thick, w: W({ body: 0.6, [fu]: 0.4 }) }, { p: [x, 0.95, 0.5], r: 0.1 * thick, w: W({ [fu]: 1 }) }, { p: [x, 0.72, 0.52], r: 0.065, w: W({ [fu]: 1 }) },
+      { p: [x, 0.52, 0.52], r: 0.055, w: W({ [fu]: 0.5, [fl]: 0.5 }) }, { p: [x, 0.3, 0.52], r: 0.04, w: W({ [fl]: 1 }) }, { p: [x, 0.1, 0.54], r: 0.045, w: W({ [fl]: 1 }) },
+      { p: [x, 0.03, 0.57], r: 0.05, w: W({ [fl]: 1 }), c: hoof }], { c, seg: 12, sub: 3, cap0: false, capL1: 0.2, tile: 0.55, vS: 1 });
+    g.loft([{ p: [x * 0.8, 1.25, -0.55], r: 0.16 * thick, w: W({ body: 0.6, [hu]: 0.4 }) }, { p: [x, 0.98, -0.5], r: 0.12 * thick, w: W({ [hu]: 1 }) }, { p: [x, 0.74, -0.6], r: 0.065, w: W({ [hu]: 1 }) },
+      { p: [x, 0.5, -0.65], r: 0.055, w: W({ [hu]: 0.5, [hl]: 0.5 }) }, { p: [x, 0.28, -0.62], r: 0.04, w: W({ [hl]: 1 }) }, { p: [x, 0.1, -0.6], r: 0.045, w: W({ [hl]: 1 }) },
+      { p: [x, 0.03, -0.57], r: 0.05, w: W({ [hl]: 1 }), c: hoof }], { c, seg: 12, sub: 3, cap0: false, capL1: 0.2, tile: 0.55, vS: 1 });
+  }
+}
+const ZEB = makeDef(EQB, (g, W) => {
+  const c = [1, 1, 1], dark = [0.12, 0.1, 0.1];
+  g.loft([{ p: [0, 1.1, -0.84], r: [0.2, 0.27] }, { p: [0, 1.13, -0.6], r: [0.27, 0.36] }, { p: [0, 1.09, -0.1], r: [0.29, 0.38] }, { p: [0, 1.11, 0.35], r: [0.27, 0.4] }, { p: [0, 1.18, 0.62], r: [0.21, 0.33], w: W({ body: 0.7, neck: 0.3 }) }],
+    { c, w: W({ body: 1 }), seg: 24, sub: 4, tile: 0.55, vS: 1, capL1: 0.5, capU: 2.2 });
+  const nk = [[0, 1.2, 0.48, 0.2, 0.3, { body: 0.5, neck: 0.5 }], [0, 1.38, 0.72, 0.14, 0.24, { neck: 1 }], [0, 1.56, 0.9, 0.11, 0.17, { neck: 0.5, head: 0.5 }]];
+  g.loft(nk.map(k => ({ p: k.slice(0, 3), r: [k[3], k[4]], w: W(k[5]) })), { c, seg: 16, sub: 4, tile: 0.4, vS: 1, cap0: false, capL1: 0.5 });
+  g.loft(nk.map(k => ({ p: [0, k[1] + k[4] * 0.85, k[2] - k[4] * 0.5], r: [0.02, 0.07], w: W(k[5]) })), { c, seg: 8, sub: 4, up: [1, 0, 0], tile: 0.3, vS: 1 });
+  g.loft([{ p: [0, 1.63, 0.92], r: [0.1, 0.13] }, { p: [0, 1.55, 1.05], r: [0.1, 0.12] }, { p: [0, 1.36, 1.2], r: [0.075, 0.09] }, { p: [0, 1.2, 1.3], r: [0.065, 0.075], c: dark }],
+    { c, w: W({ head: 1 }), seg: 14, tile: 0.3, vS: 1, capL1: 0.7 });
+  for (const s of [1, -1]) {
+    g.loft([{ p: [s * 0.06, 1.7, 0.92], r: [0.03, 0.045] }, { p: [s * 0.09, 1.86, 0.88], r: [0.02, 0.03] }], { c: [0.9, 0.88, 0.85], w: W({ head: 1 }), seg: 8, capL1: 1.4 });
+    g.ellip([s * 0.085, 1.56, 1.02], [0.025, 0.025, 0.025], [0.04, 0.03, 0.03], W({ head: 1 }), { seg: 8 });
+  }
+  equidLegs(g, W, c, dark);
+  g.loft([{ p: [0, 1.35, -0.84], r: 0.03 }, { p: [0, 1.05, -0.94], r: 0.025 }, { p: [0, 0.8, -0.95], r: 0.022 }], { c, w: W({ tail: 1 }), seg: 7 });
+  g.ellip([0, 0.66, -0.95], [0.045, 0.13, 0.045], dark, W({ tail: 1 }), { dir: [0, 1, 0] });
+}, matZebra, [[0, 1.0, 0.2], [0.6, 1.0, 1.4]]);
+const WIL = makeDef(EQB, (g, W) => {
+  const c = [0.36, 0.32, 0.31], c2 = [0.27, 0.24, 0.24], dark = [0.08, 0.07, 0.07];
+  g.loft([{ p: [0, 1.0, -0.82], r: [0.19, 0.26] }, { p: [0, 1.02, -0.56], r: [0.25, 0.33] }, { p: [0, 1.06, -0.05], r: [0.28, 0.38] }, { p: [0, 1.15, 0.35], r: [0.28, 0.43] }, { p: [0, 1.24, 0.6], r: [0.22, 0.36], w: W({ body: 0.7, neck: 0.3 }) }],
+    { c, c2, w: W({ body: 1 }), seg: 22, sub: 4, capL1: 0.5, colFn: (col, sa, ca, p) => mix3(col, c2, 0.5 * sstep(0.5, 0.9, Math.sin(p[2] * 28) * 0.5 + 0.5) * sstep(-0.3, 0.4, p[2])) });
+  const nk = [[0, 1.25, 0.5, 0.2, 0.32, { body: 0.5, neck: 0.5 }], [0, 1.35, 0.75, 0.16, 0.26, { neck: 1 }], [0, 1.47, 0.92, 0.13, 0.2, { neck: 0.5, head: 0.5 }]];
+  g.loft(nk.map(k => ({ p: k.slice(0, 3), r: [k[3], k[4]], w: W(k[5]) })), { c, c2, seg: 16, sub: 4, cap0: false, capL1: 0.5 });
+  g.loft(nk.map(k => ({ p: [0, k[1] + k[4] * 0.85, k[2] - k[4] * 0.5], r: [0.03, 0.08], w: W(k[5]) })), { c: dark, seg: 8, sub: 4, up: [1, 0, 0] });
+  g.loft([{ p: [0, 1.2, 0.8], r: [0.03, 0.06] }, { p: [0, 1.06, 0.88], r: [0.02, 0.04] }], { c: dark, w: W({ neck: 1 }), seg: 8, up: [1, 0, 0] });
+  g.loft([{ p: [0, 1.52, 0.93], r: [0.1, 0.13] }, { p: [0, 1.46, 1.08], r: [0.09, 0.11] }, { p: [0, 1.3, 1.26], r: [0.075, 0.085] }, { p: [0, 1.18, 1.38], r: [0.085, 0.075], c: dark }],
+    { c: [0.3, 0.27, 0.27], w: W({ head: 1 }), seg: 14, capL1: 0.6 });
+  for (const s of [1, -1]) {
+    g.loft([{ p: [s * 0.07, 1.6, 0.98], r: 0.04 }, { p: [s * 0.22, 1.62, 0.96], r: 0.03 }, { p: [s * 0.28, 1.76, 0.99], r: 0.018 }], { c: [0.35, 0.33, 0.3], w: W({ head: 1 }), seg: 8 });
+    g.loft([{ p: [s * 0.1, 1.55, 0.92], r: [0.02, 0.04] }, { p: [s * 0.22, 1.52, 0.9], r: [0.015, 0.03] }], { c, w: W({ head: 1 }), seg: 7 });
+  }
+  equidLegs(g, W, [0.3, 0.27, 0.26], dark, 1.05);
+  g.loft([{ p: [0, 1.15, -0.82], r: 0.03 }, { p: [0, 0.9, -0.9], r: 0.025 }], { c: dark, w: W({ tail: 1 }), seg: 7 });
+  g.ellip([0, 0.68, -0.9], [0.05, 0.22, 0.05], dark, W({ tail: 1 }), { dir: [0, 1, 0] });
+}, matAnimal, [[0, 1.0, 0.2], [0.6, 1.0, 1.4]]);
+
+// --- lion (resting sphinx pose)
+const LION_B = [['root', null, [0, 0, 0]], ['body', 'root', [0, 0.42, 0]], ['head', 'body', [0, 0.8, 0.68]], ['t1', 'body', [0, 0.4, -0.85]], ['t2', 't1', [0.4, 0.08, -1.05]]];
+const mkLion = male => makeDef(LION_B, (g, W) => {
+  const c = [0.64, 0.48, 0.32], c2 = [0.8, 0.7, 0.56], mane = [0.36, 0.21, 0.12];
+  g.loft([{ p: [0, 0.36, -0.8], r: [0.26, 0.26] }, { p: [0, 0.4, -0.45], r: [0.33, 0.32] }, { p: [0, 0.4, 0.0], r: [0.3, 0.3] }, { p: [0, 0.45, 0.4], r: [0.31, 0.37] }, { p: [0, 0.56, 0.62], r: [0.22, 0.3], w: W({ body: 0.5, head: 0.5 }) }],
+    { c, c2, w: W({ body: 1 }), seg: 22, sub: 4, capL1: 0.6 });
+  for (const s of [1, -1]) {
+    g.ellip([s * 0.24, 0.38, -0.46], [0.17, 0.26, 0.32], c, W({ body: 1 }));
+    g.loft([{ p: [s * 0.17, 0.38, 0.42], r: 0.12 }, { p: [s * 0.19, 0.14, 0.72], r: 0.09 }, { p: [s * 0.18, 0.08, 1.02], r: 0.075 }], { c, w: W({ body: 1 }), seg: 10, cap0: false, up: [0, 1, 0] });
+    g.ellip([s * 0.18, 0.06, 1.1], [0.09, 0.06, 0.11], c2, W({ body: 1 }), { seg: 10 });
+    g.loft([{ p: [s * 0.33, 0.24, -0.36], r: 0.08 }, { p: [s * 0.33, 0.07, -0.06], r: 0.07 }], { c, w: W({ body: 1 }), seg: 9, up: [0, 1, 0] });
+    g.ellip([s * 0.13, 1.0, 0.72], [0.04, 0.045, 0.025], [0.45, 0.3, 0.2], W({ head: 1 }), { seg: 8 });
+    g.ellip([s * 0.08, 0.93, 0.95], [0.022, 0.016, 0.018], [0.08, 0.06, 0.04], W({ head: 1 }), { seg: 8 });
+  }
+  g.loft([{ p: [0, 0.84, 0.66], r: [0.15, 0.17] }, { p: [0, 0.89, 0.8], r: [0.17, 0.17] }, { p: [0, 0.86, 0.95], r: [0.14, 0.13] }, { p: [0, 0.79, 1.08], r: [0.11, 0.09] }],
+    { c, c2, w: W({ head: 1 }), seg: 16, capL0: 0.6, capL1: 0.5 });
+  g.ellip([0, 0.75, 1.02], [0.08, 0.05, 0.08], c2, W({ head: 1 }), { seg: 10 });
+  g.ellip([0, 0.82, 1.14], [0.035, 0.025, 0.025], [0.25, 0.14, 0.12], W({ head: 1 }), { seg: 8 });
+  if (male) { const fur = p => 1 + 0.12 * (vnoise(p[0] * 9, p[1] * 9 + p[2] * 9) - 0.5);
+    g.ellip([0, 0.86, 0.7], [0.36, 0.4, 0.3], mane, W({ head: 0.75, body: 0.25 }), { disp: fur, seg: 22, c2: [0.3, 0.16, 0.08] });
+    g.ellip([0, 0.6, 0.55], [0.3, 0.3, 0.26], mane, W({ body: 1 }), { disp: fur, c2: [0.3, 0.16, 0.08] }); }
+  g.loft([{ p: [0, 0.4, -0.85], r: 0.045, w: W({ t1: 1 }) }, { p: [0.2, 0.12, -1.05], r: 0.04, w: W({ t1: 0.5, t2: 0.5 }) }, { p: [0.55, 0.06, -1.02], r: 0.035, w: W({ t2: 1 }) }, { p: [0.82, 0.1, -0.82], r: 0.03, w: W({ t2: 1 }) }], { c, seg: 7, up: [0, 1, 0] });
+  g.ellip([0.9, 0.11, -0.74], [0.06, 0.06, 0.1], mane, W({ t2: 1 }), { dir: [0.6, 0, 0.8] });
+}, matAnimal, [[0, 0.6, 0.2], [1.2, 0.8, 1.4]]);
+const LIONF = mkLion(false), LIONM = mkLion(true);
+
+const animals = [];
+function spawn(def, o) {
+  const e = new pc.Entity(); app.root.addChild(e);
+  const bones = [], B = {};
+  def.bones.forEach(([n, par, p]) => { const be = new pc.Entity(n); const pp = par ? def.bones[def.idx[par]][2] : [0, 0, 0];
+    be.setLocalPosition(p[0] - pp[0], p[1] - pp[1], p[2] - pp[2]); (par ? bones[def.idx[par]] : e).addChild(be); bones.push(be); B[n] = be; });
+  const mi = new pc.MeshInstance(def.mesh, def.mat); const si = new pc.SkinInstance(def.skin); si.bones = bones; mi.skinInstance = si;
+  e.addComponent('render', { meshInstances: [mi], castShadows: true, receiveShadows: true }); mi.setCustomAabb(def.aabb);
+  const s = o.scale ?? 1; e.setLocalScale(s, s, s);
+  const a = { e, B, bodyY: B.body.getLocalPosition().y, phase: Math.random(), seed: Math.random() * 100, ...o };
+  animals.push(a); return a;
+}
+const setR = (b, x, y, z) => b.setLocalEulerAngles(x, y, z);
+function walkLegs(a, ph, A, K, duty, offs) {
+  for (const k in offs) { const s = ((ph + offs[k]) % 1 + 1) % 1; let th, kn = 0;
+    if (s < duty) th = lerp(A, -A, s / duty); else { const u = (s - duty) / (1 - duty); th = lerp(-A, A, u * u * (3 - 2 * u)); kn = Math.sin(Math.PI * u) * K; }
+    setR(a.B[k + 'u'], -th * DEG, 0, 0); setR(a.B[k + 'l'], kn * DEG, 0, 0); }
+}
+const WALK = { HL: 0, FL: 0.25, HR: 0.5, FR: 0.75 }, PACE = { HL: 0, FL: 0.06, HR: 0.5, FR: 0.56 };
+function standLegs(a) { for (const k of ['FL', 'FR', 'HL', 'HR']) { setR(a.B[k + 'u'], 0, 0, 0); setR(a.B[k + 'l'], 0, 0, 0); } }
+function placeOn(a, x, z, yaw) { a.e.setPosition(x, H(x, z), z); a.e.setEulerAngles(0, yaw * DEG, 0); a.x = x; a.z = z; a.yaw = yaw; }
+
+// elephant family walks a stadium loop around the waterhole
+const LOOP = { cx: -2.5, cz: 0, L: 34, R: 19.5 }; LOOP.len = 4 * LOOP.L + TAU * LOOP.R;
+function loopAt(s) { const { cx, cz, L, R } = LOOP; s = ((s % LOOP.len) + LOOP.len) % LOOP.len;
+  if (s < 2 * L) return [cx + R, cz + L - s, 0, -1]; s -= 2 * L;
+  if (s < Math.PI * R) { const a = s / R; return [cx + R * Math.cos(a), cz - L - R * Math.sin(a), -Math.sin(a), -Math.cos(a)]; } s -= Math.PI * R;
+  if (s < 2 * L) return [cx - R, cz - L + s, 0, 1]; s -= 2 * L;
+  const a = s / R; return [cx - R * Math.cos(a), cz + L + R * Math.sin(a), Math.sin(a), Math.cos(a)]; }
+console.assert([2 * LOOP.L, 2 * LOOP.L + Math.PI * LOOP.R, 4 * LOOP.L + Math.PI * LOOP.R].every(s => Math.hypot(loopAt(s - 1e-4)[0] - loopAt(s + 1e-4)[0], loopAt(s - 1e-4)[1] - loopAt(s + 1e-4)[1]) < 0.01), 'loop continuity');
+const ELE_SPEED = 1.25, ELE_S0 = 40;
+const eleFam = [
+  { scale: 1.08, gap: 0 }, { scale: 0.96, gap: 6.2 }, { scale: 0.5, gap: 9.4, calf: 1.7 }, { scale: 0.92, gap: 12.2 }, { scale: 0.62, gap: 17.0 }, { scale: 1.0, gap: 21.2 }
+].map((o, i) => spawn(ELE, { kind: 'ele', name: o.scale < 0.7 ? 'Elephant Calf · 아기 코끼리' : 'African Elephant · 아프리카코끼리', h: 3.2 * o.scale, fd: 13 * Math.max(o.scale, 0.7), ...o }));
+// giraffes
+const girs = [spawn(GIR, { kind: 'gir', name: 'Giraffe · 기린', h: 5.0, fd: 13, scale: 1.0, browse: [-10, 14, 2.4, 0.4] }),
+  spawn(GIR, { kind: 'gir', name: 'Giraffe · 기린', h: 4.6, fd: 13, scale: 0.92, browse: [-10, 14, 2.6, 2.6] }),
+  spawn(GIR, { kind: 'gir', name: 'Giraffe · 기린', h: 4.8, fd: 13, scale: 0.97, walker: { cx: -27, cz: 23, r: 7.5, sp: 0.75 } })];
+// zebra herd: wander, graze, drink
+const ZC = [7, -9];
+const zebs = []; for (let i = 0; i < (SMALL ? 7 : 11); i++) { const z = spawn(ZEB, { kind: 'zeb', name: 'Plains Zebra · 얼룩말', h: 1.4, fd: 6.5, scale: 0.95 + Math.random() * 0.12 });
+  const a = i / 11 * TAU, d = 2 + Math.random() * 5; z.tx = ZC[0] + Math.cos(a) * d; z.tz = ZC[1] + Math.sin(a) * d; placeOn(z, z.tx, z.tz, Math.random() * TAU); z.state = 'graze'; z.timer = Math.random() * 6; z.head = 1; zebs.push(z); }
+// wildebeest column far away (crossing in front of the sun)
+const COL = { x: -50, speed: 1.6, half: 120 };
+const wils = []; for (let i = 0; i < (SMALL ? 16 : 30); i++) { const w = spawn(WIL, { kind: 'wil', name: 'Blue Wildebeest · 누', h: 1.4, fd: 7, scale: 0.95 + Math.random() * 0.1 });
+  w.z0 = -COL.half + (i / 30) * 2 * COL.half * 0.55 + Math.random() * 2.5; w.dx = (Math.random() - 0.5) * 6 + (i % 3) * 1.2; w.phase = Math.random(); wils.push(w); }
+// lions on the kopje
+const LIONS = [[0.2, 0.3, 200, LIONM], [-1.6, -0.9, 150, LIONF], [1.8, -1.1, 230, LIONF], [-0.9, 1.6, 260, LIONF]];
+const lions = LIONS.map(([dx, dz, yaw, def], i) => { const l = spawn(def, { kind: 'lion', name: 'Lion · 사자', h: 0.9, fd: 8, scale: def === LIONM ? 1.12 : 0.95 });
+  l.e.setPosition(KOP.x + dx, kopTop(dx, dz), KOP.z + dz); l.e.setEulerAngles(0, yaw, 0); l.x = KOP.x + dx; l.z = KOP.z + dz; return l; });
+
+// ---------------- sprites: birds, vultures, dust, motes, fire ----------------
+const spriteVS = `
+attribute vec3 aPosition; attribute vec4 aData; attribute vec4 aExtra;
+uniform mat4 matrix_viewProjection; uniform mat4 matrix_view; uniform vec3 view_position;
+uniform float uTime; uniform float uNight; uniform vec3 uSunDir; uniform vec3 uLightCol; uniform vec3 uAmbTop; uniform vec4 uCol;
+varying vec2 vUv; varying vec4 vCol; varying float vType; varying float vFlap;
+void main(){
+  vec2 c = aData.xy; float s = aData.z; float type = aData.w;
+  vec3 p = aPosition; float size = 1.0; vec4 col = vec4(1.0); float flap = 0.0;
+  if (type < 0.5) {
+    float a = uTime * aExtra.y + aExtra.w;
+    p += vec3(cos(a) * aExtra.x, sin(uTime * 0.7 + s * 9.0) * aExtra.z, sin(a) * aExtra.x * 0.7);
+    flap = sin(uTime * 12.0 + s * 40.0); size = 0.3; col = vec4(0.05, 0.035, 0.04, 1.0);
+  } else if (type < 1.5) {
+    float a = uTime * aExtra.y + aExtra.w;
+    p += vec3(cos(a) * aExtra.x, sin(uTime * 0.3 + s * 7.0) * aExtra.z, sin(a) * aExtra.x);
+    flap = 0.12 + 0.08 * sin(uTime * 0.9 + s * 20.0) + 0.6 * max(0.0, sin(uTime * 0.5 + s * 13.0) - 0.85) * sin(uTime * 6.0); size = 1.3; col = vec4(0.045, 0.03, 0.035, 1.0);
+  } else if (type < 2.5) {
+    float age = fract(uTime * aExtra.w + s);
+    float z = mod(aExtra.y - uTime * uCol.y + uCol.z, 2.0 * uCol.z) - uCol.z;
+    p = vec3(uCol.x + aExtra.x, aPosition.y, z) + vec3(age * 1.8 + sin(s * 30.0) * 0.8, age * aExtra.z, age * 0.9);
+    size = (1.3 + age * 4.0) * (0.7 + 0.6 * fract(s * 13.0));
+    float ph = pow(max(dot(normalize(p - view_position), uSunDir), 0.0), 6.0);
+    col = vec4(uAmbTop * 0.8 + vec3(0.16, 0.1, 0.06) + uLightCol * (0.05 + 0.3 * ph), sin(3.1416 * age) * 0.16); col.rgb *= 1.0 - uNight * 0.88;
+  } else if (type < 3.5) {
+    p += vec3(sin(uTime * 0.13 + s * 20.0) * aExtra.x, sin(uTime * 0.11 + s * 31.0) * aExtra.y, cos(uTime * 0.12 + s * 17.0) * aExtra.x);
+    float ph = pow(max(dot(normalize(p - view_position), uSunDir), 0.0), 4.0);
+    size = 0.012 + 0.016 * fract(s * 7.0); float tw = 0.5 + 0.5 * sin(uTime * (1.0 + fract(s * 3.0) * 2.0) + s * 50.0);
+    col = vec4(uLightCol * (0.05 + 1.1 * ph) * tw * (1.0 - uNight), 1.0);
+  } else if (type < 4.5) {
+    float age = fract(uTime * (1.1 + fract(s * 5.0) * 0.8) + s);
+    p += vec3(sin(s * 40.0) * 0.2 * (1.0 - age) + sin(uTime * 3.0 + s) * 0.06 * age, age * 1.5, cos(s * 33.0) * 0.2 * (1.0 - age));
+    size = 0.48 * (1.0 - age * 0.75);
+    vec3 fc = mix(vec3(1.0, 0.72, 0.28), vec3(0.85, 0.18, 0.03), age);
+    col = vec4(fc * 2.0 * (1.0 - age) * uNight, 1.0);
+  } else if (type < 5.5) {
+    float age = fract(uTime * 0.35 * (0.6 + fract(s * 3.0)) + s);
+    p += vec3(sin(s * 21.0 + age * 4.0) * 0.6 * age, age * 4.0, cos(s * 17.0 + age * 3.0) * 0.6 * age);
+    size = 0.03; col = vec4(vec3(1.0, 0.5, 0.15) * 3.0 * (1.0 - age) * uNight, 1.0);
+  } else {
+    size = aExtra.x * (1.0 + 0.06 * sin(uTime * 13.0) + 0.05 * sin(uTime * 7.3)); col = vec4(vec3(1.0, 0.42, 0.1) * aExtra.y * uNight, 1.0);
+  }
+  vec3 right = vec3(matrix_view[0][0], matrix_view[1][0], matrix_view[2][0]);
+  vec3 up = vec3(matrix_view[0][1], matrix_view[1][1], matrix_view[2][1]);
+  vec3 wp = p + (right * c.x + up * c.y) * size;
+  vUv = c; vCol = col; vType = type; vFlap = flap;
+  gl_Position = matrix_viewProjection * vec4(wp, 1.0);
+}`;
+const spriteFS = `
+varying vec2 vUv; varying vec4 vCol; varying float vType; varying float vFlap;
+void main(){
+  float a;
+  if (vType < 1.5) {
+    vec2 q = vec2(abs(vUv.x), vUv.y);
+    vec2 A = vec2(0.0, -0.05), B = vec2(0.95, 0.08 + vFlap * 0.42);
+    vec2 pa = q - A, ba = B - A; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    float d = length(pa - ba * h); float th = (vType > 0.5 ? 0.15 : 0.12) * (1.0 - h * 0.65);
+    a = smoothstep(th, th - 0.05, d);
+    a = max(a, smoothstep(0.11, 0.06, length(vec2(vUv.x * 1.5, vUv.y + 0.05))));
+  } else { float r = dot(vUv, vUv); a = vType < 2.5 ? pow(max(0.0, 1.0 - r), 1.6) : pow(max(0.0, 1.0 - r), 2.5); }
+  a *= vCol.a; if (a < 0.004) discard;
+  gl_FragColor = vType < 2.5 ? vec4(vCol.rgb, a) : vec4(vCol.rgb * a, a);
+}`;
+const spriteAttrs = { aPosition: pc.SEMANTIC_POSITION, aData: pc.SEMANTIC_ATTR10, aExtra: pc.SEMANTIC_ATTR11 };
+const spriteMatA = shaderMat('savspriteA', spriteVS, spriteFS, spriteAttrs, { blend: pc.BLEND_NORMAL, depthWrite: false });
+const spriteMatB = shaderMat('savspriteB', spriteVS, spriteFS, spriteAttrs, { blend: pc.BLEND_ADDITIVE, depthWrite: false });
+function spriteMesh(list) {
+  const n = list.length, P = new Float32Array(n * 12), D = new Float32Array(n * 16), E = new Float32Array(n * 16), I = new Uint32Array(n * 6), C = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  list.forEach((s, i) => { const sd = s.seed ?? R0(); for (let k = 0; k < 4; k++) { const v = i * 4 + k; P.set(s.pos, v * 3); D.set([C[k][0], C[k][1], sd, s.type], v * 4); E.set(s.extra, v * 4); }
+    I.set([i * 4, i * 4 + 1, i * 4 + 2, i * 4, i * 4 + 2, i * 4 + 3], i * 6); });
+  const m = new pc.Mesh(device); m.setPositions(P); m.setVertexStream(pc.SEMANTIC_ATTR10, D, 4); m.setVertexStream(pc.SEMANTIC_ATTR11, E, 4); m.setIndices(I); m.update(); return m;
+}
+{
+  const A = [], B = [];
+  for (let i = 0; i < 16; i++) A.push({ pos: [WATER.x + (R0() - 0.5) * 3, 5 + R0() * 4, WATER.z + (R0() - 0.5) * 3], type: 0, extra: [7 + R0() * 4, 0.45 + R0() * 0.1, 0.8, R0() * 0.8] });
+  for (let i = 0; i < 9; i++) A.push({ pos: [-34 + (R0() - 0.5) * 16, 34 + R0() * 18, 4 + (R0() - 0.5) * 16], type: 1, extra: [14 + R0() * 14, (R0() < 0.5 ? 1 : -1) * (0.08 + R0() * 0.05), 2, R0() * TAU] });
+  for (let i = 0; i < (SMALL ? 90 : 170); i++) A.push({ pos: [0, H(COL.x, 0) - 0.4, 0], type: 2, extra: [(R0() - 0.5) * 10, R0() * 2 * COL.half * 0.6 - COL.half, 2.5 + R0() * 3, 0.06 + R0() * 0.05] });
+  for (let i = 0; i < (SMALL ? 90 : 180); i++) { const x = 2 + R0() * 22, z = (R0() - 0.5) * 30; B.push({ pos: [x, H(x, z) + 0.4 + R0() * 4, z], type: 3, extra: [1.5, 0.6, 0, 0] }); }
+  const fy = H(FIRE[0], FIRE[1]);
+  for (let i = 0; i < 40; i++) B.push({ pos: [FIRE[0], fy + 0.1, FIRE[1]], type: 4, extra: [0, 0, 0, 0] });
+  for (let i = 0; i < 26; i++) B.push({ pos: [FIRE[0], fy + 0.3, FIRE[1]], type: 5, extra: [0, 0, 0, 0] });
+  B.push({ pos: [FIRE[0], fy + 0.5, FIRE[1]], type: 6, extra: [2.6, 0.5, 0, 0] }, { pos: [FIRE[0], fy + 0.4, FIRE[1]], type: 6, extra: [7, 0.12, 0, 0] });
+  addMesh(app.root, spriteMesh(A), spriteMatA, { cast: false, receive: false, nocull: true });
+  addMesh(app.root, spriteMesh(B), spriteMatB, { cast: false, receive: false, nocull: true });
+}
+
+// ---------------- post ----------------
+const frame = new pc.CameraFrame(app, cam.camera);
+frame.rendering.toneMapping = pc.TONEMAP_ACES;
+frame.rendering.samples = SMALL ? 1 : 4;
+frame.bloom.intensity = 0.02; frame.bloom.blurLevel = 12;
+frame.vignette.intensity = 0.45; frame.vignette.inner = 0.5; frame.vignette.outer = 1.15; frame.vignette.curvature = 0.6;
+frame.grading.enabled = true; frame.grading.saturation = 1.1; frame.grading.contrast = 1.06; frame.grading.brightness = 1.0;
+frame.update();
+
+// ---------------- time of day ----------------
+const n3 = (x, y, z) => norm3([x, y, z]);
+const TOD = [
+  { name: 'Sunset · 해질녘', sun: n3(-1, 0.075, 0.2), light: n3(-1, 0.13, 0.2), lc: [1.0, 0.62, 0.34], li: 3.2, top: [0.09, 0.06, 0.26], mid: [0.5, 0.17, 0.4], hor: [0.95, 0.38, 0.13], glow: [1.0, 0.42, 0.1],
+    disc: [2.5, 0.45, 0.09], ambT: [0.24, 0.2, 0.38], ambB: [0.28, 0.16, 0.1], fog: 0.0028, night: 0 },
+  { name: 'Starry Night · 별밤', sun: n3(-1, -0.45, 0.2), light: n3(0.5, 0.6, -0.65), lc: [0.55, 0.66, 0.95], li: 0.85, top: [0.004, 0.008, 0.03], mid: [0.015, 0.03, 0.08], hor: [0.05, 0.06, 0.14], glow: [0.03, 0.03, 0.07],
+    disc: [0, 0, 0], ambT: [0.07, 0.09, 0.19], ambB: [0.025, 0.025, 0.04], fog: 0.0035, night: 1 },
+  { name: 'Sunrise · 해돋이', sun: n3(-1, 0.09, -0.62), light: n3(-1, 0.16, -0.62), lc: [1.0, 0.72, 0.48], li: 3.0, top: [0.14, 0.27, 0.6], mid: [0.82, 0.5, 0.58], hor: [1.0, 0.66, 0.42], glow: [1.0, 0.62, 0.32],
+    disc: [3.6, 1.7, 0.6], ambT: [0.28, 0.32, 0.5], ambB: [0.3, 0.22, 0.16], fog: 0.0042, night: 0 }
+];
+let todIdx = 0; const cur = JSON.parse(JSON.stringify(TOD[0]));
+const todBtn = document.getElementById('tod');
+todBtn.addEventListener('click', e => { e.stopPropagation(); todIdx = (todIdx + 1) % TOD.length; todBtn.textContent = TOD[todIdx].name; });
+const MOON = n3(0.55, 0.42, -0.72);
+const U = {}; const uni = (name, v) => { (U[name] ??= device.scope.resolve(name)).setValue(v); };
+const tq = new pc.Quat();
+function applyTod(dt, t) {
+  const tg = TOD[todIdx], k = 1 - Math.exp(-dt * 1.3);
+  for (const key of ['sun', 'light', 'lc', 'top', 'mid', 'hor', 'glow', 'disc', 'ambT', 'ambB']) for (let i = 0; i < 3; i++) cur[key][i] = lerp(cur[key][i], tg[key][i], k);
+  for (const key of ['li', 'fog', 'night']) cur[key] = lerp(cur[key], tg[key], k);
+  const sd = norm3(cur.sun), ld = norm3(cur.light);
+  uni('uTop', cur.top); uni('uMid', cur.mid); uni('uHor', cur.hor); uni('uGlow', cur.glow); uni('uSunDir', sd); uni('uDisc', cur.disc);
+  uni('uMoonDir', MOON); uni('uNight', cur.night); uni('uTime', t); uni('uSunR', 0.072); uni('uFogD', cur.fog);
+  uni('uAmbTop', cur.ambT); uni('uAmbBot', cur.ambB); const lc = scl3(cur.lc, cur.li); uni('uLightCol', lc);
+  uni('uWind', [0.8, -0.6]); uni('uCol', [COL.x, COL.speed, COL.half, 0]);
+  sun.setRotation(tq.setFromDirections(V(0, -1, 0), V(-ld[0], -ld[1], -ld[2])));
+  sun.light.color = new pc.Color(cur.lc[0], cur.lc[1], cur.lc[2]); sun.light.intensity = cur.li;
+  const fl = 0.8 + 0.12 * Math.sin(t * 13) + 0.08 * Math.sin(t * 7.7 + 1) + 0.05 * Math.sin(t * 23);
+  uni('uFire', [FIRE[0], H(FIRE[0], FIRE[1]) + 0.8, FIRE[1], cur.night * 2.2 * fl]); matEmber.emissiveIntensity = cur.night * 2.5 * fl; matEmber.update(); camp.enabled = cur.night > 0.05;
+}
+
+// ---------------- camera control ----------------
+const cs = { yaw: Math.PI / 2 + 0.05, pitch: 0.07, dist: SMALL ? 21 : 17, zoom: 1, tx: 14, ty: 2.4, tz: 0, idle: 99, vy: 0, vp: 0 };
+let follow = null; const nameEl = document.getElementById('aname');
+const ptrs = new Map(); let down = null, pinch0 = 0;
+canvas.addEventListener('pointerdown', e => { canvas.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptrs.size === 1) down = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, moved: false };
+  else { down = null; const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a[0] - b[0], a[1] - b[1]); } });
+canvas.addEventListener('pointermove', e => { if (!ptrs.has(e.pointerId)) return; ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptrs.size === 2) { const [a, b] = [...ptrs.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]); if (pinch0 > 0) cs.zoom = clamp(cs.zoom * pinch0 / d, 0.35, 2.4); pinch0 = d; cs.idle = 0; return; }
+  if (!down) return; const dx = e.clientX - down.lx, dy = e.clientY - down.ly; down.lx = e.clientX; down.ly = e.clientY;
+  if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) down.moved = true;
+  if (down.moved) { cs.vy = -dx * 0.005; cs.vp = dy * 0.004; cs.yaw += cs.vy; cs.pitch += cs.vp; cs.idle = 0; } });
+const up = e => { ptrs.delete(e.pointerId); if (down && !down.moved && e.type === 'pointerup') pick(e.clientX, e.clientY); down = null; if (ptrs.size < 2) pinch0 = 0; };
+canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
+canvas.addEventListener('wheel', e => { e.preventDefault(); cs.zoom = clamp(cs.zoom * Math.exp(e.deltaY * 0.001), 0.35, 2.4); cs.idle = 0; }, { passive: false });
+function pick(x, y) {
+  const near = cam.camera.screenToWorld(x, y, cam.camera.nearClip), far = cam.camera.screenToWorld(x, y, cam.camera.farClip);
+  const d = far.clone().sub(near).normalize(); let best = null, bt = 1e9;
+  for (const a of animals) { const p = a.e.getPosition(), s = a.e.getLocalScale().x, r = a.h * (a.kind === 'gir' ? 0.32 : 0.55);
+    const c = V(p.x, p.y + a.h * 0.55, p.z), oc = near.clone().sub(c), b = oc.dot(d), cc = oc.dot(oc) - r * r, h = b * b - cc;
+    if (h < 0) continue; const t = -b - Math.sqrt(h); if (t > 0 && t < bt) { bt = t; best = a; } }
+  follow = best === follow ? null : best;
+  if (follow) { nameEl.textContent = follow.name; nameEl.style.opacity = 0.9; cs.zoom = 1; } else nameEl.style.opacity = 0;
+}
+
+// ---------------- animation loop ----------------
+let now = 0;
+const tmpV = new pc.Vec3();
+app.on('update', dt => {
+  dt = Math.min(dt, 0.05); now += dt;
+  applyTod(dt, now);
+  // elephants
+  const sLead = ELE_S0 + now * ELE_SPEED;
+  for (const a of eleFam) {
+    const [x, z, tx, tz] = loopAt(sLead - a.gap);
+    let px = x, pz = z; if (a.calf) { px += -tz * a.calf; pz += tx * a.calf; }
+    placeOn(a, px, pz, Math.atan2(tx, tz));
+    const sc = a.e.getLocalScale().x, f = ELE_SPEED / sc * 0.65 / (2 * 0.36 * 1.75);
+    a.phase += dt * f; const ph = a.phase;
+    walkLegs(a, ph, 0.36, 0.55, 0.65, WALK);
+    a.B.body.setLocalPosition(0, a.bodyY + 0.035 * Math.sin(ph * TAU * 2), 0); setR(a.B.body, 0, 0, 1.6 * Math.sin(ph * TAU));
+    setR(a.B.neck, 2 * Math.sin(ph * TAU * 2 + 0.6), 0, 0);
+    const tw = now * 0.9 + a.seed;
+    setR(a.B.t1, 4 + 7 * Math.sin(tw), 4 * Math.sin(tw * 0.7), 0); setR(a.B.t2, 6 + 9 * Math.sin(tw - 0.8), 6 * Math.sin(tw * 0.7 - 0.6), 0); setR(a.B.t3, 10 + 16 * Math.sin(tw - 1.6) * Math.sin(tw * 0.31), 0, 0);
+    const ef = 14 + 16 * Math.sin(now * 1.1 + a.seed) * Math.max(0, Math.sin(now * 0.37 + a.seed * 2)) + 4 * Math.sin(now * 3.1 + a.seed);
+    setR(a.B.earL, 0, -ef, 4); setR(a.B.earR, 0, ef, -4);
+    setR(a.B.tail, 8 * Math.sin(ph * TAU), 0, 14 * Math.sin(now * 1.7 + a.seed));
+  }
+  // giraffes
+  for (const g of girs) {
+    if (g.walker) { const w = g.walker; g.ang = (g.ang ?? 1.2) + dt * w.sp / w.r; const x = w.cx + Math.cos(g.ang) * w.r, z = w.cz + Math.sin(g.ang) * w.r;
+      placeOn(g, x, z, Math.atan2(-Math.sin(g.ang), Math.cos(g.ang))); g.phase += dt * w.sp * 0.6 / (2 * 0.3 * 2.5); walkLegs(g, g.phase, 0.3, 0.7, 0.62, PACE);
+      setR(g.B.n1, -4 + 6 * Math.sin(g.phase * TAU), 0, 0); setR(g.B.n2, 3 * Math.sin(g.phase * TAU + 1), 0, 0); setR(g.B.head, 8, 0, 0);
+    } else { const [bx, bz, d, a0] = g.browse; if (g.x === undefined) placeOn(g, bx + Math.cos(a0) * d, bz + Math.sin(a0) * d, a0 + Math.PI + 0.5);
+      standLegs(g); const b = now * 0.35 + g.seed;
+      setR(g.B.n1, -16 + 6 * Math.sin(b), 6 * Math.sin(b * 0.6), 0); setR(g.B.n2, -10 + 8 * Math.sin(b * 1.3 + 1), 4 * Math.sin(b * 0.9), 0); setR(g.B.head, -12 + 14 * Math.sin(b * 1.7 + 2), 10 * Math.sin(b * 1.1), 0); }
+    setR(g.B.tail, 0, 0, 18 * Math.sin(now * 2.1 + g.seed));
+  }
+  // zebras
+  for (const z of zebs) {
+    z.timer -= dt; let moving = false;
+    if (z.state === 'graze') { if (z.timer < 0) { const a = Math.random() * TAU, d = 1.5 + Math.random() * 6; let tx = ZC[0] + Math.cos(a) * d, tz = ZC[1] + Math.sin(a) * d;
+        if (Math.random() < 0.3) { tx = WATER.x + 8.5 + Math.random() * 3; tz = WATER.z - 6 - Math.random() * 3; }
+        z.tx = tx; z.tz = tz; z.state = 'walk'; } }
+    else { const dx = z.tx - z.x, dz = z.tz - z.z, d = Math.hypot(dx, dz);
+      if (d < 0.25) { z.state = 'graze'; z.timer = 4 + Math.random() * 8; }
+      else { moving = true; let dy = Math.atan2(dx, dz) - z.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); const yaw = z.yaw + clamp(dy, -dt * 1.5, dt * 1.5);
+        const sp = 0.9 * sstep(0.5, 0.0, Math.abs(dy)) + 0.15; placeOn(z, z.x + Math.sin(yaw) * sp * dt, z.z + Math.cos(yaw) * sp * dt, yaw); z.phase += dt * sp * 0.65 / (2 * 0.32 * 1.0); } }
+    z.head = lerp(z.head, moving ? 0 : 1, 1 - Math.exp(-dt * 1.5));
+    if (moving) walkLegs(z, z.phase, 0.32, 0.8, 0.62, WALK); else standLegs(z);
+    const gb = Math.sin(now * 2.3 + z.seed) * z.head;
+    setR(z.B.neck, z.head * 62 + 4 * gb + (1 - z.head) * 3 * Math.sin(z.phase * TAU * 2), 0, 0); setR(z.B.head, z.head * 22, 0, 0);
+    setR(z.B.tail, 10, 0, 22 * Math.sin(now * 2.7 + z.seed));
+  }
+  // wildebeest column
+  for (const w of wils) {
+    const span = 2 * COL.half, z = ((w.z0 - now * COL.speed + COL.half) % span + span) % span - COL.half, x = COL.x + w.dx + Math.sin(z * 0.05 + w.dx) * 2;
+    placeOn(w, x, z, Math.PI + Math.sin(z * 0.05 + w.dx) * 0.1); w.phase += dt * COL.speed * 0.62 / (2 * 0.34 * 1.0);
+    walkLegs(w, w.phase, 0.34, 0.85, 0.62, WALK); setR(w.B.neck, 18 + 4 * Math.sin(w.phase * TAU * 2), 0, 0); setR(w.B.head, 10, 0, 0); setR(w.B.tail, 15, 0, 20 * Math.sin(now * 3 + w.seed));
+  }
+  // lions
+  for (const l of lions) { const b = now * 0.4 + l.seed;
+    setR(l.B.head, 6 * Math.sin(b * 0.7), 28 * Math.sin(b * 0.31) * Math.sin(b * 0.13 + 1), 0); l.B.body.setLocalScale(1, 1 + 0.02 * Math.sin(now * 1.6 + l.seed), 1);
+    setR(l.B.t1, 0, 10 * Math.sin(now * 0.9 + l.seed), 0); setR(l.B.t2, 0, 25 * Math.sin(now * 1.3 + l.seed), 0); }
+
+  // camera
+  cs.idle += dt;
+  if (!down) { cs.vy *= Math.pow(0.03, dt); cs.vp *= Math.pow(0.03, dt); cs.yaw += cs.vy; cs.pitch += cs.vp; }
+  let tx, ty, tz, dist;
+  if (follow) { const p = follow.e.getPosition(); tx = p.x; ty = p.y + follow.h * 0.55; tz = p.z; dist = follow.fd; cs.pitch = Math.max(cs.pitch, 0.12); cs.yaw += dt * 0.06 * sstep(3, 6, cs.idle); }
+  else {
+    const lead = eleFam[1].e.getPosition(), onNear = lead.x > 10 ? 1 : 0;
+    tx = 14; ty = 2.4; tz = lerp(0, clamp(lead.z, -10, 10), onNear) * 0.8; dist = SMALL ? 21 : 17;
+    const auto = sstep(4, 9, cs.idle), dy = Math.PI / 2 + 0.05 + 0.3 * Math.sin(now * 0.04) - cs.yaw;
+    cs.yaw += Math.atan2(Math.sin(dy), Math.cos(dy)) * dt * 0.25 * auto; cs.pitch += (0.07 + 0.03 * Math.sin(now * 0.07) - cs.pitch) * dt * 0.25 * auto;
+    cs.zoom += (1 - cs.zoom) * dt * 0.15 * auto;
+  }
+  const kk = 1 - Math.exp(-dt * 2.0); cs.tx = lerp(cs.tx, tx, kk); cs.ty = lerp(cs.ty, ty, kk); cs.tz = lerp(cs.tz, tz, kk); cs.dist = lerp(cs.dist, dist, kk);
+  cs.pitch = clamp(cs.pitch, -0.05, 1.25);
+  const D = cs.dist * cs.zoom, cp = Math.cos(cs.pitch);
+  let cx = cs.tx + Math.sin(cs.yaw) * cp * D, cz = cs.tz + Math.cos(cs.yaw) * cp * D, cy = cs.ty + Math.sin(cs.pitch) * D;
+  { const kx = cx - KOP.x, kz = cz - KOP.z, kd = Math.hypot(kx, kz); if (kd < 7) { cx = KOP.x + kx / kd * 7; cz = KOP.z + kz / kd * 7; } }
+  for (const a of animals) { if (a === follow) continue; const p = a.e.getPosition(), dx = cx - p.x, dz = cz - p.z, d = Math.hypot(dx, dz), r = a.h * 0.9;
+    if (d < r && cy < p.y + a.h * 1.3) { cx = p.x + dx / d * r; cz = p.z + dz / d * r; } }
+  cy = Math.max(cy, H(cx, cz) + (follow ? 1.6 : 0.7));
+  cam.setPosition(cx, cy, cz); cam.lookAt(cs.tx, cs.ty, cs.tz);
+  sky.setPosition(cx, cy, cz);
+  uni('uCamPos', [cx, cy, cz]);
+  // mirrored camera for the waterhole reflection
+  ensureRT();
+  const fw = cam.forward; reflCam.setPosition(cx, 2 * WATER.y - cy, cz);
+  reflCam.lookAt(cx + fw.x, 2 * WATER.y - (cy + fw.y), cz + fw.z);
+  reflCam.camera.fov = cam.camera.fov;
+  const view = reflCam.getWorldTransform().clone().invert();
+  waterMat.setParameter('uReflVP', new pc.Mat4().mul2(reflCam.camera.projectionMatrix, view).data);
+});
+app.start();
+</script>
+</body>
+</html>

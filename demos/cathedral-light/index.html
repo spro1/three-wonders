@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cathedral of Light — Three Wonders</title>
+<meta name="demo:title" content="Cathedral of Light">
+<meta name="demo:description" content="Sunlight pours through towering stained glass into a Gothic nave, painting the stone with colour.">
+<meta name="demo:tags" content="Volumetric Light, Procedural Architecture">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; cursor: grab; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; color: rgba(255,255,255,.65); transition: color .3s; }
+  .back:hover { color: #fff; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 200; font-size: clamp(26px, 5.2vw, 58px); letter-spacing: .24em; text-transform: uppercase; line-height: 1.05; color: rgba(255,255,255,.9); }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .16em; color: rgba(255,255,255,.55); }
+  .sun { right: 26px; bottom: 32px; pointer-events: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; font-size: 12px; letter-spacing: .22em; color: rgba(255,255,255,.7); }
+  .sun input { width: 160px; accent-color: #e2a84a; margin: 0; }
+  @media (max-width: 700px) { .sun { top: 18px; bottom: auto; right: 18px; } .sun input { width: 120px; } }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Cathedral of Light</h1><p>Drag to look around · wheel or slider moves the sun · click to release the doves</p></div>
+<label class="ui sun"><span id="sunLabel">☀ 10:30</span><input id="sunRange" type="range" min="0" max="1000" value="200" aria-label="Time of day"></label>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const small = innerWidth < 700;
+const TAU = Math.PI * 2;
+// Nave layout: 9 bays of 6 m from the west wall (z=6) to the apse (z=-48); nave ±6, aisles to ±12.
+const BAY = 6, NB = 9, Z0 = 6, ZE = Z0 - NB * BAY;
+const pA = u => { u = Math.min(Math.max(u, 0), 1); return Math.sqrt(Math.max(4 - (u + 1) ** 2, 0)) / Math.sqrt(3); }; // equilateral pointed arch, 1 at apex
+const fN = x => 21 + 7 * pA(Math.abs(x) / 6);          // nave transverse vault profile
+const fC = zl => 21 + 7 * pA(Math.abs(zl - 3) / 3);    // nave wall-rib (lunette) profile
+const fA = x => 8.5 + 3.8 * pA(Math.abs(Math.abs(x) - 9) / 3);
+const fAc = zl => 8.5 + 3.8 * pA(Math.abs(zl - 3) / 3);
+
+/* ---------------- stained glass atlas (procedural) ---------------- */
+const GA = 2048, gc = document.createElement('canvas'); gc.width = gc.height = GA;
+const g = gc.getContext('2d');
+let sd = 9137; const rnd = () => (sd = (sd * 16807) % 2147483647) / 2147483647;
+const PAL = { ruby: ['#a10e1d', '#7e0916', '#bb1a2b', '#8c0c24'], blue: ['#1a3cb2', '#102a88', '#2752cc', '#14318f'], green: ['#0e7c46', '#0a5d36', '#17985a'],
+  gold: ['#e4a11e', '#c9851a', '#efbd3c'], violet: ['#58298c', '#40206e'], amber: ['#c2571a', '#a8461a'], teal: ['#12818b', '#0c6670'], pale: ['#d6cb9e', '#c9bb88'] };
+const C = n => { const a = PAL[n]; return a[(rnd() * a.length) | 0]; };
+const STONE = '#1c1814', LEAD = '#080706';
+let LW = 3.5;
+function piece(p, c) {
+  g.fillStyle = c; g.fill(p);
+  const k = rnd(); g.fillStyle = k < .5 ? `rgba(0,0,0,${(.5 - k) * .45})` : `rgba(255,236,200,${(k - .5) * .14})`; g.fill(p);
+  g.lineWidth = LW; g.strokeStyle = LEAD; g.stroke(p);
+}
+const circ = (x, y, r) => { const p = new Path2D(); p.arc(x, y, r, 0, TAU); return p; };
+const ring = (x, y, r0, r1) => { const p = new Path2D(); p.arc(x, y, r1, 0, TAU); p.moveTo(x + r0, y); p.arc(x, y, r0, 0, TAU, true); return p; };
+const sector = (x, y, r0, r1, a0, a1) => { const p = new Path2D(); p.arc(x, y, r1, a0, a1); p.arc(x, y, r0, a1, a0, true); p.closePath(); return p; };
+function lancetP(x, y, w, h) { const p = new Path2D(), sy = y + .866 * w; p.moveTo(x, y + h); p.lineTo(x, sy); p.arc(x + w, sy, w, Math.PI, Math.PI * 4 / 3); p.arc(x, sy, w, Math.PI * 5 / 3, TAU); p.lineTo(x + w, y + h); p.closePath(); return p; }
+function petal(x, y, a, r0, r1, w) {
+  const c = Math.cos(a), s = Math.sin(a), px = -s, py = c, m = (r0 + r1) / 2, p = new Path2D();
+  p.moveTo(x + c * r0, y + s * r0); p.quadraticCurveTo(x + c * m + px * w, y + s * m + py * w, x + c * r1, y + s * r1);
+  p.quadraticCurveTo(x + c * m - px * w, y + s * m - py * w, x + c * r0, y + s * r0); p.closePath(); return p;
+}
+function rosette(x, y, R, n, c1, c2, c3) {
+  const w = R * Math.PI / n * .95;
+  for (let i = 0; i < n; i++) piece(petal(x, y, (i + .5) / n * TAU - Math.PI / 2, R * .5, R * .97, w * .38), C(c3 || 'green'));
+  for (let i = 0; i < n; i++) piece(petal(x, y, i / n * TAU - Math.PI / 2, R * .2, R, w), C(i % 2 ? c2 : c1));
+  piece(circ(x, y, R * .25), C('gold')); piece(circ(x, y, R * .1), C(c2));
+}
+function star(x, y, R, n, c) {
+  const p = new Path2D();
+  for (let i = 0; i < n * 2; i++) { const a = i / (n * 2) * TAU - Math.PI / 2, r = i % 2 ? R * .55 : R; i ? p.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r) : p.moveTo(x + Math.cos(a) * r, y + Math.sin(a) * r); }
+  p.closePath(); piece(p, C(c));
+}
+function medallion(x, y, r, v) {
+  piece(ring(x, y, r * .84, r), C(['gold', 'green', 'gold', 'ruby'][v % 4]));
+  piece(circ(x, y, r * .84), C(['blue', 'ruby', 'green', 'blue'][(v + 1) % 4]));
+  const t = v % 3;
+  if (t === 0) rosette(x, y, r * .78, 8, 'ruby', 'gold', 'green');
+  else if (t === 1) {
+    for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2 + Math.PI / 4; piece(circ(x + Math.cos(a) * r * .4, y + Math.sin(a) * r * .4, r * .34), C(i % 2 ? 'ruby' : 'green')); }
+    piece(circ(x, y, r * .32), C('gold')); rosette(x, y, r * .3, 6, 'blue', 'ruby', 'violet');
+  } else {
+    star(x, y, r * .8, 8, 'gold'); piece(circ(x, y, r * .36), C('ruby'));
+    rosette(x, y, r * .3, 6, 'gold', 'blue', 'green');
+    for (let i = 0; i < 8; i++) { const a = (i + .5) / 8 * TAU; piece(circ(x + Math.cos(a) * r * .66, y + Math.sin(a) * r * .66, r * .1), C(i % 2 ? 'teal' : 'pale')); }
+  }
+}
+function lancetGlass(x, y, w, h, v) {
+  const out = lancetP(x, y, w, h), b = Math.max(9, w * .085), sy = y + .866 * w;
+  g.save(); g.clip(out);
+  const s = w * .24, cA = ['ruby', 'blue', 'blue', 'ruby', 'green'][v % 5], cB = ['blue', 'ruby', 'green', 'violet', 'ruby'][v % 5];
+  for (let j = 0; j * s / 2 < h + s; j++) for (let i = -1; i * s < w + s; i++) {
+    const cx = x + i * s + (j % 2 ? s / 2 : 0), cy = y + j * s / 2, p = new Path2D();
+    p.moveTo(cx, cy - s / 2); p.lineTo(cx + s / 2, cy); p.lineTo(cx, cy + s / 2); p.lineTo(cx - s / 2, cy); p.closePath();
+    piece(p, C((i * 3 + j) % 5 === 0 ? cB : cA));
+  }
+  for (let j = 0; j * s / 2 < h + s; j++) for (let i = -1; i * s < w + s; i++) piece(circ(x + i * s + (j % 2 ? s / 2 : 0), y + j * s / 2 - s / 2, s * .09), C('gold'));
+  const mr = (w - 2 * b) * .43, st = mr * 2.3;
+  let k = 0; for (let cy = y + h - b - mr * 1.08; cy - mr > sy - w * .12; cy -= st, k++) {
+    medallion(x + w / 2, cy, mr, v + k);
+    if (cy - st - mr > sy - w * .12) { const qy = cy - st / 2; for (const sx of [-1, 1]) piece(petal(x + w / 2, qy, sx > 0 ? 0 : Math.PI, mr * .2, mr * .75, mr * .3), C('gold')); piece(circ(x + w / 2, qy, mr * .16), C('ruby')); }
+  }
+  rosette(x + w / 2, y + w * .56, w * .2, 6, 'gold', cB, 'green');
+  g.lineWidth = b * 2; g.strokeStyle = C(['gold', 'ruby', 'green', 'blue'][(v + 2) % 4]); g.stroke(out);
+  g.restore();
+  for (let yy = y + h - b * 1.2; yy > sy; yy -= b * 1.7) { piece(circ(x + b / 2, yy, b * .3), C('pale')); piece(circ(x + w - b / 2, yy, b * .3), C('pale')); }
+  g.lineWidth = LW; g.strokeStyle = LEAD; g.stroke(lancetP(x + b, y + 1.732 * b, w - 2 * b, h - 2.732 * b));
+  g.lineWidth = LW * 2; g.stroke(out);
+}
+function oculus(x, y, r, d) {
+  piece(circ(x, y, r), C('blue'));
+  for (let i = 0; i < 24; i++) piece(sector(x, y, r * .86, r, i / 24 * TAU, (i + 1) / 24 * TAU), C(['ruby', 'gold', 'ruby', 'green'][i % 4]));
+  if (d % 2) rosette(x, y, r * .82, 8, 'ruby', 'gold', 'green');
+  else { for (let i = 0; i < 6; i++) { const a = i / 6 * TAU; piece(circ(x + Math.cos(a) * r * .46, y + Math.sin(a) * r * .46, r * .34), C(i % 2 ? 'ruby' : 'violet')); } piece(circ(x, y, r * .36), C('green')); rosette(x, y, r * .34, 6, 'gold', 'blue', 'ruby'); }
+  g.lineWidth = 10; g.strokeStyle = STONE; g.stroke(circ(x, y, r));
+}
+function clerestoryTile(ox, d) {
+  g.fillStyle = STONE; g.fill(lancetP(ox, 0, 512, 1024));
+  lancetGlass(ox + 42, 430, 196, 572, d * 2); lancetGlass(ox + 274, 430, 196, 572, d * 2 + 3);
+  oculus(ox + 256, 262, 148, d);
+}
+function rose(cx, cy, R) {
+  g.fillStyle = STONE; g.fill(circ(cx, cy, R));
+  const N = 16; LW = 3.2;
+  for (let i = 0; i < 48; i++) piece(sector(cx, cy, R * .91, R * .985, i / 48 * TAU, (i + 1) / 48 * TAU), C(['ruby', 'gold', 'blue'][i % 3]));
+  for (let i = 0; i < N * 2; i++) piece(sector(cx, cy, R * .49, R * .9, i / (N * 2) * TAU, (i + 1) / (N * 2) * TAU), C(i % 2 ? 'blue' : 'ruby'));
+  for (let i = 0; i < N * 2; i++) piece(sector(cx, cy, R * .2, R * .49, i / (N * 2) * TAU, (i + 1) / (N * 2) * TAU), C(i % 2 ? 'green' : 'blue'));
+  for (let i = 0; i < 8; i++) {
+    const a = (i + .5) / 8 * TAU - Math.PI / 2, x = cx + Math.cos(a) * R * .345, y = cy + Math.sin(a) * R * .345, r = R * .125;
+    piece(circ(x, y, r), C('gold'));
+    for (let j = 0; j < 4; j++) { const b = j * Math.PI / 2 + a; piece(circ(x + Math.cos(b) * r * .42, y + Math.sin(b) * r * .42, r * .38), C(j % 2 ? 'ruby' : 'blue')); }
+    piece(circ(x, y, r * .25), C('green'));
+  }
+  for (let i = 0; i < N; i++) {
+    g.save(); g.translate(cx, cy); g.rotate(i / N * TAU);
+    const w = R * .17, y0 = -R * .88, h = R * .38, out = lancetP(-w / 2, y0, w, h);
+    piece(out, C(['gold', 'green', 'violet', 'teal'][i % 4]));
+    piece(circ(0, y0 + h * .64, w * .36), C(i % 2 ? 'ruby' : 'blue'));
+    rosette(0, y0 + h * .64, w * .3, 6, 'gold', i % 2 ? 'blue' : 'ruby', 'green');
+    piece(circ(0, y0 + w * .42, w * .15), C(i % 2 ? 'blue' : 'ruby'));
+    piece(petal(0, y0 + h * .64, Math.PI / 2, w * .4, w * .95, w * .25), C('gold'));
+    g.lineWidth = 9; g.strokeStyle = STONE; g.stroke(out); g.restore();
+  }
+  for (let i = 0; i < N; i++) { const a = (i + .5) / N * TAU - Math.PI / 2, x = cx + Math.cos(a) * R * .8, y = cy + Math.sin(a) * R * .8; piece(circ(x, y, R * .055), C(i % 2 ? 'gold' : 'green')); g.lineWidth = 7; g.strokeStyle = STONE; g.stroke(circ(x, y, R * .055)); }
+  piece(circ(cx, cy, R * .2), C('blue')); rosette(cx, cy, R * .19, 12, 'ruby', 'gold', 'green');
+  g.strokeStyle = STONE;
+  for (let i = 0; i < 8; i++) { const a = (i + .5) / 8 * TAU - Math.PI / 2; g.lineWidth = 9; g.stroke(circ(cx + Math.cos(a) * R * .345, cy + Math.sin(a) * R * .345, R * .125)); }
+  for (let i = 0; i < N; i++) { const a = (i + .5) / N * TAU - Math.PI / 2; g.lineWidth = 10; g.beginPath(); g.moveTo(cx + Math.cos(a) * R * .49, cy + Math.sin(a) * R * .49); g.lineTo(cx + Math.cos(a) * R * .72, cy + Math.sin(a) * R * .72); g.stroke(); }
+  for (let i = 0; i < 8; i++) { const a = i / 8 * TAU - Math.PI / 2; g.lineWidth = 9; g.beginPath(); g.moveTo(cx + Math.cos(a) * R * .2, cy + Math.sin(a) * R * .2); g.lineTo(cx + Math.cos(a) * R * .49, cy + Math.sin(a) * R * .49); g.stroke(); }
+  g.lineWidth = 15; for (const r of [.2, .49, .905, .99]) g.stroke(circ(cx, cy, R * r));
+  LW = 3.5;
+}
+for (let d = 0; d < 4; d++) clerestoryTile(d * 512, d);
+rose(512, 1536, 505);
+for (let i = 0; i < 4; i++) lancetGlass(1024 + i * 256, 1024, 256, 1024, [6, 2, 8, 4][i]);
+{ // glass texture: streaks, seeds and grain
+  const id = g.getImageData(0, 0, GA, GA), d = id.data;
+  for (let y = 0; y < GA; y++) { const sy = Math.sin(y * .021) * 2; for (let x = 0; x < GA; x++) {
+    const i = (y * GA + x) * 4, f = .86 + .12 * Math.sin(x * .09 + sy + Math.sin(y * .004 + x * .002) * 4) + (rnd() - .5) * .12;
+    d[i] *= f; d[i + 1] *= f; d[i + 2] *= f; } }
+  g.putImageData(id, 0, 0);
+}
+
+/* ---------------- renderer ---------------- */
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+const PR = Math.min(devicePixelRatio, small ? 1 : 1.5);
+renderer.setPixelRatio(PR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(small ? 66 : 50, innerWidth / innerHeight, 0.1, 200);
+camera.rotation.order = 'YXZ';
+
+const glassTex = new THREE.CanvasTexture(gc);
+glassTex.colorSpace = THREE.SRGBColorSpace;
+glassTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+const U = { uGlass: { value: glassTex }, uSun: { value: new THREE.Vector3(.4, .9, -.2) }, uSunI: { value: 6 }, uTime: { value: 0 } };
+
+// Shared GLSL: the sun's light after it passes a window, as seen from any world point (analytic light cookie).
+const COMMON = /* glsl */`
+uniform sampler2D uGlass; uniform vec3 uSun; uniform float uSunI; uniform float uTime;
+float h21(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(h21(i), h21(i+vec2(1,0)), f.x), mix(h21(i+vec2(0,1)), h21(i+vec2(1,1)), f.x), f.y); }
+vec3 gTile(vec2 uv, vec4 r, float lod){
+  if (uv.x < 0. || uv.x > 1. || uv.y < 0. || uv.y > 1.) return vec3(0.);
+  vec2 c = vec2(r.x + uv.x*r.z, r.y + (1.-uv.y)*r.w);
+  return textureLod(uGlass, vec2(c.x, 1.-c.y), lod).rgb;
+}
+vec3 sunGlass(vec3 P, float lb){
+  vec3 S = uSun, acc = vec3(0.);
+  if (abs(P.x) > 6.15) return acc;
+  if (S.x > .02) { // south clerestory
+    float t = (6.25 - P.x) / S.x; vec3 Q = P + S*t; float k = floor((6. - Q.z) / 6.);
+    if (k >= 0. && k < 9.) { float zl = Q.z - (6. - (k+1.)*6.);
+      acc += gTile(vec2((zl - .7)/4.6, (Q.y - 15.6)/9.2), vec4(mod(k, 4.)*.25, 0., .25, .5), clamp(log2(t*.45), 0., 5.) + lb); }
+  }
+  if (S.z < -.02 && P.z > -48.) { // east rose + apse lancets
+    float t = (-48.6 - P.z) / S.z; vec3 Q = P + S*t;
+    acc += gTile(vec2((Q.x + 4.3)/8.6, (Q.y - 18.7)/8.6), vec4(0., .5, .5, .5), clamp(log2(t*.45), 0., 5.) + lb);
+    float ty = P.y + S.y * (-48. - P.z) / S.z;
+    if (ty < 18.) { float t2 = (-53.2 - P.z) / S.z; vec3 Q2 = P + S*t2; float id = clamp(floor(Q2.x/3.36 + .5), -1., 1.);
+      acc += gTile(vec2((Q2.x - id*3.36 + 1.3)/2.6, (Q2.y - 4.)/10.4), vec4(.5 + (id+1.)*.125, .5, .125, .5), clamp(log2(t2*.45), 0., 5.) + lb) * .8; }
+  }
+  if (S.z > .02 && P.z < 6.) { // west rose
+    float t = (6.3 - P.z) / S.z; vec3 Q = P + S*t;
+    acc += gTile(vec2((4. - Q.x)/8., (Q.y - 18.)/8.), vec4(0., .5, .5, .5), clamp(log2(t*.45), 0., 5.) + lb);
+  }
+  return acc;
+}
+`;
+const SUNADD = `{ vec3 nW = normalize((vec4(normal, 0.) * viewMatrix).xyz); float nd = dot(nW, uSun);
+  if (nd > 0.) outgoingLight += diffuseColor.rgb * sunGlass(vWP, 0.) * nd * uSunI; }
+`;
+function inject(mat, albedo, rough, vPre = '', vBegin = '') {
+  mat.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, U);
+    sh.vertexShader = 'varying vec3 vWP; varying vec3 vWN;\n' + vPre + sh.vertexShader
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n' + vBegin)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        vec4 wq = vec4(transformed, 1.); vec3 wn = objectNormal;
+        #ifdef USE_INSTANCING
+          wq = instanceMatrix * wq; wn = mat3(instanceMatrix) * wn;
+        #endif
+        vWP = (modelMatrix * wq).xyz; vWN = normalize(mat3(modelMatrix) * wn);`);
+    sh.fragmentShader = 'varying vec3 vWP; varying vec3 vWN;\n' + COMMON + sh.fragmentShader
+      .replace('#include <map_fragment>', '#include <map_fragment>\n' + (albedo || ''))
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n' + (rough || ''))
+      .replace('#include <opaque_fragment>', SUNADD + '#include <opaque_fragment>');
+  };
+}
+const STONE_ALB = (k) => `{
+  vec3 P = vWP, a = abs(normalize(vWN));
+  vec2 q = (a.y > a.x && a.y > a.z) ? P.xz : (a.x > a.z ? P.zy : P.xy);
+  float rh = .62, row = floor(q.y / rh), bx = q.x / 1.15 + mod(row, 2.) * .5, cl = floor(bx);
+  vec2 f = vec2(fract(bx) * 1.15, fract(q.y / rh) * rh);
+  float edge = min(min(f.x, 1.15 - f.x), min(f.y, rh - f.y));
+  float bh = h21(vec2(cl, row));
+  float n = vn(q*3.)*.5 + vn(q*11.)*.3 + vn(q*37.)*.2;
+  vec3 c = mix(vec3(.46, .41, .34), vec3(.6, .55, .47), bh) * (.72 + .45*n);
+  c *= mix(.5, 1., smoothstep(0., .03, edge));
+  c *= (.62 + .38*smoothstep(0., 5., P.y)) * (abs(P.x) > 6.6 ? .7 : 1.);
+  diffuseColor.rgb *= c * ${k};
+}`;
+const stoneMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .82, side: THREE.DoubleSide, envMapIntensity: .75 });
+inject(stoneMat, STONE_ALB('1.'));
+const darkMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .9, side: THREE.DoubleSide, envMapIntensity: .2 });
+inject(darkMat, STONE_ALB('.3'));
+const floorMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .2, metalness: 0, envMapIntensity: 1.1 });
+inject(floorMat, `{
+  vec2 P = vWP.xz; vec2 q = vec2(P.x + P.y, P.x - P.y) * .7071 / 1.1; vec2 fq = fract(q);
+  float ch = mod(floor(q.x) + floor(q.y), 2.);
+  float gr = smoothstep(0., .025, min(min(fq.x, 1.-fq.x), min(fq.y, 1.-fq.y)));
+  float w = vn(P*1.1 + vn(P*3.7)*2.5); float vein = smoothstep(.47, .5, w) * (1. - smoothstep(.5, .54, w));
+  vec3 lt = vec3(.5, .45, .37) * (.82 + .3*vn(P*5. + 7.)) - vein*.14;
+  vec3 dk = vec3(.03, .028, .027) + vein*vec3(.07, .065, .06);
+  float aisle = smoothstep(6.6, 6.0, abs(P.x));
+  diffuseColor.rgb *= mix(lt, dk, ch) * mix(.35, 1., gr) * mix(.6, 1., aisle);
+}`, `{ vec2 P = vWP.xz; vec2 q = vec2(P.x + P.y, P.x - P.y) * .7071 / 1.1; vec2 fq = fract(q);
+  float gr = smoothstep(0., .025, min(min(fq.x, 1.-fq.x), min(fq.y, 1.-fq.y)));
+  roughnessFactor = mix(.75, .12 + .1*vn(P*2.), gr); }`);
+const woodMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .5, envMapIntensity: .8 });
+inject(woodMat, `diffuseColor.rgb *= vec3(.15, .075, .035) * (.65 + .45*vn(vec2(vWP.x*.6, (vWP.y + vWP.z)*38.)));`);
+const goldMat = new THREE.MeshStandardMaterial({ color: 0xc89434, metalness: 1, roughness: .28, envMapIntensity: 1.4 });
+inject(goldMat);
+const ironMat = new THREE.MeshStandardMaterial({ color: 0x1c1a18, metalness: .7, roughness: .55 });
+const waxMat = new THREE.MeshStandardMaterial({ color: 0xe9dcc0, roughness: .45, emissive: 0xff9a40, emissiveIntensity: .08 });
+
+/* ---------------- architecture ---------------- */
+const parts = { stone: [], dark: [], gold: [], wood: [], iron: [], wax: [] };
+const M4 = () => new THREE.Matrix4();
+function put(list, geo, m) {
+  const g2 = geo.index ? geo.toNonIndexed() : geo.clone();
+  for (const k of Object.keys(g2.attributes)) if (k !== 'position' && k !== 'normal') g2.deleteAttribute(k);
+  g2.clearGroups(); if (m) g2.applyMatrix4(m); list.push(g2);
+}
+const T = (x, y, z) => M4().makeTranslation(x, y, z);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+function tube(pts, r, list = parts.stone, seg = 40) { put(list, new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), seg, r, 8, false)); }
+function lancet2D(P, x0, y0, w, h, n = 12) {
+  const sy = y0 + h - .866 * w;
+  P.moveTo(x0, y0); P.lineTo(x0 + w, y0); P.lineTo(x0 + w, sy);
+  for (let i = 1; i <= n; i++) { const a = i / n * Math.PI / 3; P.lineTo(x0 + w * Math.cos(a), sy + w * Math.sin(a)); }
+  for (let i = 1; i <= n; i++) { const a = 2 * Math.PI / 3 + i / n * Math.PI / 3; P.lineTo(x0 + w + w * Math.cos(a), sy + w * Math.sin(a)); }
+  P.closePath?.();
+  return P;
+}
+function archPts(z0, w, ys, n = 14) { // [u,y] along an equilateral pointed arch, left springing -> apex -> right springing
+  const o = [];
+  for (let i = 0; i <= n; i++) { const a = Math.PI - i / n * Math.PI / 3; o.push([z0 + w + w * Math.cos(a), ys + w * Math.sin(a)]); }
+  for (let i = 1; i <= n; i++) { const a = Math.PI / 3 - i / n * Math.PI / 3; o.push([z0 + w * Math.cos(a), ys + w * Math.sin(a)]); }
+  return o;
+}
+const extrude = (shape, depth) => new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false, curveSegments: 16 });
+function bothSides(geo, depth, xIn, zW, list = parts.stone) { // local (u=zl, y, depth) -> world, mirrored for north/south walls
+  for (const s of [1, -1]) { const m = M4().makeRotationY(Math.PI / 2); m.setPosition(s > 0 ? xIn : -(xIn + depth), 0, zW); put(list, geo, m); }
+}
+function grid(nu, nv, fn) {
+  const pos = [], idx = [];
+  for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) pos.push(...fn(i / nu, j / nv));
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) { const a = j * (nu + 1) + i, b = a + 1, c = a + nu + 1, d = c + 1; idx.push(a, c, b, b, c, d); }
+  const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals(); return geo;
+}
+const glassGeos = [];
+function glassQuad(w, h, rect, grp, m) {
+  const geo = new THREE.PlaneGeometry(w, h), uv = geo.attributes.uv;
+  for (let i = 0; i < uv.count; i++) { const u = uv.getX(i), v = uv.getY(i); uv.setXY(i, rect[0] + u * rect[2], 1 - (rect[1] + (1 - v) * rect[3])); }
+  geo.setAttribute('grp', new THREE.Float32BufferAttribute([grp, grp, grp, grp], 1));
+  geo.applyMatrix4(m); glassGeos.push(geo);
+}
+const RY = (a, x, y, z) => { const m = M4().makeRotationY(a); m.setPosition(x, y, z); return m; };
+
+// clustered pier
+const pierGeo = (() => {
+  const L = [];
+  put(L, new THREE.CylinderGeometry(.72, .72, 8.1, 20), T(0, 4.05, 0));
+  for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2; put(L, new THREE.CylinderGeometry(.27, .27, 8.1, 12), T(Math.cos(a) * .8, 4.05, Math.sin(a) * .8)); }
+  for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2 + Math.PI / 4; put(L, new THREE.CylinderGeometry(.15, .15, 8.1, 10), T(Math.cos(a) * .88, 4.05, Math.sin(a) * .88)); }
+  put(L, new THREE.CylinderGeometry(1.18, 1.24, .45, 8), T(0, .225, 0));
+  put(L, new THREE.CylinderGeometry(1.0, 1.1, .2, 24), T(0, .55, 0));
+  put(L, new THREE.TorusGeometry(1.0, .09, 6, 24).rotateX(Math.PI / 2), T(0, .7, 0));
+  put(L, new THREE.CylinderGeometry(1.14, .88, .44, 24), T(0, 8.3, 0));
+  for (let i = 0; i < 10; i++) { const a = i / 10 * TAU; put(L, new THREE.SphereGeometry(.17, 8, 6), T(Math.cos(a) * 1.02, 8.28, Math.sin(a) * 1.02)); }
+  put(L, new THREE.CylinderGeometry(1.27, 1.27, .26, 8), T(0, 8.63, 0));
+  put(L, new THREE.TorusGeometry(.92, .07, 6, 24).rotateX(Math.PI / 2), T(0, 4.3, 0));
+  return mergeGeometries(L);
+})();
+const shaftGeo = (() => {
+  const L = [], h = 12.2;
+  put(L, new THREE.CylinderGeometry(.2, .2, h, 12), T(0, 8.76 + h / 2, 0));
+  for (const s of [-1, 1]) put(L, new THREE.CylinderGeometry(.12, .12, h, 8), T(.1, 8.76 + h / 2, s * .3));
+  put(L, new THREE.CylinderGeometry(.5, .3, .4, 12), T(0, 20.75, 0));
+  put(L, new THREE.BoxGeometry(.9, .2, 1.1), T(0, 21.05, 0));
+  for (const y of [12.6, 15.3]) put(L, new THREE.CylinderGeometry(.27, .27, .14, 12), T(0, y, 0));
+  return mergeGeometries(L);
+})();
+
+// per-bay wall pieces
+const spandrel = (() => { const s = new THREE.Shape(); s.moveTo(0, 7.4); s.lineTo(1, 7.4);
+  for (const [u, y] of archPts(1, 4, 8.5)) s.lineTo(u, y); s.lineTo(5, 7.4); s.lineTo(6, 7.4); s.lineTo(6, 12.6); s.lineTo(0, 12.6); return extrude(s, 1.0); })();
+const triforium = (() => { const s = new THREE.Shape(); s.moveTo(0, 12.6); s.lineTo(6, 12.6); s.lineTo(6, 15.3); s.lineTo(0, 15.3);
+  for (const c of [1.2, 2.4, 3.6, 4.8]) s.holes.push(lancet2D(new THREE.Path(), c - .45, 12.85, .9, 2.05, 6)); return extrude(s, .35); })();
+const clerestory = (() => { const s = new THREE.Shape(); s.moveTo(0, 15.3); s.lineTo(6, 15.3); s.lineTo(6, 21);
+  for (let i = 1; i <= 24; i++) { const u = 6 - i / 24 * 6; s.lineTo(u, fC(u) + .05); }
+  s.holes.push(lancet2D(new THREE.Path(), .7, 15.6, 4.6, 9.2, 16)); return extrude(s, .8); })();
+const aisleWall = (() => { const s = new THREE.Shape(); s.moveTo(0, 0); s.lineTo(6, 0); s.lineTo(6, 8.5);
+  for (let i = 1; i <= 16; i++) { const u = 6 - i / 16 * 6; s.lineTo(u, fAc(u) + .05); }
+  s.holes.push(lancet2D(new THREE.Path(), 2.1, 1.4, 1.8, 7.2, 10)); return extrude(s, .8); })();
+const vaultGeo = grid(small ? 40 : 64, small ? 20 : 32, (u, v) => { const x = -6 + 12 * u, zl = 6 * v; return [x, Math.max(fN(x), fC(zl)), -zl]; });
+const aisleVaultGeo = grid(small ? 16 : 24, small ? 16 : 24, (u, v) => { const x = 6 + 6 * u, zl = 6 * v; return [x, Math.max(fA(x), fAc(zl)), -zl]; });
+
+for (let k = 0; k <= NB; k++) {
+  const zk = Z0 - k * BAY;
+  for (const s of [1, -1]) {
+    put(parts.stone, pierGeo, T(s * 6, 0, zk));
+    put(parts.stone, shaftGeo, RY(s > 0 ? Math.PI : 0, s * 5.38, 0, zk));
+    put(parts.stone, new THREE.CylinderGeometry(.3, .3, 8.5, 10), T(s * 11.9, 4.25, zk)); // aisle wall respond
+    put(parts.stone, new THREE.BoxGeometry(.8, .25, .9), T(s * 11.8, 8.6, zk));
+  }
+  // nave transverse arch rib
+  const tp = []; for (let i = 0; i <= 32; i++) { const x = -6 + 12 * i / 32; tp.push(V(x, fN(x) - .14, zk)); } tube(tp, .27);
+  for (const s of [1, -1]) { const ap = []; for (let i = 0; i <= 16; i++) { const x = s * (6 + 6 * i / 16); ap.push(V(x, fA(x) - .1, zk)); } tube(ap, .2, parts.stone, 24); }
+}
+for (let k = 0; k < NB; k++) {
+  const zW = Z0 - k * BAY, zE = zW - BAY;
+  bothSides(spandrel, 1.0, 5.5, zW);
+  bothSides(triforium, .35, 5.65, zW);
+  bothSides(clerestory, .8, 5.6, zW);
+  bothSides(aisleWall, .8, 12, zW);
+  put(parts.stone, vaultGeo, T(0, 0, zW));
+  for (const s of [1, -1]) {
+    const m = s > 0 ? T(0, 0, zW) : M4().makeScale(-1, 1, 1).premultiply(T(0, 0, zW)); put(parts.stone, aisleVaultGeo, m);
+    // arch mouldings
+    for (const [x, r] of [[5.47, .13], [6, .2], [6.53, .13]]) tube(archPts(1, 4, 8.5).map(([u, y]) => V(s * x, y - .05, zW - u)), r, parts.stone, 32);
+    // aisle diagonals + ridge
+    for (const dir of [0, 1]) { const p = []; for (let i = 0; i <= 16; i++) { const u = i / 16, x = s * (6 + 6 * u), zl = dir ? 6 - 6 * u : 6 * u; p.push(V(x, fA(x) - .06, zW - zl)); } tube(p, .13, parts.stone, 24); }
+    tube([V(s * 9, 12.24, zW), V(s * 9, 12.24, zE)], .1, parts.stone, 2);
+    // triforium back passage
+    put(parts.dark, new THREE.BoxGeometry(.3, 4.3, 6), T(s * 7.4, 13.0, zW - 3));
+    put(parts.dark, new THREE.BoxGeometry(1.4, .2, 6), T(s * 6.7, 12.5, zW - 3));
+    put(parts.dark, new THREE.BoxGeometry(1.4, .2, 6), T(s * 6.7, 15.45, zW - 3));
+    // wall ribs
+    const wr = []; for (let i = 0; i <= 20; i++) { const zl = 6 * i / 20; wr.push(V(s * 5.75, fC(zl) - .05, zW - zl)); } tube(wr, .13, parts.stone, 30);
+  }
+  for (const dir of [0, 1]) { const p = []; for (let i = 0; i <= 40; i++) { const u = i / 40, x = -6 + 12 * u, zl = dir ? 6 - 6 * u : 6 * u; p.push(V(x, fN(x) - .08, zW - zl)); } tube(p, .17, parts.stone, 48); }
+  tube([V(0, 27.88, zW), V(0, 27.88, zE)], .13, parts.stone, 2);
+  put(parts.gold, new THREE.SphereGeometry(.36, 16, 10), T(0, 27.75, zW - 3));
+  put(parts.gold, new THREE.TorusGeometry(.45, .08, 6, 20).rotateX(Math.PI / 2), T(0, 27.8, zW - 3));
+  // glass: south group 0, north group 1
+  glassQuad(4.6, 9.2, [(k % 4) * .25, 0, .25, .5], 0, RY(-Math.PI / 2, 6.25, 20.2, zE + 3));
+  glassQuad(4.6, 9.2, [((k + 2) % 4) * .25, 0, .25, .5], 1, RY(Math.PI / 2, -6.25, 20.2, zE + 3));
+  glassQuad(1.8, 7.2, [.5 + .375, .5, .125, .5], 0, RY(-Math.PI / 2, 12.4, 5.0, zE + 3));
+  glassQuad(1.8, 7.2, [.5 + (k % 2 ? .25 : .375), .5, .125, .5], 1, RY(Math.PI / 2, -12.4, 5.0, zE + 3));
+}
+// string courses & sills
+for (const s of [1, -1]) for (const [y, x, h] of [[12.6, 5.38, .26], [15.3, 5.5, .24], [8.75, 5.4, .0]]) if (h) put(parts.stone, new THREE.BoxGeometry(.32, h, BAY * NB), T(s * x, y, Z0 - BAY * NB / 2));
+for (const s of [1, -1]) put(parts.stone, new THREE.BoxGeometry(.5, .5, BAY * NB), T(s * 11.8, .25, Z0 - BAY * NB / 2));
+
+// west wall with door and west rose
+{
+  const s = new THREE.Shape(); s.moveTo(-6, 0); s.lineTo(-1.8, 0);
+  for (const [u, y] of archPts(-1.8, 3.6, 3.4)) s.lineTo(u, y);
+  s.lineTo(1.8, 0); s.lineTo(6, 0); s.lineTo(6, 21); for (let i = 1; i <= 32; i++) { const x = 6 - 12 * i / 32; s.lineTo(x, fN(x) + .05); }
+  const h = new THREE.Path(); h.absarc(0, 22, 4, 0, TAU, false); s.holes.push(h);
+  put(parts.stone, extrude(s, 1), T(0, 0, 6));
+  put(parts.wood, new THREE.BoxGeometry(3.8, 6.8, .1), T(0, 3.4, 6.5));
+  put(parts.stone, new THREE.TorusGeometry(4.1, .18, 8, 96), T(0, 22, 5.95));
+  glassQuad(8, 8, [0, .5, .5, .5], 3, RY(Math.PI, 0, 22, 6.3));
+  for (const sx of [1, -1]) {
+    const a = new THREE.Shape(); a.moveTo(sx * 6, 0); a.lineTo(sx * 12.8, 0); a.lineTo(sx * 12.8, 8.5);
+    for (let i = 0; i <= 16; i++) { const x = sx * (12 - 6 * i / 16); a.lineTo(x, fA(x) + .05); }
+    put(parts.stone, extrude(a, 1), T(0, 0, 6));
+    const b = new THREE.Shape(); b.moveTo(sx * 6, 0); b.lineTo(sx * 12.8, 0); b.lineTo(sx * 12.8, 8.5);
+    for (let i = 0; i <= 16; i++) { const x = sx * (12 - 6 * i / 16); b.lineTo(x, fA(x) + .05); }
+    b.holes.push(lancet2D(new THREE.Path(), sx * 9 - .9, 1.4, 1.8, 7.2, 10));
+    put(parts.stone, extrude(b, 1), T(0, 0, ZE - 1));
+    glassQuad(1.8, 7.2, [.5 + .375, .5, .125, .5], 2, T(sx * 9, 5.0, ZE - .5));
+  }
+}
+// east wall above the apse with the great rose
+{
+  const s = new THREE.Shape(); s.moveTo(-6, 18); s.lineTo(6, 18); s.lineTo(6, 21);
+  for (let i = 1; i <= 32; i++) { const x = 6 - 12 * i / 32; s.lineTo(x, fN(x) + .05); }
+  const h = new THREE.Path(); h.absarc(0, 23, 4.3, 0, TAU, false); s.holes.push(h);
+  put(parts.stone, extrude(s, 1), T(0, 0, ZE - 1));
+  put(parts.stone, new THREE.TorusGeometry(4.42, .2, 8, 120), T(0, 23, ZE + .02));
+  put(parts.stone, new THREE.TorusGeometry(4.75, .1, 6, 120), T(0, 23, ZE + .02));
+  put(parts.stone, new THREE.BoxGeometry(12.4, .45, 1.3), T(0, 18, ZE - .4));
+  glassQuad(8.6, 8.6, [0, .5, .5, .5], 2, T(0, 23, ZE - .6));
+}
+// polygonal apse: five lancet facets and a ribbed half-dome
+{
+  const cen = V(0, 0, ZE), corner = a => V(6 * Math.cos(a), 0, ZE + 6 * Math.sin(a));
+  const L = 2 * 6 * Math.sin(Math.PI / 10);
+  const fs = new THREE.Shape(); fs.moveTo(0, 0); fs.lineTo(L, 0); fs.lineTo(L, 18); fs.lineTo(0, 18);
+  fs.holes.push(lancet2D(new THREE.Path(), (L - 2.6) / 2, 4, 2.6, 10.4, 14));
+  const fgeo = extrude(fs, .8);
+  for (let k = 0; k < 5; k++) {
+    const a0 = Math.PI + k * Math.PI / 5, a1 = a0 + Math.PI / 5, c0 = corner(a0), c1 = corner(a1);
+    const ux = c0.clone().sub(c1).normalize(), uy = V(0, 1, 0), uz = ux.clone().cross(uy);
+    const m = M4().makeBasis(ux, uy, uz).setPosition(c1); put(parts.stone, fgeo, m);
+    const mid = c0.clone().add(c1).multiplyScalar(.5), inw = cen.clone().sub(mid).normalize(), gx = uy.clone().cross(inw);
+    const gm = M4().makeBasis(gx, uy, inw).setPosition(mid.x - inw.x * .4, 9.2, mid.z - inw.z * .4);
+    glassQuad(2.6, 10.4, [.5 + [3, 0, 1, 2, 3][k] * .125, .5, .125, .5], 2, gm);
+  }
+  for (let k = 0; k <= 5; k++) {
+    const a = Math.PI + k * Math.PI / 5, c = corner(a).lerp(cen, .03);
+    put(parts.stone, new THREE.CylinderGeometry(.17, .17, 18, 10), T(c.x, 9, c.z));
+    put(parts.stone, new THREE.CylinderGeometry(.38, .2, .35, 10), T(c.x, 17.9, c.z));
+    const p = []; for (let i = 0; i <= 20; i++) { const e = i / 20 * Math.PI / 2, r = 5.9 * Math.cos(e); p.push(V(r * Math.cos(a), 18 + 4.4 * Math.sin(e), ZE - 1.2 * Math.sin(e) + r * Math.sin(a))); } tube(p, .15, parts.stone, 24);
+  }
+  put(parts.stone, grid(32, 14, (u, v) => { const a = Math.PI + Math.PI * u, e = v * Math.PI / 2, r = 6 * Math.cos(e); return [r * Math.cos(a), 18 + 4.5 * Math.sin(e), ZE - 1.2 * Math.sin(e) + r * Math.sin(a)]; }));
+  put(parts.stone, new THREE.BoxGeometry(12.6, .35, .6), T(0, 3.8, ZE - .2));
+  // sanctuary platform, altar, candles
+  put(parts.stone, new THREE.CylinderGeometry(6.2, 6.2, .3, 40, 1, false, Math.PI / 2, Math.PI), T(0, .15, ZE));
+  put(parts.stone, new THREE.BoxGeometry(12, .3, 1.2), T(0, .15, ZE + .4));
+  put(parts.stone, new THREE.BoxGeometry(12, .15, .6), T(0, .075, ZE + 1.25));
+  put(parts.stone, new THREE.BoxGeometry(3.2, 1.05, 1.2), T(0, .825, ZE - 3.2));
+  put(parts.stone, new THREE.BoxGeometry(3.5, .1, 1.4), T(0, 1.4, ZE - 3.2));
+  put(parts.gold, new THREE.BoxGeometry(2.4, .7, .04), T(0, .85, ZE - 2.58));
+}
+const flames = []; // [x,y,z,size]
+function candle(x, y, z, h = .3, r = .035, sz = 1) { put(parts.wax, new THREE.CylinderGeometry(r, r, h, 8), T(x, y + h / 2, z)); flames.push(x, y + h + .05 * sz, z, sz); }
+for (let i = 0; i < 6; i++) { const x = -1.25 + i * .5; put(parts.gold, new THREE.CylinderGeometry(.03, .07, .45, 8), T(x, 1.675, ZE - 3.35)); candle(x, 1.9, ZE - 3.35); }
+for (const sx of [-1, 1]) {
+  put(parts.gold, new THREE.CylinderGeometry(.05, .1, 2.1, 10), T(sx * 2.7, 1.35, ZE - 2.2));
+  put(parts.gold, new THREE.CylinderGeometry(.42, .3, .06, 16), T(sx * 2.7, 2.4, ZE - 2.2));
+  for (let i = 0; i < 5; i++) { const a = i / 5 * TAU; candle(sx * 2.7 + Math.cos(a) * .3, 2.43, ZE - 2.2 + Math.sin(a) * .3, .35, .04); }
+}
+function rack(x, z, ry) {
+  const m0 = RY(ry, x, 0, z), place = (geo, lx, ly, lz, list) => put(list, geo, T(lx, ly, lz).premultiply(m0));
+  for (let t = 0; t < 3; t++) {
+    place(new THREE.BoxGeometry(1.7, .035, .28), 0, .78 + t * .17, -t * .26, parts.iron);
+    for (let i = 0; i < 9; i++) { const p = V(-.76 + i * .19, .8 + t * .17, -t * .26).applyMatrix4(m0); if ((i * 7 + t * 3) % 5 !== 0) candle(p.x, p.y, p.z, .07, .03, .6); }
+  }
+  for (const lx of [-.82, .82]) for (const lz of [.1, -.6]) place(new THREE.CylinderGeometry(.018, .018, 1.2, 6), lx, .6, lz, parts.iron);
+}
+rack(-4.3, ZE + 2.3, .35); rack(4.3, ZE + 2.3, -.35); rack(-8.7, -5, Math.PI / 2); rack(8.7, -17, -Math.PI / 2);
+
+// pews
+const pewGeo = (() => {
+  const L = [];
+  put(L, new THREE.BoxGeometry(3.9, .06, .44), T(0, .46, 0));
+  put(L, new THREE.BoxGeometry(3.9, .5, .05).rotateX(-.12), T(0, .78, .24));
+  put(L, new THREE.BoxGeometry(3.9, .05, .16), T(0, 1.04, .3));
+  put(L, new THREE.BoxGeometry(3.9, .4, .03), T(0, .62, -.2));
+  put(L, new THREE.BoxGeometry(3.9, .08, .16), T(0, .12, -.42));
+  const e = new THREE.Shape(); e.moveTo(-.5, 0); e.lineTo(.35, 0); e.lineTo(.35, .95); e.quadraticCurveTo(.35, 1.2, .1, 1.2); e.quadraticCurveTo(-.05, 1.2, -.05, 1.05); e.lineTo(-.25, .7); e.lineTo(-.5, .7);
+  const eg = extrude(e, .07);
+  for (const sx of [-1, 1]) put(L, eg, RY(-Math.PI / 2, sx * 1.95 - .035, 0, 0));
+  return mergeGeometries(L);
+})();
+const pewZ = []; for (let z = -1.2; z > -35; z -= 1.08) pewZ.push(z);
+const pews = new THREE.InstancedMesh(pewGeo, woodMat, pewZ.length * 2);
+{ let i = 0; const c = new THREE.Color(); for (const z of pewZ) for (const sx of [-1, 1]) { pews.setMatrixAt(i, T(sx * 3.05, 0, z)); pews.setColorAt(i++, c.setHSL(.07, .3, .45 + rnd() * .2)); } }
+scene.add(pews);
+
+// floor
+put(parts.stone, new THREE.BoxGeometry(26, .2, 66), T(0, 28.5 + 3, -24)); // roof cap (keeps env capture closed)
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(25.6, 62).rotateX(-Math.PI / 2), floorMat); floor.position.set(0, 0, -23); scene.add(floor);
+
+for (const [key, mat] of [['stone', stoneMat], ['dark', darkMat], ['gold', goldMat], ['wood', woodMat], ['iron', ironMat], ['wax', waxMat]]) {
+  if (!parts[key].length) continue;
+  const mesh = new THREE.Mesh(mergeGeometries(parts[key]), mat); mesh.matrixAutoUpdate = false; scene.add(mesh);
+}
+
+// stained glass
+const glassMat = new THREE.ShaderMaterial({
+  uniforms: { map: { value: glassTex }, gain: { value: new THREE.Vector4(1, .5, 1, .5) } },
+  vertexShader: `attribute float grp; varying vec2 vUv; varying float vG; void main(){ vUv = uv; vG = grp; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`,
+  fragmentShader: `uniform sampler2D map; uniform vec4 gain; varying vec2 vUv; varying float vG;
+    void main(){ vec3 c = texture2D(map, vUv).rgb; float k = vG < .5 ? gain.x : (vG < 1.5 ? gain.y : (vG < 2.5 ? gain.z : gain.w)); gl_FragColor = vec4(c * k, 1.); }`
+});
+scene.add(new THREE.Mesh(mergeGeometries(glassGeos), glassMat));
+
+scene.add(new THREE.HemisphereLight(0x9a96a0, 0x4a3624, 1.0));
+const candleLights = [[0, 2.7, ZE - 2.6, 22], [-4.3, 1.5, ZE + 2.2, 5], [4.3, 1.5, ZE + 2.2, 5], [-8.4, 1.5, -5, 6]].map(([x, y, z, i]) => { const l = new THREE.PointLight(0xff9a48, i, 0, 2); l.position.set(x, y, z); l.userData.i = i; scene.add(l); return l; });
+
+// candle flames (camera-facing points)
+const flameGeo = new THREE.BufferGeometry();
+{ const p = [], s = [], sz = []; for (let i = 0; i < flames.length; i += 4) { p.push(flames[i], flames[i + 1], flames[i + 2]); s.push(rnd() * 10); sz.push(flames[i + 3]); }
+  flameGeo.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); flameGeo.setAttribute('aSeed', new THREE.Float32BufferAttribute(s, 1)); flameGeo.setAttribute('aSize', new THREE.Float32BufferAttribute(sz, 1)); }
+const pointScale = { value: 1 };
+const flameMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: U.uTime, uScale: pointScale }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `attribute float aSeed, aSize; uniform float uTime, uScale; varying float vF;
+    void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.); vF = .8 + .2*sin(uTime*11. + aSeed*7.)*sin(uTime*6.3 + aSeed*3.);
+      gl_PointSize = .2 * aSize * uScale / -mv.z; gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `varying float vF; void main(){ vec2 p = gl_PointCoord*2. - 1.; p.y = -p.y;
+    float core = exp(-(p.x*p.x*26. + (p.y + .1)*(p.y + .1)*6.)); float halo = exp(-dot(p, p)*4.) * .18;
+    gl_FragColor = vec4(vec3(2.6, 1.25, .35)*core*vF + vec3(.9, .4, .1)*halo*vF, 1.); }`
+});
+scene.add(new THREE.Points(flameGeo, flameMat));
+
+// dust motes that sparkle only inside the coloured beams
+const NDUST = small ? 2000 : 5000;
+const dustGeo = new THREE.BufferGeometry();
+{ const p = [], s = []; for (let i = 0; i < NDUST; i++) { p.push((rnd() - .5) * 12, .5 + rnd() * 25, Z0 - rnd() * (Z0 - ZE)); s.push(rnd()); }
+  dustGeo.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); dustGeo.setAttribute('aS', new THREE.Float32BufferAttribute(s, 1)); }
+const dust = new THREE.Points(dustGeo, new THREE.ShaderMaterial({
+  uniforms: { ...U, uScale: pointScale }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `attribute float aS; uniform float uScale; varying vec3 vC;` + COMMON + `
+    void main(){ vec3 p = position; float t = uTime;
+      p += vec3(sin(t*.05 + aS*40.)*.7, sin(t*.035 + aS*23.)*.9 + sin(t*.2 + aS*60.)*.08, cos(t*.04 + aS*17.)*.7);
+      vC = sunGlass(p, 0.) * uSunI * .55 * (.6 + .4*sin(t*1.7 + aS*90.)) + vec3(.012, .01, .008);
+      vec4 mv = modelViewMatrix * vec4(p, 1.); gl_PointSize = clamp(.045 * uScale / -mv.z, 1., 5.); gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `varying vec3 vC; void main(){ float a = smoothstep(.5, .0, length(gl_PointCoord - .5)); gl_FragColor = vec4(vC*a, 1.); }`
+}));
+dust.frustumCulled = false; scene.add(dust);
+
+// doves
+const doveGeo = (() => {
+  const L = [];
+  put(L, new THREE.SphereGeometry(1, 12, 8).scale(.085, .075, .22), null);
+  put(L, new THREE.SphereGeometry(.06, 10, 8), T(0, .05, -.21));
+  put(L, new THREE.ConeGeometry(.018, .06, 6).rotateX(-Math.PI / 2), T(0, .045, -.29));
+  const wing = new THREE.BufferGeometry(); const wp = [];
+  for (const s of [-1, 1]) { const q = [[.05, 0, -.08], [.05, 0, .1], [.25, .01, -.06], [.24, .01, .13], [.46, .0, .02], [.42, 0, .16]];
+    const tri = (a, b, c) => { for (const i of [a, b, c]) wp.push(q[i][0] * s, q[i][1], q[i][2]); };
+    tri(0, 2, 1); tri(1, 2, 3); tri(2, 4, 3); tri(3, 4, 5); }
+  wing.setAttribute('position', new THREE.Float32BufferAttribute(wp, 3)); wing.computeVertexNormals(); put(L, wing, null);
+  const tail = new THREE.BufferGeometry(); tail.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, .14, -.11, 0, .38, .11, 0, .38], 3)); tail.computeVertexNormals(); put(L, tail, null);
+  return mergeGeometries(L).scale(2.4, 2.4, 2.4);
+})();
+const NDOVE = 60;
+const doveMat = new THREE.MeshStandardMaterial({ color: 0xf4f0e8, roughness: .7, side: THREE.DoubleSide, envMapIntensity: 1.6, emissive: 0x2e2a25 });
+inject(doveMat, '', '', 'attribute float aPhase;\nuniform float uTime;\n',
+  `float ax = abs(transformed.x); if (ax > .15) { float ang = sin(uTime*11. + aPhase)*.95; float dx = ax - .15; transformed.y += dx*sin(ang); transformed.x = sign(transformed.x)*(.15 + dx*cos(ang)); }`);
+doveGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(new Float32Array(NDOVE).map(() => rnd() * TAU), 1));
+const doves = new THREE.InstancedMesh(doveGeo, doveMat, NDOVE);
+doves.frustumCulled = false; scene.add(doves);
+const zero = M4().makeScale(0, 0, 0);
+const birds = Array.from({ length: NDOVE }, () => ({ alive: false, p: V(0, 0, 0), v: V(0, 0, 0), age: 0, tgt: V(0, 0, 0) }));
+for (let i = 0; i < NDOVE; i++) doves.setMatrixAt(i, zero);
+
+/* ---------------- post: volumetric shafts, bloom, tone map, FXAA ---------------- */
+const STEPS = small ? 24 : 44;
+class VolPass extends Pass { // coloured in-scattering, ray-marched at half resolution, then composited
+  constructor() {
+    super();
+    const vs = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`;
+    const recon = `vec3 rayTo(vec2 uv, float d, out float L){ vec4 v = uProjInv * vec4(uv*2. - 1., d*2. - 1., 1.); v /= v.w;
+      vec3 rd = (uCamWorld * vec4(v.xyz, 1.)).xyz - uCam; L = length(rd); return rd / L; }`;
+    const common = { tDepth: { value: null }, uProjInv: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() }, uCam: { value: new THREE.Vector3() } };
+    this.volRT = new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType, depthBuffer: false });
+    this.mat = new THREE.ShaderMaterial({
+      defines: { STEPS }, uniforms: { ...common, uVol: { value: .15 }, ...U }, vertexShader: vs,
+      fragmentShader: `uniform sampler2D tDepth; uniform mat4 uProjInv, uCamWorld; uniform vec3 uCam; uniform float uVol; varying vec2 vUv;` + COMMON + recon + `
+        void main(){
+          float L; vec3 rd = rayTo(vUv, texture2D(tDepth, vUv).x, L); L = min(L, 95.);
+          float j = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))));
+          float dt = L / float(STEPS); vec3 acc = vec3(0.);
+          for (int i = 0; i < STEPS; i++) {
+            vec3 p = uCam + rd * ((float(i) + j) * dt);
+            float dn = .5 + .5*sin(p.x*.31 + uTime*.1)*sin(p.y*.23 - uTime*.07 + p.z*.17)*sin(p.z*.27 + uTime*.05 + p.x*.2);
+            acc += sunGlass(p, 1.) * (.2 + 1.8*dn*dn);
+          }
+          float mu = dot(rd, uSun), gg = .45;
+          float ph = .25 + .45 * (1. - gg*gg) / pow(1. + gg*gg - 2.*gg*mu, 1.5);
+          gl_FragColor = vec4(acc * dt * uVol * ph * uSunI * .16, 1.);
+        }`
+    });
+    this.comp = new THREE.ShaderMaterial({
+      uniforms: { ...common, tDiffuse: { value: null }, tVol: { value: this.volRT.texture }, uTx: { value: new THREE.Vector2() } }, vertexShader: vs,
+      fragmentShader: `uniform sampler2D tDiffuse, tDepth, tVol; uniform vec2 uTx; uniform mat4 uProjInv, uCamWorld; uniform vec3 uCam; varying vec2 vUv;` + recon + `
+        void main(){
+          vec4 col = texture2D(tDiffuse, vUv); float L; rayTo(vUv, texture2D(tDepth, vUv).x, L);
+          float fa = 1. - exp(-min(L, 95.) * .012);
+          col.rgb = col.rgb * (1. - fa*.35) + vec3(.012, .013, .018) * fa + (texture2D(tVol, vUv).rgb*2. + texture2D(tVol, vUv + vec2(uTx.x, 0.)).rgb + texture2D(tVol, vUv - vec2(uTx.x, 0.)).rgb + texture2D(tVol, vUv + vec2(0., uTx.y)).rgb + texture2D(tVol, vUv - vec2(0., uTx.y)).rgb) / 6.;
+          gl_FragColor = col;
+        }`
+    });
+    this.fsq = new FullScreenQuad(this.mat);
+  }
+  setSize(w, h) { this.volRT.setSize(Math.ceil(w / 2), Math.ceil(h / 2)); this.comp.uniforms.uTx.value.set(1.2 / Math.ceil(w / 2), 1.2 / Math.ceil(h / 2)); }
+  render(r, writeBuffer, readBuffer) {
+    for (const m of [this.mat, this.comp]) { const u = m.uniforms; u.tDepth.value = readBuffer.depthTexture;
+      u.uProjInv.value.copy(camera.projectionMatrixInverse); u.uCamWorld.value.copy(camera.matrixWorld); u.uCam.value.setFromMatrixPosition(camera.matrixWorld); }
+    this.fsq.material = this.mat; r.setRenderTarget(this.volRT); this.fsq.render(r);
+    this.comp.uniforms.tDiffuse.value = readBuffer.texture;
+    this.fsq.material = this.comp; r.setRenderTarget(this.renderToScreen ? null : writeBuffer); this.fsq.render(r);
+  }
+}
+const rt = new THREE.WebGLRenderTarget(innerWidth * PR, innerHeight * PR, { type: THREE.HalfFloatType, depthTexture: new THREE.DepthTexture(innerWidth * PR, innerHeight * PR) });
+const composer = new EffectComposer(renderer, rt);
+composer.renderTarget2.depthTexture = new THREE.DepthTexture(rt.width, rt.height); // clone() shares the depth texture source
+composer.addPass(new RenderPass(scene, camera));
+const vol = new VolPass(); composer.addPass(vol);
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), .38, .55, .9); composer.addPass(bloom);
+composer.addPass(new OutputPass());
+const fxaa = new ShaderPass(FXAAShader); composer.addPass(fxaa);
+function resize() {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setPixelRatio(PR); composer.setSize(innerWidth, innerHeight);
+  fxaa.material.uniforms.resolution.value.set(1 / (innerWidth * PR), 1 / (innerHeight * PR));
+  pointScale.value = innerHeight * PR / (2 * Math.tan(camera.fov * Math.PI / 360));
+}
+resize(); addEventListener('resize', resize);
+
+/* ---------------- sun, environment capture ---------------- */
+let sunDir = 1, sunT = .2, lastUser = -99, envDirty = true, lastEnvT = -1;
+const sunRange = document.getElementById('sunRange'), sunLabel = document.getElementById('sunLabel');
+function setSun(t) {
+  sunT = Math.min(Math.max(t, 0), 1);
+  const az = (20 + 140 * sunT) * Math.PI / 180, el = (24 + 44 * Math.sin(Math.PI * sunT)) * Math.PI / 180, S = U.uSun.value;
+  S.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
+  U.uSunI.value = 7.5 * Math.pow(Math.sin(el), .5);
+  glassMat.uniforms.gain.value.set(.45 + 3.2 * Math.max(S.x, 0), .5, .8 + 3.6 * Math.max(-S.z, 0), .45 + 3.2 * Math.max(S.z, 0));
+  const hrs = 6.5 + 13 * sunT, hh = Math.floor(hrs), mm = Math.floor((hrs - hh) * 60);
+  sunLabel.textContent = `☀ ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  sunRange.value = Math.round(sunT * 1000);
+}
+setSun(sunT);
+sunRange.addEventListener('input', () => { setSun(sunRange.value / 1000); lastUser = clock.elapsedTime; });
+addEventListener('wheel', e => { setSun(sunT + e.deltaY * .0004); lastUser = clock.elapsedTime; }, { passive: true });
+
+const cubeRT = new THREE.WebGLCubeRenderTarget(small ? 128 : 256, { type: THREE.HalfFloatType });
+const cubeCam = new THREE.CubeCamera(.3, 150, cubeRT); cubeCam.position.set(0, 5, -16); cubeCam.updateMatrixWorld();
+const pmrem = new THREE.PMREMGenerator(renderer); let envRT = null;
+function captureEnv() {
+  dust.visible = doves.visible = false;
+  cubeCam.update(renderer, scene);
+  const n = pmrem.fromCubemap(cubeRT.texture); scene.environment = n.texture; if (envRT) envRT.dispose(); envRT = n;
+  dust.visible = doves.visible = true;
+}
+
+/* ---------------- interaction ---------------- */
+let yawO = 0, pitchO = 0, down = null, lastDrag = -99;
+const cv = renderer.domElement;
+cv.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, moved: 0 }; cv.setPointerCapture(e.pointerId); cv.style.cursor = 'grabbing'; });
+cv.addEventListener('pointermove', e => {
+  if (!down) return;
+  const dx = e.clientX - down.lx, dy = e.clientY - down.ly; down.lx = e.clientX; down.ly = e.clientY;
+  down.moved = Math.max(down.moved, Math.hypot(e.clientX - down.x, e.clientY - down.y));
+  if (down.moved >= 5) { yawO += dx * .0035; pitchO = Math.min(Math.max(pitchO + dy * .0035, -.75), .9); lastDrag = clock.elapsedTime; }
+});
+const endPtr = () => { if (down && down.moved < 5) releaseDoves(); down = null; cv.style.cursor = 'grab'; };
+cv.addEventListener('pointerup', endPtr); cv.addEventListener('pointercancel', () => { down = null; });
+
+function releaseDoves() {
+  const fwd = V(0, 0, -1).applyQuaternion(camera.quaternion); fwd.y = 0; fwd.normalize();
+  const c = camera.position.clone().addScaledVector(fwd, 34);
+  let n = 0;
+  for (const b of birds) {
+    if (b.alive || n >= 34) continue; n++;
+    b.alive = true; b.age = -n * .04;
+    b.p.set(THREE.MathUtils.clamp(c.x, -3, 3) + (rnd() - .5) * 7, 18 + rnd() * 6, Math.max(c.z + (rnd() - .5) * 14, ZE + 4));
+    b.v.set((rnd() - .5) * 2, -1.5 - rnd(), 0).addScaledVector(fwd, -4 - rnd() * 2);
+    b.tgt.set((rnd() - .5) * 7, 7 + rnd() * 6, 0).addScaledVector(fwd, -14).add(V(camera.position.x, 0, camera.position.z));
+  }
+}
+const tmpM = M4(), tmpV = V(0, 0, 0), upV = V(0, 1, 0), cen = V(0, 0, 0);
+function updateDoves(dt) {
+  let na = 0; cen.set(0, 0, 0);
+  for (const b of birds) if (b.alive && b.age > 0) { cen.add(b.p); na++; }
+  if (na) cen.multiplyScalar(1 / na);
+  birds.forEach((b, i) => {
+    if (!b.alive) return;
+    b.age += dt;
+    if (b.age < 0) { doves.setMatrixAt(i, zero); return; }
+    tmpV.copy(b.tgt).sub(b.p).normalize().multiplyScalar(2.2);
+    b.v.addScaledVector(tmpV, dt);
+    if (na > 1) b.v.addScaledVector(tmpV.copy(cen).sub(b.p), dt * .07);
+    b.v.x += Math.sin(b.age * 1.7 + i) * dt * 1.5; b.v.y += Math.cos(b.age * 1.3 + i * 2.) * dt;
+    if (b.p.y < 4) b.v.y += dt * 6;
+    if (Math.abs(b.p.x) > 5) b.v.x -= Math.sign(b.p.x) * dt * 4;
+    const sp = b.v.length(); if (sp > 7.5) b.v.multiplyScalar(7.5 / sp); if (sp < 3.5) b.v.multiplyScalar(3.5 / sp);
+    b.p.addScaledVector(b.v, dt);
+    tmpM.lookAt(b.p, tmpV.copy(b.p).add(b.v), upV).setPosition(b.p);
+    doves.setMatrixAt(i, tmpM);
+    if (b.age > 16 || b.p.distanceTo(camera.position) > 60) { b.alive = false; doves.setMatrixAt(i, zero); }
+  });
+  doves.instanceMatrix.needsUpdate = true;
+}
+
+/* ---------------- loop ---------------- */
+const clock = new THREE.Clock();
+renderer.compile(scene, camera);
+captureEnv();
+function frame() {
+  const dt = Math.min(clock.getDelta(), .05), t = clock.elapsedTime;
+  U.uTime.value = t;
+  if (t - lastUser > 10) { if (sunT > .88) sunDir = -1; if (sunT < .12) sunDir = 1; setSun(sunT + dt * .0025 * sunDir); }
+  if (Math.abs(sunT - lastEnvT) > .04) { captureEnv(); lastEnvT = sunT; }
+  // slow glide down the nave and back, looking up into the vault
+  const ph = .5 - .5 * Math.cos(t * TAU / 160);
+  const sway = THREE.MathUtils.smoothstep(t, 12, 30); // first seconds: dead centre of the nave, symmetric arcades
+  camera.position.set(Math.sin(t * .03) * .35 * sway, 1.75, 3 - 30 * ph);
+  if (t - lastDrag > 5 && !down) { yawO *= 1 - dt * .4; pitchO *= 1 - dt * .4; }
+  camera.rotation.set(.27 + .04 * Math.sin(t * .05) * sway + pitchO, .05 * Math.sin(t * .037) * sway + yawO, 0);
+  camera.updateMatrixWorld();
+  for (const l of candleLights) l.intensity = l.userData.i * (.85 + .1 * Math.sin(t * 9 + l.position.x) + .05 * Math.sin(t * 23 + l.position.z));
+  updateDoves(dt);
+  composer.render();
+  requestAnimationFrame(frame);
+}
+frame();
+</script>
+</body>
+</html>

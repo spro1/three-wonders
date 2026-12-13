@@ -1,0 +1,969 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twister — Three Wonders</title>
+<meta name="demo:title" content="Twister">
+<meta name="demo:description" content="A million particles of dust and debris spiral up a tornado crossing open farmland, simulated on the GPU.">
+<meta name="demo:tags" content="Compute shaders, Particles">
+<meta name="demo:engine" content="webgpu">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: crosshair; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; color: rgba(255,255,255,.85); opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; text-shadow: 0 1px 12px rgba(0,0,0,.6); }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5.5vw, 60px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .2em; opacity: .55; text-transform: uppercase; }
+  .msg { inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; }
+  .msg div { max-width: 460px; font-size: 18px; line-height: 1.6; letter-spacing: .08em; padding: 28px 34px; border: 1px solid rgba(255,255,255,.18); border-radius: 14px; background: rgba(255,255,255,.04); }
+  .msg small { display: block; margin-top: 10px; font-size: 12px; opacity: .5; letter-spacing: .18em; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Twister</h1><p>Move to steer · click or tap to intensify · drag to orbit · scroll or pinch to zoom</p></div>
+<div class="ui msg" id="msg"><div id="msgText"></div></div>
+<script type="module">
+const msg = (html) => { document.getElementById('msgText').innerHTML = html; document.getElementById('msg').style.display = 'flex'; };
+const NO_GPU = 'This demo needs WebGPU (recent Chrome, Edge or Safari)<small>No compatible GPU adapter was found</small>';
+
+const small = innerWidth < 700;
+const N = small ? 300000 : 1000000;   // dust particles
+const ND = small ? 600 : 1300;       // debris pieces
+const H = 56;                          // cloud base height (world units)
+
+const canvas = document.getElementById('c');
+let device;
+try {
+  if (!navigator.gpu) throw 0;
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw 0;
+  device = await adapter.requestDevice();
+} catch (e) { msg(NO_GPU); throw new Error('no webgpu'); }
+device.lost.then(info => { if (info.reason !== 'destroyed') msg('The GPU device was lost<small>Reload the page to restart</small>'); });
+
+const ctx = canvas.getContext('webgpu');
+const format = navigator.gpu.getPreferredCanvasFormat();
+ctx.configure({ device, format, alphaMode: 'opaque' });
+
+const sunV = (() => { const v = [-0.86, 0.085, -0.33]; const l = Math.hypot(...v); return v.map(x => (x / l).toFixed(5)); })();
+
+// ---------------------------------------------------------------- shared WGSL
+const common = /* wgsl */`
+struct U {
+  vp: mat4x4f,
+  camPos: vec4f,    // w: time
+  camRight: vec4f,  // w: dt
+  camUp: vec4f,     // w: intensity
+  camFwd: vec4f,    // w: tan(fovY/2)
+  base: vec4f,      // xy: base xz, zw: base velocity
+  lean: vec4f,      // xy: top lean, z: cloud base height, w: lightning flash
+  res: vec4f,       // xy: full res, zw: dust res
+  bolt: vec4f,      // x: azimuth, y: seed, z: bolt brightness, w: frame
+  misc: vec4f,      // x: dust px scale, y: -, z: init flag, w: pixel angle
+};
+struct Part { p: vec4f, v: vec4f };
+@group(0) @binding(0) var<uniform> u: U;
+const SUN = vec3f(${sunV.join(',')});
+const SUNC = vec3f(1.65, 0.92, 0.46);
+const PI2 = 6.2831853;
+fn pcg(v: u32) -> u32 { let s = v * 747796405u + 2891336453u; let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
+fn rnd(s: ptr<function, u32>) -> f32 { *s = pcg(*s); return f32(*s) * (1.0 / 4294967296.0); }
+fn hsh(i: u32) -> f32 { return f32(pcg(i)) * (1.0 / 4294967296.0); }
+fn axisAt(y: f32) -> vec2f {
+  let h = clamp(y / u.lean.z, 0.0, 1.25);
+  let t = u.camPos.w;
+  let bend = vec2f(sin(t * 0.21 + h * 2.3) + 0.5 * sin(t * 0.53 + h * 5.1), cos(t * 0.17 + h * 1.9) + 0.5 * cos(t * 0.41 + h * 4.3)) * 4.0;
+  let rope = vec2f(sin(y * 0.21 - t * 1.7), cos(y * 0.19 - t * 1.5)) * 0.45 * h;
+  return u.base.xy + (u.lean.xy + bend) * pow(h, 1.6) + rope;
+}
+fn coreR(y: f32) -> f32 {
+  let h = clamp(y / u.lean.z, 0.0, 1.25);
+  let I = u.camUp.w;
+  return (2.3 + 0.35 * sin(u.camPos.w * 0.37)) * I + 1.6 * exp(-y * 0.5) * I + 9.5 * I * pow(h, 2.3);
+}
+`;
+
+// ---------------------------------------------------------------- compute
+const computeWGSL = common + /* wgsl */`
+@group(0) @binding(1) var<storage, read_write> parts: array<Part>;
+@group(0) @binding(2) var<storage, read_write> debris: array<Part>;
+fn turb(p: vec3f, t: f32) -> vec3f {
+  let q = p * 0.22;
+  return vec3f(sin(q.y * 1.7 + t * 1.3 + sin(q.z * 1.1)), sin(q.z * 1.9 - t * 1.1 + sin(q.x * 1.3)), sin(q.x * 1.5 + t * 0.9 + sin(q.y * 1.2)))
+       + 0.5 * vec3f(sin(q.z * 3.7 + t * 2.1), sin(q.x * 3.3 - t * 1.7), sin(q.y * 3.9 + t * 2.3));
+}
+fn spawn(ty: u32, rng: ptr<function, u32>) -> vec3f {
+  let Hh = u.lean.z;
+  let ang = rnd(rng) * PI2;
+  var y: f32; var r: f32;
+  if (ty == 0u) { y = Hh * 1.02 * pow(rnd(rng), 1.15); r = coreR(y) * (0.45 + 0.6 * rnd(rng)); }
+  else if (ty == 1u) { y = rnd(rng) * 1.5; r = coreR(0.0) * (0.9 + 1.4 * rnd(rng)); }
+  else if (ty == 2u) { y = rnd(rng) * 0.3; r = coreR(0.0) * (1.6 + 4.5 * sqrt(rnd(rng))); }
+  else { y = Hh - 3.5 + rnd(rng) * 4.0; r = coreR(Hh) * 0.5 + 34.0 * sqrt(rnd(rng)); }
+  let a = axisAt(y);
+  return vec3f(a.x + cos(ang) * r, y, a.y + sin(ang) * r);
+}
+fn advect(p0: vec3f, ty: u32, s0: f32, dt: f32) -> vec3f {
+  let t = u.camPos.w; let I = u.camUp.w; let Hh = u.lean.z;
+  let a = axisAt(p0.y);
+  var d = p0.xz - a;
+  let r = max(length(d), 0.02);
+  let rc = coreR(p0.y);
+  let x = r / rc;
+  let V = 13.0 * I;
+  var vt = V * 1.4 / x * (1.0 - exp(-1.256 * x * x));
+  var vr = 0.0; var vy = 0.0; var ta = 0.0;
+  if (ty == 0u) {
+    vt *= 0.85 + 0.3 * s0;
+    let lump = 1.0 + 0.22 * sin(p0.y * 0.35 - t * 2.2 + atan2(d.y, d.x) * 2.0) + 0.12 * sin(p0.y * 1.1 + t * 1.3);
+    vr = (rc * (0.45 + 0.6 * s0) * lump - r) * 3.0;
+    vy = 2.0 + 4.0 * s0;
+    ta = 0.5;
+  } else if (ty == 1u) {
+    let ytop = 3.5 + 10.0 * s0 * s0;
+    let r0 = coreR(0.0);
+    let th0 = atan2(d.y, d.x);
+    let lobe = 1.0 + (0.12 * sin(th0 * 2.0 + p0.y * 0.5 - t * 1.9) + 0.08 * sin(th0 * 5.0 - p0.y * 0.9 + t * 2.7 + s0 * 3.0)) * smoothstep(0.0, 4.0, p0.y);
+    let rt = r0 * (1.0 + 1.5 * s0) * (1.0 + 0.7 * smoothstep(0.0, ytop, p0.y)) * lobe;
+    vr = (rt - r) * 1.2;
+    vy = (1.0 + 4.0 * s0) * (1.0 - p0.y / ytop);
+    vt *= 0.8;
+    ta = 1.6 + 1.6 * s0;
+  } else if (ty == 2u) {
+    vr = -(2.5 + 3.5 * s0) * smoothstep(1.0, 3.0, x);
+    vy = 1.6 * exp(-(x - 1.0) * 0.8) * s0 - p0.y * 0.6 + 0.2;
+    vt *= 0.55 + 0.3 * s0;
+    ta = 2.5;
+  } else {
+    let rt = coreR(Hh);
+    vt = V * 0.45 * rt / max(r, rt);
+    vr = -0.8;
+    vy = (Hh - 1.5 - p0.y) * 0.2 - 0.6 * smoothstep(2.5, 1.0, x);
+    ta = 1.2;
+  }
+  let tb = (turb(p0, t) + turb(p0 * 2.7 + s0 * 40.0, t * 1.7) * 0.6) * ta;
+  let ang = -vt / r * dt;
+  let cs = cos(ang); let sn = sin(ang);
+  d = vec2f(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+  d += normalize(d) * vr * dt + tb.xz * dt;
+  let y = max(p0.y + (vy + tb.y) * dt, 0.03);
+  let a2 = axisAt(y);
+  return vec3f(a2.x + d.x, y, a2.y + d.y);
+}
+@compute @workgroup_size(256)
+fn simDust(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  let n = arrayLength(&parts);
+  if (i >= n) { return; }
+  let fi = f32(i) / f32(n);
+  var ty = 0u;
+  if (fi > 0.54) { ty = 1u; } if (fi > 0.80) { ty = 2u; } if (fi > 0.955) { ty = 3u; }
+  let s0 = hsh(i * 3u + 17u);
+  let s1 = hsh(i * 7u + 91u);
+  var life = mix(3.0, 6.5, s1);
+  if (ty == 1u) { life = mix(4.0, 9.0, s1); } else if (ty == 2u) { life = mix(3.0, 7.0, s1); } else if (ty == 3u) { life = mix(6.0, 12.0, s1); }
+  let P = parts[i];
+  let dt = u.camRight.w;
+  let Hh = u.lean.z;
+  var p = P.p.xyz;
+  var age = P.p.w + dt;
+  var rng = pcg(i * 9781u + u32(u.bolt.w) * 6271u);
+  let init = u.misc.z > 0.5;
+  if (init || age > life || p.y > Hh + 10.0 || length(p.xz - u.base.xy) > 140.0) {
+    p = spawn(ty, &rng);
+    age = select(0.0, rnd(&rng) * life, init);
+  } else {
+    p = advect(p, ty, s0, dt);
+  }
+  // fake volumetric shading, baked per particle
+  let a2 = axisAt(p.y);
+  let dd = p.xz - a2;
+  let rr = max(length(dd), 0.01);
+  let nrm = vec3f(dd.x / rr, 0.0, dd.y / rr);
+  let x2 = rr / coreR(p.y);
+  let h2 = clamp(p.y / Hh, 0.0, 1.0);
+  let V = normalize(p - u.camPos.xyz);
+  var diff = clamp(dot(nrm, SUN) * 0.7 + 0.3, 0.0, 1.0);
+  if (ty == 1u || ty == 2u) { diff = dot(nrm, SUN) * 0.4 + 0.6; }
+  var occl = smoothstep(0.3, 1.05, x2);
+  let fwd = pow(max(dot(V, SUN), 0.0), 4.0);
+  let rim = pow(1.0 - abs(dot(nrm, V)), 3.0);
+  let sunVis = mix(1.0, 0.25, smoothstep(0.25, 1.0, h2));
+  var alb: vec3f; var size: f32; var alpha: f32;
+  let tint = 0.5 + 0.5 * hsh(i * 13u + 5u);
+  if (ty == 0u) {
+    alb = mix(vec3f(0.42, 0.34, 0.26), vec3f(0.46, 0.46, 0.47), smoothstep(0.05, 0.6, h2)) * (0.8 + 0.4 * tint);
+    size = (0.32 + 0.35 * s0) * u.camUp.w; alpha = 0.5;
+  } else if (ty == 1u) {
+    alb = mix(vec3f(0.22, 0.195, 0.17), vec3f(0.34, 0.30, 0.25), tint);
+    size = 0.4 + 0.6 * s0; alpha = 0.2;
+    occl = mix(occl, 1.0, 0.5) * 0.4;
+  } else if (ty == 2u) {
+    alb = mix(vec3f(0.34, 0.30, 0.25), vec3f(0.44, 0.39, 0.32), tint);
+    size = 0.3 + 0.5 * s0; alpha = 0.09;
+    occl = 0.45;
+  } else {
+    alb = vec3f(0.24, 0.26, 0.28) * (0.8 + 0.4 * tint);
+    size = 1.1 + 1.3 * s0; alpha = 0.2;
+    occl = 0.35;
+  }
+  let amb = mix(vec3f(0.09, 0.085, 0.078), vec3f(0.12, 0.135, 0.15), h2);
+  var col = alb * (amb * (0.5 + 0.5 * occl) + SUNC * diff * sunVis * occl)
+          + SUNC * alb * (fwd * 0.8 + rim * diff * 0.6) * sunVis * occl;
+  col += alb * u.lean.w * vec3f(0.55, 0.6, 0.8);
+  let th = atan2(dd.y, dd.x);
+  let band = 0.5 + 0.5 * sin(th * 3.0 + p.y * 0.55 + s0 * 1.5) * sin(p.y * 0.21 - u.camPos.w * 0.9 + th);
+  if (ty == 0u) { col *= 0.62 + 0.7 * band; alpha *= 0.7 + 0.5 * band; }
+  if (ty == 1u) { col *= 0.75 + 0.45 * hsh(i * 29u + u32(p.y)); }
+  var fade = smoothstep(0.0, 0.6, age) * smoothstep(life, life - 1.2, age);
+  if (ty < 3u) { fade *= smoothstep(Hh * 1.06, Hh * 0.88, p.y); } else { fade *= smoothstep(coreR(Hh) * 0.5 + 34.0, coreR(Hh), rr); }
+  alpha *= fade;
+  parts[i] = Part(vec4f(p, age), vec4f(col, floor(size * 256.0) + min(alpha, 0.999)));
+}
+@compute @workgroup_size(64)
+fn simDebris(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  if (i >= arrayLength(&debris)) { return; }
+  let D = debris[i];
+  let dt = u.camRight.w; let I = u.camUp.w; let Hh = u.lean.z;
+  var p = D.p.xyz; var v = D.v.xyz;
+  var age = D.p.w + dt;
+  let s0 = hsh(i * 5u + 3u);
+  var rng = pcg(i * 7919u + u32(u.bolt.w) * 104729u);
+  let init = u.misc.z > 0.5;
+  if (init || age > 10.0 + 10.0 * s0 || length(p.xz - u.base.xy) > 90.0 || (p.y <= 0.02 && age > 2.5)) {
+    let ang = rnd(&rng) * PI2;
+    let r = coreR(0.0) * (0.8 + 4.0 * rnd(&rng) * rnd(&rng));
+    var y = 0.1;
+    if (init) { y = rnd(&rng) * Hh * 0.5; age = rnd(&rng) * 8.0; } else { age = 0.0; }
+    let a = axisAt(y);
+    p = vec3f(a.x + cos(ang) * r, y, a.y + sin(ang) * r);
+    v = vec3f(-sin(ang), 0.4, cos(ang)) * 6.0;
+  } else {
+    let a = axisAt(p.y);
+    let d = p.xz - a;
+    let r = max(length(d), 0.05);
+    let n = d / r;
+    let tang = vec2f(n.y, -n.x);
+    let rc = coreR(p.y);
+    let x = r / rc;
+    let vt = 13.0 * I * 1.4 / x * (1.0 - exp(-1.256 * x * x));
+    let up = 24.0 * I * exp(-x * x * 0.22) * smoothstep(Hh * 0.5, Hh * 0.12, p.y);
+    let inflow = -8.0 * exp(-p.y / 4.0) * smoothstep(0.8, 2.0, x);
+    let air = vec3f(tang.x * vt + n.x * inflow + u.base.z, up, tang.y * vt + n.y * inflow + u.base.w);
+    let k = 1.0 + 1.6 * s0;
+    v += (air - v) * (1.0 - exp(-k * dt)) + vec3f(0.0, -6.0, 0.0) * dt;
+    p += v * dt;
+    if (p.y < 0.0) { p.y = 0.0; v = vec3f(v.x * 0.2, 0.0, v.z * 0.2); }
+  }
+  debris[i] = Part(vec4f(p, age), vec4f(v, s0));
+}
+`;
+
+// ---------------------------------------------------------------- environment (sky, storm, farmland, buildings)
+const envWGSL = common + /* wgsl */`
+const BARN = vec3f(30.0, 0.0, -16.0);
+const SILO = vec3f(43.0, 0.0, -24.0);
+const ROADZ = 9.0;
+const FENCEZ = 4.6;
+const POLEZ = 14.0;
+var<private> gW: f32 = 0.03;
+var<private> gShadow = false;
+fn h21(p: vec2f) -> f32 { var q = fract(p * vec2f(123.34, 456.21)); q += dot(q, q + 45.32); return fract(q.x * q.y); }
+fn vnoise(p: vec2f) -> f32 {
+  let i = floor(p); let f = fract(p); let w = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h21(i), h21(i + vec2f(1.0, 0.0)), w.x), mix(h21(i + vec2f(0.0, 1.0)), h21(i + vec2f(1.0, 1.0)), w.x), w.y);
+}
+fn fbm(p: vec2f) -> f32 {
+  var s = 0.0; var a = 0.5; var q = p;
+  for (var k = 0; k < 5; k++) { s += a * vnoise(q); q = mat2x2f(1.6, 1.2, -1.2, 1.6) * q; a *= 0.5; }
+  return s;
+}
+fn rot2(a: f32) -> mat2x2f { let c = cos(a); let s = sin(a); return mat2x2f(c, s, -s, c); }
+fn sdBox(p: vec3f, b: vec3f) -> f32 { let q = abs(p) - b; return length(max(q, vec3f(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0); }
+fn opU(a: vec2f, d: f32, m: f32) -> vec2f { return select(a, vec2f(d, m), d < a.x); }
+fn poleLean(k: f32) -> f32 {
+  let px = vec2f(k * 22.0, POLEZ);
+  let near = exp(-length(px - u.base.xy) / 26.0) * u.camUp.w;
+  return (h21(vec2f(k, 3.1)) - 0.5) * 0.32 + near * (0.35 + 0.12 * sin(u.camPos.w * 3.1 + k));
+}
+const TREES = array<vec4f, 9>(
+  vec4f(14.0, 5.0, -27.0, 4.2), vec4f(19.5, 4.2, -31.0, 3.6), vec4f(9.0, 4.6, -21.0, 3.4),
+  vec4f(54.0, 5.2, -32.0, 4.4), vec4f(59.0, 4.4, -27.0, 3.5), vec4f(-36.0, 5.0, -48.0, 4.5),
+  vec4f(-41.0, 4.3, -43.0, 3.6), vec4f(-31.0, 4.0, -52.0, 3.4), vec4f(70.0, 4.8, -10.0, 4.0));
+fn map(p: vec3f) -> vec2f {
+  var res = vec2f(1e5, 0.0);
+  // barn
+  let br = rot2(0.42) * (p.xz - BARN.xz);
+  let q = vec3f(br.x, p.y, br.y);
+  if (length(br) < 16.0) {
+    let body = sdBox(q - vec3f(0.0, 3.3, 0.0), vec3f(5.0, 3.3, 8.0));
+    let dr = dot(vec2f(abs(q.x), q.y - 10.4), vec2f(0.581, 0.814));
+    let gable = max(max(dr + 0.25, abs(q.z) - 8.0), max(abs(q.x) - 5.0, 6.4 - q.y));
+    res = opU(res, min(body, gable), 1.0);
+    let roof = max(max(dr, -(dr + 0.32)), max(abs(q.z) - 8.7, 6.0 - q.y));
+    let cup = max(sdBox(q - vec3f(0.0, 10.6, 0.0), vec3f(0.8, 0.9, 0.8)), dot(vec2f(abs(q.x), q.y - 12.1), vec2f(0.6, 0.8)));
+    res = opU(res, min(roof, cup), 2.0);
+    let shed = sdBox(q - vec3f(6.6, 1.8, -2.5), vec3f(1.7, 1.8, 4.5));
+    res = opU(res, shed, 1.0);
+    res = opU(res, max(sdBox(q - vec3f(6.8, 3.7, -2.5), vec3f(2.2, 0.12, 4.8)), -1.0), 2.0);
+  } else { res.x = min(res.x, length(br) - 14.0); }
+  // silos and grain bins
+  let sq = p - SILO;
+  if (length(sq.xz) < 16.0) {
+    let s1 = min(max(length(sq.xz) - 2.7, abs(sq.y - 8.0) - 8.0), length(sq - vec3f(0.0, 16.0, 0.0)) - 2.7);
+    let q2 = sq - vec3f(5.2, 0.0, 2.0);
+    let s2 = min(max(length(q2.xz) - 2.2, abs(q2.y - 6.0) - 6.0), length(q2 - vec3f(0.0, 12.0, 0.0)) - 2.2);
+    let q3 = sq - vec3f(-5.5, 0.0, 6.5);
+    let rb = length(q3.xz);
+    let b1 = max(rb - 3.1, max(-q3.y, q3.y - 4.8 - (3.1 - rb) * 0.55)) * 0.9;
+    res = opU(res, min(min(s1, s2), b1), 3.0);
+  } else { res.x = min(res.x, length(sq.xz) - 14.0); }
+  // trees
+  var td = 1e5;
+  let inTrees = (p.x > 0.0 && p.x < 80.0 && p.z > -42.0 && p.z < 0.0) || (p.x > -50.0 && p.x < -22.0 && p.z > -62.0 && p.z < -34.0);
+  if (!inTrees) { td = 2.0; }  // boxes keep >= 2 units clearance around every tree
+  for (var k = 0; k < select(0, 9, inTrees); k++) {
+    let c = TREES[k];
+    let tq = p - c.xyz;
+    let bd = length(tq) - c.w * 1.6;
+    if (bd > 1.0) { td = min(td, bd); continue; }
+    var d = length(tq * vec3f(1.0, 0.85, 1.0)) - c.w;
+    d = min(d, length(tq - vec3f(c.w * 0.5, c.w * 0.45, 0.6)) - c.w * 0.62);
+    d = min(d, length(tq - vec3f(-c.w * 0.4, c.w * 0.3, -c.w * 0.4)) - c.w * 0.66);
+    td = min(td, d);
+  }
+  if (td < 1.5) { td += 0.28 * sin(p.x * 2.1) * sin(p.y * 2.4 + 1.0) * sin(p.z * 1.9); td *= 0.7; }
+  res = opU(res, td, 6.0);
+  if (gShadow) { return res; }
+  // fence along the field edge
+  if (abs(p.z - FENCEZ) < 2.0 && p.y < 2.5) {
+    let fx = p.x - round(p.x / 3.0) * 3.0;
+    let fq = vec3f(fx, p.y, p.z - FENCEZ);
+    let post = sdBox(fq - vec3f(0.0, 0.7, 0.0), vec3f(0.07, 0.7, 0.07));
+    var rail = min(length(vec2f(fq.y - 0.48, fq.z)), length(vec2f(fq.y - 1.05, fq.z))) - max(0.035, gW * 0.8);
+    rail = max(rail, 2.2 - abs(p.x - 33.0));
+    res = opU(res, max(min(post, rail), abs(p.x) - 260.0), 4.0);
+  } else { res.x = min(res.x, max(abs(p.z - FENCEZ) - 1.8, p.y - 2.3)); }
+  // leaning power poles and sagging wires
+  if (abs(p.z - POLEZ) < 3.0 && p.y < 13.0) {
+    let k = round(p.x / 22.0);
+    let a = poleLean(k);
+    let lx = p.x - k * 22.0;
+    let c = cos(a); let s = sin(a);
+    let px = lx * c - p.y * s; let py = lx * s + p.y * c;
+    let pz = p.z - POLEZ;
+    var pd = max(length(vec2f(px, pz)) - 0.17 + py * 0.004, abs(py - 5.6) - 5.6);
+    pd = min(pd, sdBox(vec3f(px, py - 10.4, pz), vec3f(0.1, 0.1, 1.5)));
+    res = opU(res, max(pd, abs(p.x) - 300.0), 4.0);
+    let k0 = floor(p.x / 22.0);
+    let a0 = poleLean(k0); let a1 = poleLean(k0 + 1.0);
+    let X0 = k0 * 22.0 + 10.5 * sin(a0); let Y0 = 10.5 * cos(a0);
+    let X1 = k0 * 22.0 + 22.0 + 10.5 * sin(a1); let Y1 = 10.5 * cos(a1);
+    let t = clamp((p.x - X0) / (X1 - X0), 0.0, 1.0);
+    let yw = mix(Y0, Y1, t) - 4.4 * t * (1.0 - t);
+    let wy = p.y - yw;
+    let wd = min(min(length(vec2f(wy, pz - 1.3)), length(vec2f(wy, pz))), length(vec2f(wy, pz + 1.3))) - gW;
+    res = opU(res, max(wd, abs(p.x) - 300.0), 5.0);
+  } else { res.x = min(res.x, max(abs(p.z - POLEZ) - 2.8, p.y - 12.8)); }
+  return res;
+}
+fn calcNormal(p: vec3f, e: f32) -> vec3f {
+  let k = vec2f(1.0, -1.0);
+  return normalize(k.xyy * map(p + k.xyy * e).x + k.yyx * map(p + k.yyx * e).x + k.yxy * map(p + k.yxy * e).x + k.xxx * map(p + k.xxx * e).x);
+}
+fn softShadow(ro: vec3f) -> f32 {
+  var res = 1.0; var t = 0.15;
+  gShadow = true;
+  for (var k = 0; k < 24; k++) {
+    let p = ro + SUN * t;
+    if (p.y > 18.0 || t > 110.0) { break; }
+    let h = map(p).x;
+    res = min(res, 10.0 * h / t);
+    if (res < 0.02) { break; }
+    t += clamp(h, 0.25, 8.0);
+  }
+  gShadow = false;
+  return clamp(res, 0.0, 1.0);
+}
+fn funnelShadow(p: vec3f) -> f32 {
+  let sxz = SUN.xz; let l2 = dot(sxz, sxz);
+  let s = dot(u.base.xy - p.xz, sxz) / l2;
+  if (s < 0.0) { return 1.0; }
+  let y = p.y + SUN.y * s;
+  if (y > u.lean.z) { return 1.0; }
+  let ax = axisAt(y);
+  let s2 = dot(ax - p.xz, sxz) / l2;
+  let dist = length(p.xz + sxz * s2 - ax);
+  let rc = coreR(y);
+  return 1.0 - 0.78 * smoothstep(rc * 2.0, rc * 0.6, dist);
+}
+fn lightAt(p: vec3f, n: vec3f, alb: vec3f, sh: f32) -> vec3f {
+  let amb = mix(vec3f(0.085, 0.07, 0.05), vec3f(0.15, 0.165, 0.185), n.y * 0.5 + 0.5);
+  let sun = SUNC * max(dot(n, SUN), 0.0) * sh * funnelShadow(p);
+  let flash = u.lean.w * vec3f(0.6, 0.65, 0.85) * (n.y * 0.4 + 0.6);
+  return alb * (amb + sun * 1.15 + flash);
+}
+fn boxI(ro: vec3f, ird: vec3f, bmin: vec3f, bmax: vec3f, acc: vec2f) -> vec2f {
+  let t0 = (bmin - ro) * ird; let t1 = (bmax - ro) * ird;
+  let tn = min(t0, t1); let tf = max(t0, t1);
+  let a = max(max(tn.x, tn.y), max(tn.z, 0.0)); let b = min(min(tf.x, tf.y), tf.z);
+  if (a > b) { return acc; }
+  return vec2f(min(acc.x, a), max(acc.y, b));
+}
+fn wrapA(a: f32) -> f32 { return a - PI2 * round(a / PI2); }
+fn farCol(rd: vec3f) -> vec3f {
+  let t = u.camPos.w;
+  let sunXZ = normalize(SUN.xz);
+  let sd = dot(normalize(rd.xz + vec2f(1e-5)), sunXZ);
+  let e = max(rd.y, 0.0);
+  let az = atan2(rd.x, rd.z);
+  let gap = pow(max(sd, 0.0), 3.0);
+  var c = mix(vec3f(0.07, 0.08, 0.09), vec3f(0.16, 0.15, 0.14), 0.5 + 0.5 * sd);
+  c += vec3f(2.3, 1.15, 0.42) * gap * exp(-e * 22.0) * (0.75 + 0.25 * vnoise(vec2f(az * 9.0, e * 30.0)));
+  c += vec3f(1.6, 0.85, 0.35) * pow(max(dot(rd, SUN), 0.0), 90.0) * 2.0;
+  // rain curtains
+  let band = smoothstep(0.5, 0.8, vnoise(vec2f(az * 2.4 + 7.0, 1.3))) * (0.6 + 0.4 * (1.0 - gap));
+  let streak = vnoise(vec2f(az * 220.0, e * 4.0 - t * 1.6)) * 0.5 + vnoise(vec2f(az * 70.0, e * 2.0 - t)) * 0.5;
+  let rainc = mix(vec3f(0.075, 0.085, 0.10), vec3f(0.5, 0.33, 0.18), gap * 0.5) * (0.75 + 0.5 * streak);
+  c = mix(c, rainc, band * smoothstep(0.17, 0.02, e) * 0.85);
+  return c;
+}
+fn skyCol(ro: vec3f, rd: vec3f) -> vec3f {
+  let Hh = u.lean.z; let t = u.camPos.w;
+  let az = atan2(rd.x, rd.z);
+  let e = rd.y;
+  let sunXZ = normalize(SUN.xz);
+  let far = farCol(rd);
+  var col = far;
+  let daz = wrapA(az - u.bolt.x);
+  let boltNear = exp(-abs(daz) * 2.5);
+  if (e > 0.0) {
+    let tc = (Hh - ro.y) / e;
+    let hp = ro + rd * tc;
+    let C = u.base.xy - sunXZ * 160.0;
+    let dc = length(hp.xz - C);
+    let cover = smoothstep(470.0, 330.0, dc + (fbm(hp.xz * 0.005) - 0.5) * 220.0);
+    let at = axisAt(Hh);
+    let q = hp.xz - at;
+    let rq = length(q);
+    let sw = 2.6 * exp(-rq / 80.0) + t * 0.16 * exp(-rq / 140.0);
+    let qr = rot2(sw) * q;
+    let n1 = fbm(qr * 0.016 + vec2f(t * 0.01, 0.0));
+    let n2 = fbm(qr * 0.055 - 3.0);
+    let lum = 0.5 + 0.9 * n1 * n1 + 0.3 * n2;
+    var cc = vec3f(0.050, 0.060, 0.062) * lum;
+    cc *= mix(0.35, 1.0, smoothstep(8.0, 70.0, rq));
+    let toSun = max(dot(normalize(hp.xz - ro.xz), sunXZ), 0.0);
+    cc += vec3f(0.95, 0.48, 0.2) * 0.45 * toSun * toSun * smoothstep(120.0, 430.0, dc) * (0.4 + n2);
+    cc += vec3f(0.55, 0.6, 0.85) * u.lean.w * (0.4 + n1) * (0.5 + 2.0 * boltNear);
+    cc = mix(cc, far * 0.8, (1.0 - exp(-tc / 1100.0)) * 0.7);
+    col = mix(far, cc, cover);
+  }
+  // distant tree line on the horizon
+  let th = 0.006 + 0.007 * vnoise(vec2f(az * 30.0, 0.0)) + 0.004 * vnoise(vec2f(az * 120.0, 1.0));
+  if (e < th) { col = mix(col, far * 0.45 + vec3f(0.01, 0.015, 0.008), 0.85); }
+  // lightning bolt in the rain curtains
+  let eTop = atan((Hh - ro.y) / 420.0);
+  if (u.bolt.z > 0.001 && e > 0.0 && e < eTop) {
+    let s = e / eTop;
+    let sd2 = u.bolt.y;
+    let jag = (vnoise(vec2f(s * 7.0, sd2)) - 0.5) * 0.06 + (vnoise(vec2f(s * 31.0, sd2 + 5.0)) - 0.5) * 0.016;
+    let dist = abs(daz - jag);
+    let br = s > 0.45;
+    let jag2 = jag + (s - 0.45) * select(0.0, 0.12, br) + (vnoise(vec2f(s * 40.0, sd2 + 9.0)) - 0.5) * 0.01;
+    let dist2 = select(1.0, abs(daz - jag2), br);
+    let core = exp(-dist / 0.0011) + 0.5 * exp(-dist2 / 0.0008) * smoothstep(0.45, 0.7, s);
+    col += vec3f(2.6, 2.8, 4.0) * core * u.bolt.z + vec3f(0.3, 0.35, 0.6) * exp(-dist / 0.03) * u.bolt.z;
+  }
+  return col;
+}
+fn groundAlb(p: vec2f, fp: f32) -> vec3f {
+  let cs = vec2f(72.0, 54.0);
+  let g = (p - vec2f(11.0, FENCEZ)) / cs;
+  let id = floor(g); let f = fract(g);
+  let hs = h21(id + 3.7);
+  let typ = floor(hs * 5.0);
+  let rowsX = h21(id + 11.0) > 0.5;
+  let border = min(min(f.x, 1.0 - f.x) * cs.x, min(f.y, 1.0 - f.y) * cs.y);
+  let coord = select(p.y, p.x, rowsX);
+  let vb = fbm(p * 0.035);
+  let vs = vnoise(p * 0.6);
+  var w = 0.85;
+  var a = vec3f(0.0); var b = vec3f(0.0);
+  if (typ < 1.0) { a = vec3f(0.42, 0.30, 0.10); b = vec3f(0.30, 0.20, 0.07); w = 0.5; }       // ripe wheat
+  else if (typ < 2.0) { a = vec3f(0.10, 0.19, 0.045); b = vec3f(0.11, 0.085, 0.06); w = 0.9; } // young corn
+  else if (typ < 3.0) { a = vec3f(0.17, 0.11, 0.07); b = vec3f(0.09, 0.06, 0.04); w = 1.3; }  // ploughed
+  else if (typ < 4.0) { a = vec3f(0.30, 0.25, 0.10); b = vec3f(0.22, 0.17, 0.07); w = 0.7; }  // stubble
+  else { a = vec3f(0.13, 0.20, 0.06); b = vec3f(0.10, 0.15, 0.05); w = 3.0; }                 // pasture
+  let s = 0.5 + 0.5 * cos(PI2 * coord / w);
+  let aa = 1.0 - smoothstep(0.2 * w, 0.75 * w, fp);
+  var col = mix((a + b) * 0.5, mix(b, a, s), aa);
+  col *= 0.75 + 0.5 * vb;
+  col *= 0.9 + 0.2 * vs;
+  if (border < 1.6) { col = mix(vec3f(0.09, 0.13, 0.05), vec3f(0.14, 0.12, 0.08), vs); }
+  // farm lane and barnyard
+  let yard = length((p - vec2f(37.0, -18.0)) * vec2f(0.8, 1.0));
+  if (yard < 20.0) { col = mix(mix(vec3f(0.17, 0.14, 0.10), vec3f(0.12, 0.15, 0.06), vb), col, smoothstep(15.0, 20.0, yard)); }
+  if (abs(p.x - 33.0) < 1.9 && p.y > -10.0 && p.y < ROADZ) { col = vec3f(0.21, 0.18, 0.14) * (0.85 + 0.3 * vs); }
+  // road
+  let rz = abs(p.y - ROADZ);
+  if (rz < 4.6) {
+    col = mix(vec3f(0.10, 0.13, 0.05), vec3f(0.12, 0.11, 0.08), vs);
+    if (rz < 3.9) { col = vec3f(0.20, 0.18, 0.15) * (0.85 + 0.3 * vs); }
+    if (rz < 3.0) {
+      col = vec3f(0.055, 0.056, 0.06) * (0.9 + 0.2 * vs);
+      let lw = max(0.07, fp * 0.5);
+      let dash = step(0.5, fract(p.x / 6.0));
+      let cl = smoothstep(lw * 1.5, 0.0, abs(p.y - ROADZ) - 0.07) * dash;
+      col = mix(col, vec3f(0.55, 0.42, 0.08), cl * min(1.0, 0.14 / lw));
+      let el = smoothstep(lw * 1.5, 0.0, abs(rz - 2.7) - 0.06);
+      col = mix(col, vec3f(0.5, 0.5, 0.48), el * min(1.0, 0.12 / lw));
+    }
+  }
+  return col;
+}
+fn objAlb(m: f32, p: vec3f, n: vec3f) -> vec3f {
+  if (m < 1.5) {
+    let br = rot2(0.42) * (p.xz - BARN.xz);
+    let q = vec3f(br.x, p.y, br.y);
+    let along = select(q.x, q.z, abs(n.x) > 0.5 || abs(q.x) > 5.5);
+    var c = vec3f(0.36, 0.05, 0.035) * (0.85 + 0.15 * smoothstep(0.0, 0.08, abs(fract(along * 2.5) - 0.5)));
+    let onX = abs(n.x) > 0.5 || (abs(n.z) < 0.5 && abs(q.x) > 4.9);
+    let ac = select(abs(q.x) - 5.0, abs(q.z) - 8.0, onX);
+    let edge = abs(ac) < 0.28 || (q.y < 6.5 && abs(q.y - 6.3) < 0.16) || q.y < 0.2;
+    if (edge && abs(q.x) < 5.3 && abs(q.z) < 8.3) { c = vec3f(0.55, 0.53, 0.5); }
+    if (q.z > 7.9 && abs(q.x) < 2.4 && q.y < 4.8) {
+      c = vec3f(0.30, 0.045, 0.03);
+      let lx = q.x / 2.4; let ly = q.y / 4.8 * 2.0 - 1.0;
+      if (min(abs(lx - ly), abs(lx + ly)) < 0.08 || abs(abs(lx) - 0.96) < 0.05 || abs(abs(ly) - 0.97) < 0.05) { c = vec3f(0.55, 0.53, 0.5); }
+    }
+    if (q.z > 7.9 && abs(q.x) < 1.0 && abs(q.y - 7.9) < 0.9) { c = vec3f(0.03, 0.025, 0.02); }
+    return c;
+  }
+  if (m < 2.5) { return vec3f(0.10, 0.105, 0.10) * (0.85 + 0.15 * sin(p.x * 9.0 + p.z * 9.0)); }
+  if (m < 3.5) { return vec3f(0.42, 0.44, 0.45) * (0.82 + 0.18 * sin(p.y * 7.0)) * (0.9 + 0.1 * vnoise(p.xz * 3.0 + p.y)); }
+  if (m < 4.5) { return vec3f(0.16, 0.11, 0.07); }
+  if (m < 5.5) { return vec3f(0.02, 0.02, 0.02); }
+  return vec3f(0.045, 0.085, 0.03) * (0.7 + 0.6 * vnoise(p.xz * 1.3 + p.y));
+}
+struct EO { @location(0) col: vec4f, @location(1) dep: vec4f, @builtin(frag_depth) z: f32 };
+@vertex fn vsFull(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((vi << 1u) & 2u), f32(vi & 2u));
+  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fsEnv(@builtin(position) fc: vec4f) -> EO {
+  let ndc = vec2f(fc.x / u.res.x * 2.0 - 1.0, 1.0 - fc.y / u.res.y * 2.0);
+  let th = u.camFwd.w;
+  let ro = u.camPos.xyz;
+  let rd = normalize(u.camFwd.xyz + u.camRight.xyz * ndc.x * th * u.res.x / u.res.y + u.camUp.xyz * ndc.y * th);
+  var tEnd = 650.0;
+  var tg = 1e9;
+  if (rd.y < 0.0) { tg = -ro.y / rd.y; tEnd = min(tEnd, tg); }
+  // march only inside the bounding boxes of the farm, trees, fence and power line
+  let ird = 1.0 / (rd + vec3f(1e-6));
+  var iv = vec2f(1e9, -1e9);
+  iv = boxI(ro, ird, vec3f(1.0, -1.0, -41.0), vec3f(79.0, 19.5, -1.0), iv);
+  iv = boxI(ro, ird, vec3f(-49.0, -1.0, -61.0), vec3f(-23.0, 11.5, -35.0), iv);
+  iv = boxI(ro, ird, vec3f(-262.0, -1.0, FENCEZ - 1.9), vec3f(262.0, 2.4, FENCEZ + 1.9), iv);
+  iv = boxI(ro, ird, vec3f(-302.0, -1.0, POLEZ - 2.9), vec3f(302.0, 12.9, POLEZ + 2.9), iv);
+  var t = iv.x;
+  tEnd = min(tEnd, iv.y);
+  var hit = false; var m = 0.0;
+  for (var k = 0; k < 80; k++) {
+    if (t > tEnd) { break; }
+    gW = max(0.03, t * u.misc.w * 0.7);
+    let h = map(ro + rd * t);
+    if (h.x < 0.0012 * t + 0.002) { hit = true; m = h.y; break; }
+    t += h.x * 0.85;
+  }
+  var col: vec3f; var dist = 6e4; var depth = 1.0;
+  if (hit) {
+    let p = ro + rd * t;
+    let n = calcNormal(p, 0.004 + t * 0.0008);
+    let alb = objAlb(m, p, n);
+    var sh = 1.0;
+    if (dot(n, SUN) > 0.0) { sh = softShadow(p + n * 0.05); }
+    col = lightAt(p, n, alb, sh);
+    if (m > 4.5 && m < 5.5) { col = vec3f(0.012); }
+    dist = t;
+  } else if (rd.y < 0.0) {
+    let p = ro + rd * tg;
+    let fp = tg * u.misc.w / max(-rd.y, 0.02);
+    var alb = groundAlb(p.xz, fp);
+    // dust stain around the base
+    let db = length(p.xz - u.base.xy);
+    alb = mix(alb, vec3f(0.13, 0.10, 0.07), 0.7 * exp(-db / (coreR(0.0) * 5.0)));
+    var sh = 1.0;
+    let inFarm = (p.x > -5.0 && p.x < 100.0 && p.z > -45.0 && p.z < 0.0) || (p.x > -60.0 && p.x < -15.0 && p.z > -64.0 && p.z < -36.0);
+    if (tg < 260.0 && inFarm) { sh = softShadow(p + vec3f(0.0, 0.02, 0.0)); }
+    var ao = 1.0;
+    if (tg < 200.0) { ao = clamp(0.35 + 0.65 * map(p + vec3f(0.0, 0.25, 0.0)).x / 1.2, 0.35, 1.0); }
+    col = lightAt(p, vec3f(0.0, 1.0, 0.0), alb, sh) * ao;
+    // ground beyond the storm shadow catches the low sun
+    let C = u.base.xy - normalize(SUN.xz) * 160.0;
+    let lit = smoothstep(300.0, 470.0, length(p.xz - C));
+    col += alb * SUNC * 1.4 * lit;
+    dist = tg;
+  } else {
+    col = skyCol(ro, rd);
+  }
+  if (dist < 6e4) {
+    let fogA = 1.0 - exp(-dist / 750.0);
+    col = mix(col, farCol(normalize(vec3f(rd.x, 0.002, rd.z))) * 0.9, fogA);
+    let wp = ro + rd * dist;
+    let clip = u.vp * vec4f(wp, 1.0);
+    depth = clamp(clip.z / clip.w, 0.0, 1.0);
+    dist = dist * dot(rd, u.camFwd.xyz);
+  }
+  var o: EO;
+  o.col = vec4f(col, 1.0);
+  o.dep = vec4f(dist, 0.0, 0.0, 1.0);
+  o.z = depth;
+  return o;
+}
+`;
+
+// ---------------------------------------------------------------- debris pieces (tumbling planks and sheets)
+const debrisWGSL = common + /* wgsl */`
+@group(0) @binding(1) var<storage, read> debris: array<Part>;
+struct DO { @builtin(position) pos: vec4f, @location(0) wp: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) @interpolate(flat) kind: f32 };
+@vertex fn vsD(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> DO {
+  let D = debris[ii];
+  let s = D.v.w;
+  let s2 = hsh(ii * 11u + 1u); let s3 = hsh(ii * 17u + 2u);
+  var dims = vec2f(0.13, 1.0) * (0.6 + 0.8 * s2); var kind = 0.0;
+  if (s > 0.55) { dims = vec2f(0.65, 0.48) * (0.6 + 0.7 * s2); kind = 1.0; }
+  if (s > 0.85) { dims = vec2f(0.26, 0.2) * (0.7 + 0.6 * s2); kind = 2.0; }
+  dims *= smoothstep(0.0, 0.4, D.p.w);
+  let ax = normalize(vec3f(hsh(ii * 3u + 7u), hsh(ii * 5u + 9u), hsh(ii * 7u + 4u)) - 0.5 + 1e-3);
+  let ang = D.p.w * (2.0 + 6.0 * s3) + s * 40.0;
+  let c = cos(ang); let si = sin(ang); let oc = 1.0 - c;
+  let R = mat3x3f(
+    vec3f(c + ax.x * ax.x * oc, ax.y * ax.x * oc + ax.z * si, ax.z * ax.x * oc - ax.y * si),
+    vec3f(ax.x * ax.y * oc - ax.z * si, c + ax.y * ax.y * oc, ax.z * ax.y * oc + ax.x * si),
+    vec3f(ax.x * ax.z * oc + ax.y * si, ax.y * ax.z * oc - ax.x * si, c + ax.z * ax.z * oc));
+  let cn = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
+  let wp = D.p.xyz + R * vec3f(cn * dims * 0.5, 0.0);
+  var o: DO;
+  o.pos = u.vp * vec4f(wp, 1.0);
+  o.wp = wp; o.n = R[2]; o.uv = cn * dims; o.kind = kind;
+  return o;
+}
+struct FO { @location(0) col: vec4f, @location(1) dep: vec4f };
+@fragment fn fsD(i: DO) -> FO {
+  var n = normalize(i.n);
+  if (dot(n, u.camPos.xyz - i.wp) < 0.0) { n = -n; }
+  var alb = vec3f(0.30, 0.20, 0.11) * (0.8 + 0.2 * sin(i.uv.y * 30.0));
+  if (i.kind > 0.5) { alb = vec3f(0.36, 0.38, 0.40) * (0.75 + 0.25 * sin(i.uv.x * 40.0)); }
+  if (i.kind > 1.5) { alb = vec3f(0.12, 0.10, 0.08); }
+  let h = clamp(i.wp.y / u.lean.z, 0.0, 1.0);
+  let amb = mix(vec3f(0.085, 0.07, 0.05), vec3f(0.15, 0.165, 0.185), n.y * 0.5 + 0.5);
+  let col = alb * (amb + SUNC * max(dot(n, SUN), 0.0) * mix(1.0, 0.3, h) * 1.2 + u.lean.w * vec3f(0.6, 0.65, 0.85));
+  var o: FO;
+  o.col = vec4f(col, 1.0);
+  o.dep = vec4f(i.pos.w, 0.0, 0.0, 1.0);
+  return o;
+}
+`;
+
+// ---------------------------------------------------------------- dust splats (accumulated, order independent)
+const dustWGSL = common + /* wgsl */`
+@group(0) @binding(1) var<storage, read> parts: array<Part>;
+@group(0) @binding(2) var depT: texture_2d<f32>;
+struct PO { @builtin(position) pos: vec4f, @location(0) c: vec2f, @location(1) col: vec4f };
+@vertex fn vsP(@builtin(vertex_index) vid: u32) -> PO {
+  var o: PO;
+  let ii = vid / 3u; let vi = vid - ii * 3u;
+  let P = parts[ii];
+  let a = fract(P.v.w);
+  let size = floor(P.v.w) / 256.0;
+  let clip = u.vp * vec4f(P.p.xyz, 1.0);
+  if (a < 0.003 || clip.w < 0.5) { o.pos = vec4f(2.0, 2.0, 2.0, 1.0); return o; }
+  let sp = (clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5) * u.res.xy;
+  if (any(sp < vec2f(-40.0)) || any(sp > u.res.xy + 40.0)) { o.pos = vec4f(2.0, 2.0, 2.0, 1.0); return o; }
+  let mx = u.res.xy - 1.0;
+  // max of two samples so thin wires and rails don't punch holes in the dust
+  let ed = max(textureLoad(depT, vec2i(clamp(sp + vec2f(1.0, -2.5), vec2f(0.0), mx)), 0).r, textureLoad(depT, vec2i(clamp(sp + vec2f(-1.0, 2.5), vec2f(0.0), mx)), 0).r);
+  let soft = clamp((ed - clip.w) * 0.6, 0.0, 1.0);
+  if (soft <= 0.0) { o.pos = vec4f(2.0, 2.0, 2.0, 1.0); return o; }
+  let cn = array<vec2f, 3>(vec2f(-1.7320508, -1.0), vec2f(1.7320508, -1.0), vec2f(0.0, 2.0))[vi];
+  let px = size * u.misc.x / clip.w;
+  let pc = max(px, 1.25);
+  let k = min((px * px) / (pc * pc), 1.0);
+  o.pos = clip + vec4f(cn * pc * 2.0 / u.res.zw * clip.w, 0.0, 0.0);
+  o.c = cn;
+  o.col = vec4f(P.v.xyz * a * k, a * k) * soft;
+  return o;
+}
+@fragment fn fsP(i: PO) -> @location(0) vec4f {
+  let q = dot(i.c, i.c);
+  if (q > 1.0) { discard; }
+  let w = (1.0 - q) * (1.0 - q);
+  return i.col * w;
+}
+`;
+
+// ---------------------------------------------------------------- composite + tonemap
+const compWGSL = common + /* wgsl */`
+@group(0) @binding(1) var hdrT: texture_2d<f32>;
+@group(0) @binding(2) var accT: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
+@vertex fn vsFull(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((vi << 1u) & 2u), f32(vi & 2u));
+  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+fn aces(x: vec3f) -> vec3f { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)); }
+@fragment fn fsComp(@builtin(position) fc: vec4f) -> @location(0) vec4f {
+  let uv = fc.xy / u.res.xy;
+  var col = textureLoad(hdrT, vec2i(fc.xy), 0).rgb;
+  let acc = textureSampleLevel(accT, smp, uv, 0.0);
+  let dens = acc.a;
+  let cov = 1.0 - exp(-dens * 1.3);
+  let dc = acc.rgb / max(dens, 1e-4) * mix(1.0, 0.5, smoothstep(0.8, 7.0, dens));
+  col = mix(col, dc, cov);
+  col *= 1.55;
+  col = aces(col);
+  let l = dot(col, vec3f(0.2126, 0.7152, 0.0722));
+  col = mix(vec3f(l), col, 1.12);
+  col *= mix(vec3f(0.93, 0.98, 1.04), vec3f(1.04, 1.0, 0.94), smoothstep(0.1, 0.6, l));
+  let vg = uv - 0.5;
+  col *= 1.0 - dot(vg, vg) * 0.9;
+  col = pow(max(col, vec3f(0.0)), vec3f(1.0 / 2.2));
+  let gr = fract(sin(dot(fc.xy + u.camPos.w * 61.0, vec2f(12.9898, 78.233))) * 43758.5453);
+  col += (gr - 0.5) * 0.022;
+  return vec4f(col, 1.0);
+}
+`;
+
+// ---------------------------------------------------------------- GPU resources
+const mod = (code) => device.createShaderModule({ code });
+const cMod = mod(computeWGSL), eMod = mod(envWGSL), dMod = mod(debrisWGSL), pMod = mod(dustWGSL), kMod = mod(compWGSL);
+const UBO = device.createBuffer({ size: 208, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const partBuf = device.createBuffer({ size: N * 32, usage: GPUBufferUsage.STORAGE });
+const debBuf = device.createBuffer({ size: ND * 32, usage: GPUBufferUsage.STORAGE });
+
+const simDust = device.createComputePipeline({ layout: 'auto', compute: { module: cMod, entryPoint: 'simDust' } });
+const simDeb = device.createComputePipeline({ layout: 'auto', compute: { module: cMod, entryPoint: 'simDebris' } });
+const HDR = 'rgba16float', DEP = 'r16float';
+const envPipe = device.createRenderPipeline({ layout: 'auto',
+  vertex: { module: eMod, entryPoint: 'vsFull' },
+  fragment: { module: eMod, entryPoint: 'fsEnv', targets: [{ format: HDR }, { format: DEP }] },
+  depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' } });
+const debPipe = device.createRenderPipeline({ layout: 'auto',
+  vertex: { module: dMod, entryPoint: 'vsD' },
+  fragment: { module: dMod, entryPoint: 'fsD', targets: [{ format: HDR }, { format: DEP }] },
+  primitive: { topology: 'triangle-strip' },
+  depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' } });
+const add = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
+const dustPipe = device.createRenderPipeline({ layout: 'auto',
+  vertex: { module: pMod, entryPoint: 'vsP' },
+  fragment: { module: pMod, entryPoint: 'fsP', targets: [{ format: HDR, blend: add }] } });
+const compPipe = device.createRenderPipeline({ layout: 'auto',
+  vertex: { module: kMod, entryPoint: 'vsFull' },
+  fragment: { module: kMod, entryPoint: 'fsComp', targets: [{ format }] } });
+const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+
+const bg = (pipe, entries) => device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: entries.map((r, i) => ({ binding: i, resource: r })) });
+const simDustBG = bg(simDust, [{ buffer: UBO }, { buffer: partBuf }]);
+const simDebBG = device.createBindGroup({ layout: simDeb.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: UBO } }, { binding: 2, resource: { buffer: debBuf } }] });
+const envBG = bg(envPipe, [{ buffer: UBO }]);
+const debBG = bg(debPipe, [{ buffer: UBO }, { buffer: debBuf }]);
+let hdrTex, depTex, zTex, accTex, dustBG, compBG, W = 0, Hp = 0, AW = 0, AH = 0;
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, small ? 2 : 1.25);
+  W = Math.max(2, Math.floor(innerWidth * dpr)); Hp = Math.max(2, Math.floor(innerHeight * dpr));
+  canvas.width = W; canvas.height = Hp;
+  AW = Math.ceil(W / 2); AH = Math.ceil(Hp / 2);
+  [hdrTex, depTex, zTex, accTex].forEach(t => t && t.destroy());
+  const T = (w, h, f) => device.createTexture({ size: [w, h], format: f, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  hdrTex = T(W, Hp, HDR); depTex = T(W, Hp, DEP); zTex = T(W, Hp, 'depth32float'); accTex = T(AW, AH, HDR);
+  dustBG = bg(dustPipe, [{ buffer: UBO }, { buffer: partBuf }, depTex.createView()]);
+  compBG = bg(compPipe, [{ buffer: UBO }, hdrTex.createView(), accTex.createView(), sampler]);
+}
+resize();
+addEventListener('resize', resize);
+
+// ---------------------------------------------------------------- scene state
+const FOV = 52 * Math.PI / 180, tanH = Math.tan(FOV / 2);
+const cam = { az: -0.55, el: -0.11, dist: 84 };
+const base = [-6, -40], bvel = [0, 0], lean = [0, 0];
+const camT = [base[0] * 0.8 + 6, 21, base[1] * 0.8];
+if (innerWidth < innerHeight) { camT[0] = base[0]; camT[2] = base[1]; }
+let steer = null, steerTime = -99, boostUntil = -99, intensity = 1;
+let simT = 0, frame = 0, last = performance.now();
+let flash = 0, boltBright = 0, boltAz = 0, boltSeed = 0, boltStart = -99, nextBolt = 2.6;
+const ub = new Float32Array(52);
+
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const crs = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const nrm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+let eye = [0, 0, 0], fwd = [0, 0, -1], right = [1, 0, 0], up = [0, 1, 0];
+
+function updateCamera() {
+  const ce = Math.cos(cam.el);
+  const d = cam.dist * (1 + 0.7 * portrait());
+  eye = [camT[0] + Math.sin(cam.az) * ce * d, camT[1] + Math.sin(cam.el) * d, camT[2] + Math.cos(cam.az) * ce * d];
+  eye[1] = Math.max(eye[1], 1.6);
+  fwd = nrm(sub(camT, eye));
+  right = nrm(crs(fwd, [0, 1, 0]));
+  up = crs(right, fwd);
+}
+function portrait() { return Math.max(0, Math.min(1, (1.25 - W / Hp) / 0.75)); }
+function viewProj() {
+  const f = 1 / tanH, asp = W / Hp, n = 0.3, fa = 3000;
+  const P = [f / asp, 0, 0, 0, 0, f, 0, 0, 0, 0, fa / (n - fa), -1, 0, 0, n * fa / (n - fa), 0];
+  const V = [right[0], up[0], -fwd[0], 0, right[1], up[1], -fwd[1], 0, right[2], up[2], -fwd[2], 0,
+    -(right[0] * eye[0] + right[1] * eye[1] + right[2] * eye[2]), -(up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2]), (fwd[0] * eye[0] + fwd[1] * eye[1] + fwd[2] * eye[2]), 1];
+  const M = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += P[k * 4 + r] * V[c * 4 + k]; M[c * 4 + r] = s; }
+  return M;
+}
+function writeUniforms(dt, init) {
+  ub.set(viewProj(), 0);
+  ub.set([...eye, simT], 16); ub.set([...right, dt], 20); ub.set([...up, intensity], 24); ub.set([...fwd, tanH], 28);
+  ub.set([base[0], base[1], bvel[0], bvel[1]], 32);
+  ub.set([lean[0], lean[1], H, flash], 36);
+  ub.set([W, Hp, AW, AH], 40);
+  ub.set([boltAz, boltSeed, boltBright, frame], 44);
+  ub.set([(1 / tanH) * AH / 2, 0, init ? 1 : 0, 2 * tanH / Hp], 48);
+  device.queue.writeBuffer(UBO, 0, ub);
+}
+function groundHit(cx, cy) {
+  const nx = (cx / innerWidth) * 2 - 1, ny = 1 - (cy / innerHeight) * 2, asp = W / Hp;
+  const d = nrm([fwd[0] + right[0] * nx * tanH * asp + up[0] * ny * tanH, fwd[1] + right[1] * nx * tanH * asp + up[1] * ny * tanH, fwd[2] + right[2] * nx * tanH * asp + up[2] * ny * tanH]);
+  if (d[1] > -0.004) return null;
+  const t = Math.min(-eye[1] / d[1], 400);
+  return [eye[0] + d[0] * t, eye[2] + d[2] * t];
+}
+
+function step(dt) {
+  simT += dt;
+  // tornado wander / steering
+  const auto = [42 * Math.sin(simT * 0.045 + 4.4), -42 + 22 * Math.sin(simT * 0.033 + 1.0)];
+  const tgt = (steer && simT - steerTime < 6) ? steer : auto;
+  let dx = tgt[0] - base[0], dz = tgt[1] - base[1];
+  const dl = Math.hypot(dx, dz), sp = Math.min(dl * 0.35, 7.5);
+  const want = dl > 0.01 ? [dx / dl * sp, dz / dl * sp] : [0, 0];
+  const k = 1 - Math.exp(-dt * 1.2);
+  bvel[0] += (want[0] - bvel[0]) * k; bvel[1] += (want[1] - bvel[1]) * k;
+  base[0] = Math.max(-110, Math.min(130, base[0] + bvel[0] * dt));
+  base[1] = Math.max(-120, Math.min(-4, base[1] + bvel[1] * dt));
+  const kl = 1 - Math.exp(-dt * 0.5);
+  lean[0] += (7 - bvel[0] * 1.4 - lean[0]) * kl; lean[1] += (-4 - bvel[1] * 1.4 - lean[1]) * kl;
+  intensity += ((simT < boostUntil ? 1.55 : 1) - intensity) * (1 - Math.exp(-dt * 1.4));
+  // camera follows
+  const kc = 1 - Math.exp(-dt * 0.6);
+  const pf = portrait(), fo = 0.8 + 0.2 * pf;
+  camT[0] += (base[0] * fo + 6 * (1 - pf) - camT[0]) * kc; camT[2] += (base[1] * fo - camT[2]) * kc;
+  // lightning
+  if (simT > nextBolt) {
+    boltStart = simT; nextBolt = simT + 4 + Math.random() * 6;
+    boltAz = cam.az + Math.PI + (Math.random() - 0.5) * 1.6; boltSeed = Math.random() * 100;
+  }
+  const bt = simT - boltStart;
+  const pulse = (c, w) => Math.exp(-(((bt - c) / w) ** 2));
+  boltBright = bt < 0.6 ? pulse(0.03, 0.04) + 0.7 * pulse(0.17, 0.035) + 0.5 * pulse(0.33, 0.05) : 0;
+  flash = boltBright * 0.55;
+}
+
+// ---------------------------------------------------------------- input
+const ptrs = new Map();
+let down = null, pinch0 = 0, dist0 = cam.dist;
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptrs.size === 1) down = { x: e.clientX, y: e.clientY, moved: 0 };
+  if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a[0] - b[0], a[1] - b[1]); dist0 = cam.dist; if (down) down.moved = 99; }
+});
+canvas.addEventListener('pointermove', e => {
+  const p = ptrs.get(e.pointerId);
+  if (!p) {
+    if (e.pointerType === 'mouse') { const g = groundHit(e.clientX, e.clientY); if (g) { steer = g; steerTime = simT; } }
+    return;
+  }
+  const dx = e.clientX - p[0], dy = e.clientY - p[1];
+  ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinch0 > 0) cam.dist = Math.max(36, Math.min(170, dist0 * pinch0 / d));
+    return;
+  }
+  if (down) {
+    down.moved = Math.max(down.moved, Math.hypot(e.clientX - down.x, e.clientY - down.y));
+    if (down.moved >= 5) {
+      cam.az -= dx * 0.005;
+      cam.el = Math.max(-0.32, Math.min(0.55, cam.el + dy * 0.004));
+    }
+  }
+});
+const up_ = e => {
+  if (!ptrs.has(e.pointerId)) return;
+  ptrs.delete(e.pointerId);
+  if (down && ptrs.size === 0) {
+    if (down.moved < 5 && e.type === 'pointerup') {
+      boostUntil = simT + 5;
+      const g = groundHit(e.clientX, e.clientY); if (g) { steer = g; steerTime = simT; }
+      if (simT - boltStart > 1.5) nextBolt = simT + 0.25;
+    }
+    down = null;
+  }
+};
+canvas.addEventListener('pointerup', up_);
+canvas.addEventListener('pointercancel', up_);
+canvas.addEventListener('wheel', e => { e.preventDefault(); cam.dist = Math.max(36, Math.min(170, cam.dist * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+
+// ---------------------------------------------------------------- frame
+function computePass(enc) {
+  const cp = enc.beginComputePass();
+  cp.setPipeline(simDust); cp.setBindGroup(0, simDustBG); cp.dispatchWorkgroups(Math.ceil(N / 256));
+  cp.setPipeline(simDeb); cp.setBindGroup(0, simDebBG); cp.dispatchWorkgroups(Math.ceil(ND / 64));
+  cp.end();
+}
+// warm up so the funnel is fully formed on the first visible frame
+updateCamera();
+for (let i = 0; i < 70; i++) {
+  if (i > 0) step(1 / 30);
+  writeUniforms(1 / 30, i === 0);
+  const enc = device.createCommandEncoder(); computePass(enc); device.queue.submit([enc.finish()]);
+  frame++;
+}
+
+function render(now) {
+  const dt = Math.min((now - last) / 1000, 1 / 30); last = now;
+  step(dt);
+  updateCamera();
+  writeUniforms(dt, false);
+  frame++;
+  const enc = device.createCommandEncoder();
+  computePass(enc);
+  const pa = enc.beginRenderPass({
+    colorAttachments: [{ view: hdrTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+      { view: depTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [6e4, 0, 0, 1] }],
+    depthStencilAttachment: { view: zTex.createView(), depthLoadOp: 'clear', depthClearValue: 1, depthStoreOp: 'store' } });
+  pa.setPipeline(envPipe); pa.setBindGroup(0, envBG); pa.draw(3);
+  pa.setPipeline(debPipe); pa.setBindGroup(0, debBG); pa.draw(4, ND);
+  pa.end();
+  const pp = enc.beginRenderPass({ colorAttachments: [{ view: accTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
+  pp.setPipeline(dustPipe); pp.setBindGroup(0, dustBG); pp.draw(3 * N);
+  pp.end();
+  const pc = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
+  pc.setPipeline(compPipe); pc.setBindGroup(0, compBG); pc.draw(3);
+  pc.end();
+  device.queue.submit([enc.finish()]);
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

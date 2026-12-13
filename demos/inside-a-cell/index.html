@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inside a Cell — Three Wonders</title>
+<meta name="demo:title" content="Inside a Cell">
+<meta name="demo:description" content="A journey through a living cell: mitochondria, drifting vesicles and DNA unspooling in the nucleus.">
+<meta name="demo:tags" content="Subsurface shading, Depth of field">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; outline: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; text-shadow: 0 1px 14px rgba(0,0,0,.6); }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+  .label { right: 28px; bottom: 32px; font-size: 13px; letter-spacing: .18em; text-transform: uppercase; opacity: 0; transition: opacity .6s; text-align: right; text-shadow: 0 1px 10px rgba(0,0,0,.7); }
+  .label.on { opacity: .85; }
+  @media (max-width: 700px) { .label { bottom: 110px; font-size: 11px; } }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Inside a Cell</h1><p>Drag to look · tap an organelle to fly to it · move to nudge vesicles</p></div>
+<div class="ui label" id="label"></div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const SMALL = innerWidth < 700;
+const Q = SMALL ? 0.5 : 1;                     // count multiplier for small screens
+
+// ---------- deterministic random ----------
+let seed = 20261213;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const rr = (a, b) => a + (b - a) * rnd();
+const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const randDir = () => { const u = rr(-1, 1), a = rr(0, Math.PI * 2), s = Math.sqrt(1 - u * u); return V3(s * Math.cos(a), u, s * Math.sin(a)); };
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+const PR = Math.min(devicePixelRatio || 1, SMALL ? 1.5 : 1.5);
+renderer.setPixelRatio(PR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const FOG = new THREE.Color(0x041019);
+scene.background = FOG;
+const camera = new THREE.PerspectiveCamera(SMALL ? 58 : 44, innerWidth / innerHeight, 0.1, 200);
+
+const U = { time: { value: 0 }, fog: { value: FOG }, fogD: { value: 0.034 } };
+
+// ---------- shared GLSL ----------
+const NOISE = `
+float h3(vec3 p){p=fract(p*0.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+float vn(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+ return mix(mix(mix(h3(i),h3(i+vec3(1,0,0)),f.x),mix(h3(i+vec3(0,1,0)),h3(i+vec3(1,1,0)),f.x),f.y),
+            mix(mix(h3(i+vec3(0,0,1)),h3(i+vec3(1,0,1)),f.x),mix(h3(i+vec3(0,1,1)),h3(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm(vec3 p){return vn(p)*.62+vn(p*2.03+1.7)*.38;}
+`;
+const ORG_V = `
+uniform float uTime; uniform float uWobble;
+varying vec3 vN; varying vec3 vP; varying vec3 vO; varying vec3 vC; varying vec2 vUv;
+${NOISE}
+void main(){
+  vec3 p = position; vec3 nr = normal; vO = p; vUv = uv;
+  if (uWobble > 0.) p += nr * uWobble * (vn(p * 1.3 + uTime * 0.25) - 0.5);
+  vec4 lp = vec4(p, 1.);
+  #ifdef USE_INSTANCING
+    lp = instanceMatrix * lp; nr = mat3(instanceMatrix) * nr;
+  #endif
+  #ifdef USE_INSTANCING_COLOR
+    vC = instanceColor;
+  #else
+    vC = vec3(1.);
+  #endif
+  vec4 wp = modelMatrix * lp; vP = wp.xyz; vN = normalize(mat3(modelMatrix) * nr);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+const ORG_F = `
+uniform vec3 uColor, uRim, uSSS, uEmis, uFog, uCutRim;
+uniform float uOpacity, uBump, uNS, uTime, uFogD, uPulse, uStripe, uRimOp;
+uniform vec4 uCut;
+varying vec3 vN; varying vec3 vP; varying vec3 vO; varying vec3 vC; varying vec2 vUv;
+${NOISE}
+void main(){
+  float cd = -2.;
+  if (uCut.w > -1.5) { cd = dot(normalize(vO), uCut.xyz); if (cd > uCut.w) discard; }
+  vec3 n = normalize(vN); vec3 v = normalize(cameraPosition - vP);
+  bool back = !gl_FrontFacing; if (back) n = -n;
+  vec3 q = vO * uNS; float n0 = fbm(q); float e = .06;
+  vec3 g = (vec3(fbm(q + vec3(e,0,0)), fbm(q + vec3(0,e,0)), fbm(q + vec3(0,0,e))) - n0) / e;
+  n = normalize(n - uBump * (g - dot(g, n) * n));
+  vec3 base = uColor * vC;
+  if (uStripe > 0.) { float s = 0.5 + 0.5 * sin(vUv.y * 6.2831 * 13.); float d = 0.5 + 0.5 * sin(vUv.x * uStripe); base *= 0.55 + 0.45 * s * (0.7 + 0.3 * d); }
+  vec3 L1 = normalize(vec3(0.55, 0.75, 0.45)), L2 = normalize(vec3(-0.7, -0.25, -0.4));
+  float ndv = abs(dot(n, v));
+  float d1 = max(0., (dot(n, L1) + .45) / 1.45), d2 = max(0., (dot(n, L2) + .45) / 1.45);
+  vec3 col = base * (0.10 + d1 * vec3(1.0, .9, .82) * .95 + d2 * vec3(.25, .55, .95) * .45);
+  col *= 0.65 + 0.55 * n0;
+  float fr = pow(1. - ndv, 2.6);
+  float sss = pow(max(0., dot(v, -L1)), 2.) * (0.35 + 0.65 * (1. - ndv));
+  col += uSSS * vC * (sss * 0.9 + 0.25 * (1. - ndv));
+  col += uRim * fr;
+  vec3 h = normalize(L1 + v); col += pow(max(dot(n, h), 0.), 48.) * 0.28 * vec3(1., .95, .9);
+  float pulse = 1.;
+  if (uPulse > 0.) pulse = 0.35 + 1.1 * pow(0.5 + 0.5 * sin(vO.y * 2.6 - uTime * 2.2 + vO.x), 3.);
+  col += uEmis * vC * pulse;
+  if (cd > -1.5) col += uCutRim * smoothstep(uCut.w - 0.06, uCut.w, cd);
+  float a = mix(uOpacity, 1., fr * uRimOp);
+  if (back) a = mix(a, 1., 0.3);
+  float dist = length(cameraPosition - vP);
+  float f = 1. - exp(-dist * dist * uFogD * uFogD);
+  col = mix(col, uFog, f);
+  gl_FragColor = vec4(col, a);
+}`;
+function organic(o = {}) {
+  const c = (x, d) => new THREE.Color(x === undefined ? d : x);
+  return new THREE.ShaderMaterial({
+    vertexShader: ORG_V, fragmentShader: ORG_F,
+    transparent: (o.opacity ?? 1) < 1, depthWrite: o.depthWrite ?? ((o.opacity ?? 1) >= 1), side: o.side ?? THREE.FrontSide,
+    uniforms: {
+      uTime: U.time, uFog: U.fog, uFogD: U.fogD,
+      uColor: { value: c(o.color, 0x888888) }, uRim: { value: c(o.rim, 0x000000) }, uSSS: { value: c(o.sss, 0x000000) },
+      uEmis: { value: c(o.emis, 0x000000) }, uCutRim: { value: c(o.cutRim, 0x000000) },
+      uOpacity: { value: o.opacity ?? 1 }, uRimOp: { value: o.rimOp ?? 0.8 }, uBump: { value: o.bump ?? 0.15 }, uNS: { value: o.ns ?? 2 },
+      uPulse: { value: o.pulse ?? 0 }, uStripe: { value: o.stripe ?? 0 }, uWobble: { value: o.wobble ?? 0 },
+      uCut: { value: o.cut ?? new THREE.Vector4(0, 0, 1, -2) },
+    },
+  });
+}
+// additive glowing strands (chromatin)
+const glowMat = (color) => new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime: U.time, uColor: { value: new THREE.Color(color) }, uFog: U.fog, uFogD: U.fogD, uWobble: { value: 0 } },
+  vertexShader: ORG_V,
+  fragmentShader: `uniform vec3 uColor; uniform float uTime, uFogD; varying vec3 vN, vP, vO, vC; varying vec2 vUv; ${NOISE}
+  void main(){ vec3 n=normalize(vN), v=normalize(cameraPosition-vP); float f=abs(dot(n,v));
+    float fl = 0.55 + 0.45*vn(vO*2.2 + vec3(0., uTime*.35, 0.));
+    vec3 col = uColor*vC*(0.25 + 1.1*pow(f,1.5))*fl;
+    float dist=length(cameraPosition-vP); col *= exp(-dist*dist*uFogD*uFogD);
+    gl_FragColor=vec4(col,1.); }`,
+});
+
+// ---------- palette ----------
+const TEAL = 0x18c8c0, MAGENTA = 0xd8288c, AMBER = 0xffa020, VIOLET = 0x7a3cff;
+
+// ---------- pick registry ----------
+const pickables = [];
+const pick = (obj, en, ko, r, center) => { obj.userData.info = { en, ko, r, center }; pickables.push(obj); return obj; };
+
+// ---------- cell membrane (distant shimmering lipid wall) ----------
+{
+  const m = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false,
+    uniforms: { uTime: U.time },
+    vertexShader: `varying vec3 vO; void main(){ vO=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+    fragmentShader: `uniform float uTime; varying vec3 vO; ${NOISE}
+    vec3 h33(vec3 p){ return vec3(h3(p), h3(p+19.1), h3(p+47.3)); }
+    void main(){
+      vec3 d = normalize(vO);
+      vec3 p = d * 42.; vec3 ip = floor(p), fp = fract(p); float md = 9.;
+      vec3 sg=step(.5,fp)-1.; for (int i=0;i<=1;i++) for (int j=0;j<=1;j++) for (int k=0;k<=1;k++){ vec3 o=sg+vec3(i,j,k); vec3 r=o+h33(ip+o)-fp; md=min(md,dot(r,r)); }
+      float heads = smoothstep(0.5, 0.1, md);
+      float u = fbm(d * 3.5 + vec3(0., uTime * .02, 0.));
+      float w = fbm(d * 9. - uTime * .03);
+      vec3 base = mix(vec3(.025,.004,.03), vec3(.0,.03,.045), smoothstep(.3,.7,u));
+      vec3 iri = .5 + .5 * cos(6.2831 * (u * 1.6 + w * .5 + uTime * .03 + vec3(0., .33, .67)));
+      vec3 col = base + heads * iri * vec3(.05,.035,.07) * (0.2 + 1.4 * w * w);
+      col += mix(vec3(.10,.02,.09), vec3(.02,.09,.10), u) * pow(w, 4.) * 2.;
+      gl_FragColor = vec4(col, 1.);
+    }`,
+  });
+  const mem = new THREE.Mesh(new THREE.SphereGeometry(60, 96, 64), m);
+  mem.renderOrder = -10;
+  scene.add(mem);
+}
+
+// ---------- nucleus (cut-away) ----------
+const CUT = V3(0.42, 0.32, 1).normalize();
+const NR = 5;
+const nucleus = new THREE.Group(); scene.add(nucleus);
+{
+  const cut = new THREE.Vector4(CUT.x, CUT.y, CUT.z, 0.62);
+  const g = new THREE.SphereGeometry(1, 160, 110);
+  // inner wall (seen through the opening)
+  const inner = new THREE.Mesh(g, organic({ color: 0x2a0f4a, sss: 0x200a40, rim: 0x5a2a9a, bump: 0.6, ns: 3, cut, cutRim: 0x000000, side: THREE.BackSide }));
+  inner.scale.setScalar(NR - 0.12); inner.renderOrder = 1; nucleus.add(inner);
+  // outer translucent envelope
+  const outer = new THREE.Mesh(g, organic({ color: 0x4a2a8a, sss: 0x6a2aa0, rim: 0x55e0ff, opacity: 0.38, rimOp: 0.75, bump: 0.5, ns: 2.2, cut, cutRim: 0xff60c0, side: THREE.FrontSide }));
+  outer.scale.setScalar(NR); outer.renderOrder = 5; nucleus.add(outer);
+  pick(outer, 'Nucleus', '핵', NR, V3());
+  // cut rim thickness: a thin ring torus at the opening
+  const ringR = NR * Math.sqrt(1 - 0.62 * 0.62);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(ringR, 0.09, 12, 160), organic({ color: 0xa04ad0, sss: 0xff4fa0, rim: 0xff8ad8, bump: 0.3, ns: 6 }));
+  ring.position.copy(CUT).multiplyScalar(NR * 0.62 - 0.02);
+  ring.quaternion.setFromUnitVectors(V3(0, 0, 1), CUT);
+  nucleus.add(ring);
+
+  // nuclear pores
+  const N = 420, pores = [];
+  for (let i = 0; i < N; i++) {
+    const y = 1 - 2 * (i + 0.5) / N, r = Math.sqrt(1 - y * y), a = i * 2.39996;
+    const d = V3(r * Math.cos(a), y, r * Math.sin(a));
+    if (d.dot(CUT) > 0.58) continue;
+    pores.push(d);
+  }
+  const pg = new THREE.TorusGeometry(0.17, 0.065, 8, 20);
+  const pm = new THREE.InstancedMesh(pg, organic({ color: 0xffb040, sss: 0xff7020, rim: 0xffd080, emis: 0x301000, bump: 0.2, ns: 8 }), pores.length);
+  const plug = new THREE.InstancedMesh(new THREE.SphereGeometry(0.08, 10, 8), organic({ color: 0xff70b0, emis: 0x401030, bump: 0.1 }), pores.length);
+  const m4 = new THREE.Matrix4(), qq = new THREE.Quaternion();
+  pores.forEach((d, i) => {
+    qq.setFromUnitVectors(V3(0, 0, 1), d);
+    m4.compose(d.clone().multiplyScalar(NR + 0.02), qq, V3(1, 1, 1)); pm.setMatrixAt(i, m4);
+    m4.compose(d.clone().multiplyScalar(NR + 0.02), qq, V3(1, 1, 0.6)); plug.setMatrixAt(i, m4);
+  });
+  pm.renderOrder = 6; nucleus.add(pm, plug);
+  pick(pm, 'Nuclear Pore', '핵공', 0.6, null);
+
+  // nucleolus
+  const nl = new THREE.Mesh(new THREE.SphereGeometry(1.35, 64, 48), organic({ color: 0xc03a70, sss: 0xff6a30, rim: 0xffa0d0, emis: 0x2a0410, bump: 0.9, ns: 2.6, wobble: 0.5 }));
+  nl.position.set(-1.3, -0.6, -1.2); nucleus.add(nl);
+  pick(nl, 'Nucleolus', '인', 1.4, nl.position.clone());
+
+  // chromatin fibres with nucleosome beads
+  const chroma = [MAGENTA, VIOLET, 0xff4fd0, 0x4fd8ff];
+  const beadPts = [];
+  for (let k = 0; k < Math.round(46 * Q + 10); k++) {
+    let p = randDir().multiplyScalar(rr(0.8, 4.2)); const pts = [p.clone()];
+    let dir = randDir();
+    for (let s = 0; s < 22; s++) {
+      dir.add(randDir().multiplyScalar(0.7)).normalize();
+      p = p.clone().addScaledVector(dir, 0.42);
+      if (p.length() > 4.45) { p.multiplyScalar(4.4 / p.length()); dir.addScaledVector(p.clone().normalize(), -1.5).normalize(); }
+      pts.push(p);
+    }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 110, rr(0.035, 0.07), 6, false), glowMat(chroma[k % 4]));
+    tube.renderOrder = 3; nucleus.add(tube);
+    if (k % 2 === 0) for (let s = 0; s < 1; s += 0.035) beadPts.push(curve.getPointAt(s));
+  }
+  const beads = new THREE.InstancedMesh(new THREE.SphereGeometry(0.11, 10, 8), organic({ color: 0xb050ff, sss: 0xff40c0, emis: 0x3a0850, rim: 0xff90ff, bump: 0.2 }), beadPts.length);
+  beadPts.forEach((p, i) => { m4.compose(p, qq.identity(), V3(1, 1, 1).multiplyScalar(rr(0.7, 1.2))); beads.setMatrixAt(i, m4); });
+  beads.renderOrder = 2; nucleus.add(beads);
+  pick(beads, 'Chromatin', '염색질', 2.5, V3(0, 0, 0));
+}
+
+// ---------- DNA double helix being unzipped and transcribed ----------
+const dna = {};
+{
+  const curve = new THREE.CatmullRomCurve3([
+    V3(-1.2, -1.6, 0.2), V3(0.4, -0.6, 2.4), V3(1.6, 0.6, 4.4), V3(1.0, 1.7, 6.3),
+    V3(-1.6, 2.1, 7.6), V3(-5.0, 1.4, 8.2), V3(-8.6, -0.2, 7.6),
+  ], false, 'centripetal');
+  const NBP = Math.round(curve.getLength() / 0.155);
+  const pts = curve.getSpacedPoints(NBP);
+  const fr = curve.computeFrenetFrames(NBP, false);
+  const bbGeo = new THREE.SphereGeometry(1, 14, 10);
+  const bb = new THREE.InstancedMesh(bbGeo, organic({ color: 0xffffff, sss: 0x404040, rim: 0x80ffff, emis: 0x0a0a0a, bump: 0.25, ns: 6 }), NBP * 4);
+  const rung = new THREE.InstancedMesh(new THREE.CylinderGeometry(1, 1, 1, 8, 1), organic({ color: 0xffffff, sss: 0x303030, emis: 0x151515, bump: 0.1 }), NBP * 2);
+  const cA = new THREE.Color(0x10d8d0), cB = new THREE.Color(0xe0308c);
+  const base = [new THREE.Color(0xffb020), new THREE.Color(0x70f040), new THREE.Color(0xff4080), new THREE.Color(0x40a0ff)];
+  for (let i = 0; i < NBP; i++) {
+    for (let k = 0; k < 4; k++) bb.setColorAt(i * 4 + k, k % 2 ? cB : cA);
+    const b = rnd() * 4 | 0; rung.setColorAt(i * 2, base[b]); rung.setColorAt(i * 2 + 1, base[b ^ 1]);
+  }
+  bb.frustumCulled = rung.frustumCulled = false;
+  scene.add(bb, rung);
+  // RNA polymerase
+  const pol = new THREE.Mesh(new THREE.SphereGeometry(0.85, 48, 36), organic({ color: 0xff8a20, sss: 0xff5010, rim: 0xffd080, emis: 0x301000, bump: 1.0, ns: 2.2, wobble: 0.55 }));
+  scene.add(pol);
+  pick(pol, 'RNA Polymerase', 'RNA 중합효소', 1, null);
+  // mRNA strand
+  const NM = 90;
+  const mr = new THREE.InstancedMesh(bbGeo, organic({ color: 0xffffff, sss: 0x402010, rim: 0xffc0ff, emis: 0x200510, bump: 0.2, ns: 6 }), NM * 2);
+  for (let i = 0; i < NM * 2; i++) mr.setColorAt(i, i % 2 ? base[(i * 7) % 4] : new THREE.Color(0xff5ab0));
+  mr.frustumCulled = false; scene.add(mr);
+  pick(mr, 'Messenger RNA', '전령 RNA', 1.5, null);
+  pick(bb, 'DNA Double Helix', 'DNA 이중 나선', 2, null);
+  pick(rung, 'DNA Double Helix', 'DNA 이중 나선', 2, null);
+  Object.assign(dna, { curve, NBP, pts, fr, bb, rung, pol, mr, NM });
+}
+const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = V3(), _a = V3(), _b = V3(), _c = V3(), _d = V3(), UP = V3(0, 1, 0);
+function updateDNA(t) {
+  const { NBP, pts, fr, bb, rung, pol, mr, NM } = dna;
+  const span = NBP - 40;
+  const ib = 14 + ((t * 1.1) % span);
+  const R = 0.5, TW = Math.PI * 2 / 10.5;
+  const strand = (i, k, out) => {
+    const sep = Math.exp(-(((i - ib) / 5.5) ** 2));
+    const a = i * TW - t * 0.25 + k * 2.3;
+    const rad = R * (1 + 1.5 * sep);
+    out.copy(pts[i]).addScaledVector(fr.normals[i], Math.cos(a) * rad).addScaledVector(fr.binormals[i], Math.sin(a) * rad);
+    return sep;
+  };
+  for (let i = 0; i < NBP; i++) {
+    for (let k = 0; k < 2; k++) {
+      const sep = strand(i, k, _a);
+      _m.compose(_a, _q.identity(), _s.setScalar(0.15)); bb.setMatrixAt(i * 4 + k, _m);
+      if (i < NBP - 1) { strand(i + 1, k, _b); _c.copy(_a).add(_b).multiplyScalar(0.5); _m.compose(_c, _q, _s.setScalar(0.12)); bb.setMatrixAt(i * 4 + 2 + k, _m); }
+      else { _m.makeScale(0, 0, 0); bb.setMatrixAt(i * 4 + 2 + k, _m); }
+      // rung half toward the axis
+      _d.copy(pts[i]).sub(_a); const full = _d.length(); _d.normalize();
+      const len = Math.max(0.001, (full * 0.5 - 0.02) * (1 - Math.min(1, sep * 1.6)));
+      _c.copy(_a).addScaledVector(_d, len * 0.5 + 0.06);
+      _q.setFromUnitVectors(UP, _d);
+      _m.compose(_c, _q, _s.set(0.055, len, 0.055)); rung.setMatrixAt(i * 2 + k, _m);
+    }
+  }
+  bb.instanceMatrix.needsUpdate = rung.instanceMatrix.needsUpdate = true;
+  // polymerase sits in the bubble
+  const i0 = Math.floor(ib), f = ib - i0;
+  _a.copy(pts[i0]).lerp(pts[i0 + 1], f);
+  const nrm = fr.normals[i0], bin = fr.binormals[i0], tan = fr.tangents[i0];
+  pol.position.copy(_a).addScaledVector(nrm, 0.35);
+  pol.rotation.set(t * 0.2, t * 0.13, 0);
+  // mRNA trails out of the polymerase, curling away
+  for (let k = 0; k < NM; k++) {
+    const s = k / NM;
+    const ang = 1.1 + s * 3.2 + Math.sin(t * 0.6 + s * 6) * 0.25;
+    _b.copy(pol.position)
+      .addScaledVector(nrm, Math.cos(ang) * (0.8 + s * 3.2))
+      .addScaledVector(bin, Math.sin(ang) * (0.8 + s * 3.2))
+      .addScaledVector(tan, -s * 3.5 + Math.sin(s * 9 + t * 0.8) * 0.35);
+    _m.compose(_b, _q.identity(), _s.setScalar(0.13)); mr.setMatrixAt(k * 2, _m);
+    _c.copy(_b).addScaledVector(nrm, 0.2 * Math.cos(k * 1.7)).addScaledVector(bin, 0.2 * Math.sin(k * 1.7)).addScaledVector(tan, 0.04);
+    _m.compose(_c, _q, _s.setScalar(0.075)); mr.setMatrixAt(k * 2 + 1, _m);
+  }
+  mr.instanceMatrix.needsUpdate = true;
+  pol.userData.info.center = pol.position;
+}
+
+// ---------- rough endoplasmic reticulum: folded sheets studded with ribosomes ----------
+{
+  const erMat = organic({ color: 0x0f8f9a, sss: 0x10a0a0, rim: 0x60fff0, opacity: 0.82, rimOp: 0.6, bump: 0.45, ns: 2.5, side: THREE.DoubleSide, depthWrite: true });
+  const riboPts = [];
+  const sheets = [
+    [6.1, 1.5, 4.7, -0.9, 0.95, 5], [6.9, 1.8, 4.6, -0.7, 1.1, 6], [7.7, 1.3, 4.4, -1.0, 0.7, 7],
+    [8.6, 2.2, 4.3, -0.5, 1.0, 5], [6.5, 1.2, 2.4, 0.5, 1.2, 4],
+  ];
+  const az0 = Math.atan2(CUT.x, CUT.z);
+  for (const [r0, a0, a1, e0, e1, folds] of sheets) {
+    const g = new THREE.PlaneGeometry(1, 1, Math.round(220 * Q), Math.round(80 * Q));
+    const p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const u = p.getX(i) + 0.5, v = p.getY(i) + 0.5;
+      const az = az0 + a0 + (a1 - a0) * u, el = e0 + (e1 - e0) * v;
+      const r = r0 + 0.45 * Math.sin(az * folds + el * 3.0) + 0.3 * Math.sin(el * 7 + az * 2) + 0.25 * Math.sin(az * 13 + el * 5);
+      p.setXYZ(i, r * Math.cos(el) * Math.sin(az), r * Math.sin(el), r * Math.cos(el) * Math.cos(az));
+    }
+    g.computeVertexNormals();
+    const mesh = new THREE.Mesh(g, erMat); mesh.renderOrder = 4;
+    scene.add(mesh); pick(mesh, 'Rough Endoplasmic Reticulum', '거친면 소포체', 3, null);
+    const nn = g.attributes.normal;
+    const cnt = Math.round(900 * Q);
+    for (let k = 0; k < cnt; k++) {
+      const i = rnd() * p.count | 0, side = rnd() < 0.5 ? -1 : 1;
+      riboPts.push(V3(p.getX(i) + nn.getX(i) * 0.07 * side, p.getY(i) + nn.getY(i) * 0.07 * side, p.getZ(i) + nn.getZ(i) * 0.07 * side));
+    }
+  }
+  const rib = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.075, 1), organic({ color: 0x9a3ad8, sss: 0xff40a0, emis: 0x200830, rim: 0xffa0ff, bump: 0.2, ns: 20 }), riboPts.length);
+  const m4 = new THREE.Matrix4();
+  riboPts.forEach((p, i) => { m4.compose(p, new THREE.Quaternion(), V3(1, 1, 1).multiplyScalar(rr(0.7, 1.25))); rib.setMatrixAt(i, m4); });
+  scene.add(rib); pick(rib, 'Ribosome', '리보솜', 0.8, null);
+}
+
+// ---------- Golgi apparatus ----------
+const golgiBuds = [];
+const golgi = new THREE.Group();
+{
+  golgi.position.set(-10.5, 4.2, -1.5);
+  golgi.rotation.set(0.5, 0.9, -0.35);
+  scene.add(golgi);
+  const cols = [0x18c0c8, 0x3a9ae0, 0x7a6ae8, 0xb24ad0, 0xe03a9a, 0xff5a70];
+  for (let k = 0; k < 6; k++) {
+    const g = new THREE.SphereGeometry(1, 72, 24);
+    const p = g.attributes.position;
+    const sx = 2.9 - k * 0.22, sz = 1.75 - k * 0.12;
+    for (let i = 0; i < p.count; i++) {
+      let x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+      const rho = Math.hypot(x, z);
+      y *= 0.13 * (1 + 1.4 * Math.pow(rho, 6));
+      x *= sx; z *= sz;
+      y += 0.11 * (x * x) + 0.08 * z * z + 0.06 * Math.sin(x * 3 + z * 2);
+      p.setXYZ(i, x, y, z);
+    }
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, organic({ color: cols[k], sss: cols[k], rim: 0xffe0ff, emis: 0x050208, bump: 0.35, ns: 2.5, opacity: 0.92, rimOp: 0.5, depthWrite: true }));
+    m.position.y = k * 0.46;
+    golgi.add(m);
+    pick(m, 'Golgi Apparatus', '골지체', 3, null);
+    for (let b = 0; b < 4; b++) {
+      const ang = rr(0, Math.PI * 2);
+      golgiBuds.push({ k, ang, ph: rr(0, 1), sp: rr(0.04, 0.08), sx, sz, col: cols[k], dir: randDir() });
+    }
+  }
+  const bm = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 20, 14), organic({ color: 0xffffff, sss: 0x505050, rim: 0xffd0ff, emis: 0x080808, bump: 0.2, ns: 4 }), golgiBuds.length);
+  golgiBuds.forEach((b, i) => bm.setColorAt(i, new THREE.Color(b.col)));
+  golgi.add(bm); golgi.userData.buds = bm;
+  pick(bm, 'Golgi Vesicle', '골지 소낭', 1, null);
+}
+function updateGolgi(t) {
+  const bm = golgi.userData.buds;
+  golgiBuds.forEach((b, i) => {
+    const ph = (t * b.sp + b.ph) % 1;
+    const rimX = Math.cos(b.ang) * b.sx * 1.02, rimZ = Math.sin(b.ang) * b.sz * 1.02;
+    const out = Math.max(0, ph - 0.35) * 6;
+    _a.set(rimX * (1 + out * 0.12), b.k * 0.46 + 0.11 * rimX * rimX + 0.08 * rimZ * rimZ, rimZ * (1 + out * 0.12)).addScaledVector(b.dir, out * 0.6);
+    const sc = 0.24 * Math.min(1, ph * 4) * (ph > 0.92 ? (1 - ph) / 0.08 : 1);
+    _m.compose(_a, _q.identity(), _s.setScalar(sc)); bm.setMatrixAt(i, _m);
+  });
+  bm.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- mitochondria ----------
+function mitoProfile(R, L, n) {
+  const pts = [];
+  for (let i = 0; i <= n; i++) {
+    const y = -L / 2 - R + (L + 2 * R) * i / n;
+    const e = Math.max(0, Math.abs(y) - L / 2);
+    pts.push(new THREE.Vector2(R * Math.sqrt(Math.max(0, 1 - (e * e) / (R * R))) + 1e-4, y));
+  }
+  return pts;
+}
+function bean(g, L) {
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) { const y = p.getY(i); p.setX(i, p.getX(i) - 0.13 * y * y + 0.1 * L); p.setZ(i, p.getZ(i) * 0.86); }
+  g.computeVertexNormals(); return g;
+}
+const mitos = [];
+{
+  const R = 0.95, L = 2.9;
+  const outerG = bean(new THREE.LatheGeometry(mitoProfile(R, L, 90), 48), L);
+  const innerG = new THREE.LatheGeometry(mitoProfile(R * 0.86, L * 0.97, 260), 64);
+  {
+    const p = innerG.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), y = p.getY(i), z = p.getZ(i), a = Math.atan2(z, x);
+      const fold = Math.pow(0.5 + 0.5 * Math.sin(y * 6.4 + 0.9 * Math.sin(a * 2.0) + 0.6 * Math.sin(a * 3 + y)), 5);
+      const k = 1 - 0.62 * fold * Math.min(1, (L / 2 + R - Math.abs(y)) * 1.6);
+      p.setX(i, x * k); p.setZ(i, z * k);
+    }
+    bean(innerG, L);
+  }
+  const place = [
+    [V3(6.2, -4.6, 7.2), V3(0.3, 0.2, 1.25), 0.9, true],
+    [V3(-7.6, -4.4, 4.6), V3(0.2, 0.5, 0.6), 1.0, false],
+    [V3(9.5, 3.4, 1.6), V3(-0.4, 0.1, -0.5), 1.0, false],
+    [V3(-3.5, 6.8, -5.5), V3(1.2, 0.3, 0.2), 1.0, false],
+    [V3(3.4, -8.2, -2.0), V3(0.9, 1.2, 0.0), 1.0, false],
+    [V3(11.5, -2.5, -6.0), V3(0.2, 1.0, 0.8), 1.1, false],
+    [V3(-13.0, -2.0, -6.0), V3(0.5, 0.2, 1.0), 1.1, false],
+    [V3(-2.5, -6.8, 8.5), V3(0.6, 0.9, 1.4), 0.75, false],
+  ];
+  const nM = SMALL ? 5 : place.length;
+  for (let i = 0; i < nM; i++) {
+    const [pos, rot, sc, cutOpen] = place[i];
+    const grp = new THREE.Group(); grp.position.copy(pos); grp.rotation.set(rot.x, rot.y, rot.z); grp.scale.setScalar(sc);
+    const cut = cutOpen ? new THREE.Vector4(0, 0, 1, 0.25) : undefined;
+    const inner = new THREE.Mesh(innerG, organic({ color: 0xff7a18, sss: 0xff4a10, rim: 0xffc060, emis: 0x6a1800, pulse: 1, bump: 0.25, ns: 3, side: THREE.DoubleSide, cut }));
+    const outer = new THREE.Mesh(outerG, organic({ color: 0xd0306a, sss: 0xff4080, rim: 0xffa0c0, opacity: cutOpen ? 0.55 : 0.42, rimOp: 0.8, bump: 0.35, ns: 2.5, side: cutOpen ? THREE.DoubleSide : THREE.FrontSide, cut, cutRim: 0xff70a0 }));
+    outer.renderOrder = 7;
+    grp.add(inner, outer); scene.add(grp);
+    grp.userData.ph = rr(0, 6);
+    pick(outer, 'Mitochondrion', '미토콘드리아', 2.4 * sc, pos);
+    pick(inner, 'Mitochondrion · Cristae', '미토콘드리아 · 크리스타', 2.4 * sc, pos);
+    mitos.push(grp);
+  }
+}
+
+// ---------- cytoskeleton: microtubules from the centrosome + walking kinesins ----------
+const tubes = [], motors = [];
+{
+  const C = V3(3.5, -6.2, 3.0);
+  const cen = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 1.1, 12), organic({ color: 0x80ffa0, sss: 0x30ff80, emis: 0x103010, rim: 0xd0ffd0 }));
+  const cen2 = cen.clone(); cen.position.copy(C); cen2.position.copy(C); cen2.rotation.z = Math.PI / 2; cen.rotation.x = 0.4;
+  scene.add(cen, cen2); pick(cen, 'Centrosome', '중심체', 1.2, C);
+  const mat = organic({ color: 0x7ae8b0, sss: 0x20a070, rim: 0xc0fff0, emis: 0x061a10, bump: 0.15, ns: 10, stripe: 1400 });
+  const NT = Math.round(20 * Q + 4);
+  const camHome = V3(Math.cos(0.16) * Math.sin(Math.atan2(CUT.x, CUT.z) - 0.28), Math.sin(0.16), Math.cos(0.16) * Math.cos(Math.atan2(CUT.x, CUT.z) - 0.28)).multiplyScalar(17).add(V3(-1.2, 0.4, 1.2));
+  for (let i = 0, tries = 0; i < NT && tries < 400; tries++) {
+    let d = randDir(); if (d.dot(V3().sub(C).normalize()) > 0.55) d.negate();   // avoid stabbing the nucleus
+    const pts = [C.clone().addScaledVector(d, 0.6)];
+    let p = pts[0].clone();
+    for (let s = 0; s < 5; s++) {
+      d.add(randDir().multiplyScalar(0.18)).normalize();
+      p = p.clone().addScaledVector(d, 4.5);
+      if (p.length() < NR + 1.5) { p.setLength(NR + 1.5); }
+      pts.push(p);
+    }
+    if (pts.some(q => q.distanceTo(camHome) < 9)) continue;
+    i++;
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 160, 0.11, 10, false), mat);
+    scene.add(mesh); pick(mesh, 'Microtubule', '미세소관', 1.5, null);
+    tubes.push({ curve, len: curve.getLength() });
+  }
+  const NMO = Math.round(26 * Q);
+  const vesG = new THREE.SphereGeometry(1, 28, 20);
+  const vm = new THREE.InstancedMesh(vesG, organic({ color: 0xffffff, sss: 0x606060, rim: 0xffe0b0, emis: 0x100804, bump: 0.3, ns: 3, opacity: 0.88, rimOp: 0.7, depthWrite: true }), NMO);
+  const legs = new THREE.InstancedMesh(new THREE.CylinderGeometry(1, 1, 1, 6), organic({ color: 0xffe060, emis: 0x302000, rim: 0xffffa0 }), NMO * 3);
+  const feet = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 10, 8), organic({ color: 0xffd040, emis: 0x402000, rim: 0xffffa0 }), NMO * 2);
+  const vc = [0xff3a90, 0x30d0ff, 0xffa020, 0xa060ff, 0x40f0a0];
+  for (let i = 0; i < NMO; i++) {
+    motors.push({ tube: i % tubes.length, s: rr(0, 1), dir: rnd() < 0.7 ? 1 : -1, sp: rr(0.9, 1.5), r: rr(0.28, 0.48), roll: rr(0, 6) });
+    vm.setColorAt(i, new THREE.Color(vc[i % vc.length]));
+  }
+  vm.frustumCulled = legs.frustumCulled = feet.frustumCulled = false;
+  scene.add(vm, legs, feet);
+  pick(vm, 'Cargo Vesicle', '수송 소낭', 1.2, null);
+  pick(legs, 'Motor Protein · Kinesin', '운동 단백질 · 키네신', 1, null);
+  Object.assign(motors, { vm, legs, feet });
+}
+const _t = V3(), _n = V3(), _p = V3(), _u = V3();
+function updateMotors(t, dt) {
+  const { vm, legs, feet } = motors;
+  motors.forEach((m, i) => {
+    const tb = tubes[m.tube];
+    const step = 0.016 / tb.len * 8;           // 8 nm-ish steps, scaled up
+    const ph = t * m.sp * 1.6 + m.roll;
+    const n = Math.floor(ph), f = ph - n;
+    const sm = f * f * (3 - 2 * f);
+    let s = m.s + m.dir * (n + sm) * step;
+    s = ((s % 1) + 1) % 1;
+    tb.curve.getPointAt(s, _p); tb.curve.getTangentAt(s, _t);
+    _n.set(0.3, 1, 0.2).cross(_t).normalize(); _u.copy(_t).cross(_n).normalize();
+    const side = _n.multiplyScalar(Math.cos(m.roll)).addScaledVector(_u, Math.sin(m.roll)).normalize();
+    const fade = Math.min(1, s * 20, (1 - s) * 20);
+    // cargo
+    _a.copy(_p).addScaledVector(side, 0.11 + 0.55 + m.r);
+    _m.compose(_a, _q.identity(), _s.setScalar(m.r * fade)); vm.setMatrixAt(i, _m);
+    // feet leapfrog
+    for (let k = 0; k < 2; k++) {
+      const lead = (n + k) % 2 === 0;
+      const off = (lead ? 0.09 : -0.09) * m.dir + (lead ? 0 : 0) ;
+      const lift = lead ? Math.sin(f * Math.PI) * 0.12 : 0;
+      _b.copy(_p).addScaledVector(_t, off).addScaledVector(side, 0.14 + lift);
+      _m.compose(_b, _q.identity(), _s.setScalar(0.07 * fade)); feet.setMatrixAt(i * 2 + k, _m);
+      // leg from foot to hinge
+      _c.copy(_p).addScaledVector(side, 0.36);
+      _d.copy(_c).sub(_b); const len = _d.length(); _d.normalize();
+      _q.setFromUnitVectors(UP, _d);
+      _m.compose(_b.clone().addScaledVector(_d, len / 2), _q, _s.set(0.025 * fade, len, 0.025 * fade)); legs.setMatrixAt(i * 3 + k, _m);
+    }
+    // stalk hinge -> cargo
+    _c.copy(_p).addScaledVector(side, 0.36); _d.copy(_a).sub(_c); const L = Math.max(0.01, _d.length() - m.r); _d.normalize();
+    _q.setFromUnitVectors(UP, _d);
+    _m.compose(_c.clone().addScaledVector(_d, L / 2), _q, _s.set(0.03 * fade, L, 0.03 * fade)); legs.setMatrixAt(i * 3 + 2, _m);
+  });
+  vm.instanceMatrix.needsUpdate = legs.instanceMatrix.needsUpdate = feet.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- free vesicles (pointer nudges them) ----------
+const ves = [];
+{
+  const N = Math.round(150 * Q);
+  const vm = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 28, 20), organic({ color: 0xffffff, sss: 0x707070, rim: 0xd0f0ff, emis: 0x080808, bump: 0.3, ns: 3, opacity: 0.8, rimOp: 0.75, depthWrite: true }), N);
+  const vc = [0xff3a90, 0x22d4e0, 0xffa020, 0x9a5aff, 0x50f0a0, 0xff6a40];
+  for (let i = 0; i < N; i++) {
+    let p; do { p = randDir().multiplyScalar(rr(6.5, 24)); } while (p.distanceTo(golgi.position) < 3.5);
+    ves.push({ home: p, off: V3(), vel: V3(), r: rr(0.14, 0.42), ph: rr(0, 6), w: rr(0.15, 0.35) });
+    vm.setColorAt(i, new THREE.Color(vc[i % vc.length]));
+  }
+  vm.frustumCulled = false; scene.add(vm);
+  pick(vm, 'Vesicle', '소낭', 1, null);
+  ves.mesh = vm;
+}
+const ray = new THREE.Ray(), pointerNDC = new THREE.Vector2(9, 9);
+let pointerActive = false;
+function updateVesicles(t, dt) {
+  if (pointerActive) { ray.origin.copy(camera.position); ray.direction.set(pointerNDC.x, pointerNDC.y, 0.5).unproject(camera).sub(camera.position).normalize(); }
+  ves.forEach((v, i) => {
+    _a.copy(v.home).add(v.off);
+    _a.x += Math.sin(t * v.w + v.ph) * 0.8; _a.y += Math.sin(t * v.w * 0.8 + v.ph * 2) * 0.6; _a.z += Math.cos(t * v.w * 0.9 + v.ph) * 0.8;
+    if (pointerActive) {
+      ray.closestPointToPoint(_a, _b);
+      _c.copy(_a).sub(_b); const d = _c.length(), along = _b.distanceTo(ray.origin);
+      const R = 0.12 * along + 0.6;
+      if (d < R && along > 1) v.vel.addScaledVector(_c.normalize(), (1 - d / R) * 22 * dt);
+    }
+    v.vel.addScaledVector(v.off, -0.35 * dt); v.vel.multiplyScalar(Math.exp(-1.6 * dt));
+    v.off.addScaledVector(v.vel, dt);
+    _m.compose(_a, _q.identity(), _s.setScalar(v.r)); ves.mesh.setMatrixAt(i, _m);
+  });
+  ves.mesh.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- crowded cytoplasm: proteins as shaded sphere impostors ----------
+{
+  const N = Math.round(3600 * Q);
+  const pos = new Float32Array(N * 3), col = new Float32Array(N * 3), siz = new Float32Array(N), sd = new Float32Array(N);
+  const pal = [0xff3a90, 0x22d4e0, 0xffa020, 0x9a5aff, 0x50f0a0, 0xff6a40, 0x3a70ff].map(c => new THREE.Color(c));
+  for (let i = 0; i < N; i++) {
+    let p; do { p = randDir().multiplyScalar(Math.pow(rnd(), 0.8) * 24 + 1); } while (p.length() < NR + 0.6 && p.clone().normalize().dot(CUT) < 0.6);
+    pos.set([p.x, p.y, p.z], i * 3);
+    const c = pal[rnd() * pal.length | 0]; col.set([c.r, c.g, c.b], i * 3);
+    siz[i] = rnd() < 0.06 ? rr(0.1, 0.18) : rr(0.025, 0.07); sd[i] = rr(0, 100);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aCol', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(siz, 1));
+  g.setAttribute('aSeed', new THREE.BufferAttribute(sd, 1));
+  const m = new THREE.ShaderMaterial({
+    uniforms: { uTime: U.time, uFog: U.fog, uFogD: U.fogD, uScale: { value: innerHeight * PR * 0.5 / Math.tan(camera.fov * Math.PI / 360) } },
+    vertexShader: `uniform float uTime, uScale; attribute vec3 aCol; attribute float aSize, aSeed; varying vec3 vC; varying float vD;
+      void main(){ vec3 p = position + 0.5*vec3(sin(uTime*.21+aSeed), sin(uTime*.17+aSeed*1.3), cos(uTime*.19+aSeed*.7));
+        vec4 mv = modelViewMatrix*vec4(p,1.); vC=aCol; vD=-mv.z; gl_PointSize = clamp(aSize*2.*uScale/vD, 1., 64.); gl_Position=projectionMatrix*mv; }`,
+    fragmentShader: `uniform vec3 uFog; uniform float uFogD; varying vec3 vC; varying float vD;
+      void main(){ vec2 c=gl_PointCoord*2.-1.; float r2=dot(c,c); if(r2>1.) discard;
+        vec3 n=vec3(c.x,-c.y,sqrt(1.-r2)); float l=max(dot(n,normalize(vec3(.5,.7,.6))),0.);
+        vec3 col = vC*(0.12+0.8*l) + vC*0.5*pow(1.-n.z,2.) + pow(l,30.)*.25;
+        col = mix(col, uFog, 1.-exp(-vD*vD*uFogD*uFogD*1.6)); gl_FragColor=vec4(col,1.); }`,
+  });
+  const pts = new THREE.Points(g, m); pts.frustumCulled = false; scene.add(pts);
+  scene.userData.points = m;
+}
+
+// ---------- lights are baked into the shaders; post-processing ----------
+const rt = new THREE.WebGLRenderTarget(innerWidth * PR, innerHeight * PR, { type: THREE.HalfFloatType, samples: SMALL ? 0 : 4 });
+const composer = new EffectComposer(renderer, rt);
+composer.setPixelRatio(PR);
+composer.addPass(new RenderPass(scene, camera));
+const bokeh = new BokehPass(scene, camera, { focus: 16, aperture: 0.00045, maxblur: 0.006 });
+composer.addPass(bokeh);
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.55, 0.55, 0.62);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------- camera: drifting fly-through, drag to look, click to fly to an organelle ----------
+const HOME = V3(-1.2, 0.4, 1.2);
+const cam = {
+  center: HOME.clone(), goal: HOME.clone(), radius: 17, rGoal: 17,
+  az: Math.atan2(CUT.x, CUT.z) - 0.28, el: 0.16, userAz: 0, userEl: 0, focus: null,
+};
+const labelEl = document.getElementById('label');
+function flyTo(info, hitPoint) {
+  if (!info) { cam.focus = null; labelEl.classList.remove('on'); return; }
+  const c = info.center ? info.center.clone() : hitPoint.clone();
+  cam.focus = { info, c, live: info.center || null };
+  // keep the current viewing side
+  const dir = camera.position.clone().sub(c).normalize();
+  cam.az = Math.atan2(dir.x, dir.z) - cam.userAz; cam.el = Math.asin(THREE.MathUtils.clamp(dir.y, -0.9, 0.9)) - cam.userEl;
+  cam.rGoal = Math.max(3.2, info.r * 2.6 + 2.2);
+  labelEl.textContent = `${info.en} · ${info.ko}`;
+  labelEl.classList.add('on');
+}
+
+const el = renderer.domElement;
+let down = null;
+el.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, moved: 0 }; el.setPointerCapture(e.pointerId); });
+el.addEventListener('pointermove', e => {
+  pointerNDC.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); pointerActive = true;
+  if (!down) return;
+  const dx = e.clientX - down.lx, dy = e.clientY - down.ly; down.lx = e.clientX; down.ly = e.clientY;
+  down.moved = Math.max(down.moved, Math.hypot(e.clientX - down.x, e.clientY - down.y));
+  cam.userAz -= dx * 0.005; cam.userEl = THREE.MathUtils.clamp(cam.userEl + dy * 0.004, -1.1, 1.1);
+});
+const raycaster = new THREE.Raycaster();
+el.addEventListener('pointerup', e => {
+  if (down && down.moved < 5) {
+    raycaster.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1), camera);
+    const hits = raycaster.intersectObjects(pickables, false);
+    let hit = null;
+    for (const h of hits) {
+      const mat = h.object.material, cut = mat.uniforms && mat.uniforms.uCut.value;
+      if (cut && cut.w > -1.5) { const lp = h.object.worldToLocal(h.point.clone()).normalize(); if (lp.x * cut.x + lp.y * cut.y + lp.z * cut.z > cut.w) continue; }
+      hit = h; break;
+    }
+    flyTo(hit ? hit.object.userData.info : null, hit ? hit.point : null);
+  }
+  down = null;
+});
+el.addEventListener('pointerleave', () => { pointerActive = false; });
+
+function updateCamera(t, dt) {
+  let az, el2;
+  if (cam.focus) {
+    cam.goal.copy(cam.focus.live || cam.focus.c);
+    az = cam.az + t * 0.04 - (cam.t0 ?? (cam.t0 = t)) * 0.04 + cam.userAz;
+    el2 = cam.el + cam.userEl;
+  } else {
+    cam.t0 = undefined;
+    cam.goal.copy(HOME).add(_a.set(Math.sin(t * 0.05) * 1.5, Math.sin(t * 0.037) * 0.8, Math.cos(t * 0.043) * 1.0));
+    cam.rGoal = 17 + 2.2 * Math.sin(t * 0.06);
+    az = Math.atan2(CUT.x, CUT.z) - 0.28 + 0.55 * Math.sin(t * 0.035) + cam.userAz;
+    el2 = 0.16 + 0.12 * Math.sin(t * 0.045) + cam.userEl;
+    cam.az = az - cam.userAz; cam.el = el2 - cam.userEl;
+  }
+  const k = 1 - Math.exp(-dt * 1.3);
+  cam.center.lerp(cam.goal, k);
+  cam.radius += (cam.rGoal - cam.radius) * k;
+  el2 = THREE.MathUtils.clamp(el2, -1.3, 1.3);
+  camera.position.set(Math.cos(el2) * Math.sin(az), Math.sin(el2), Math.cos(el2) * Math.cos(az)).multiplyScalar(cam.radius).add(cam.center);
+  camera.lookAt(cam.center);
+  bokeh.uniforms.focus.value = cam.radius;
+}
+
+// ---------- resize ----------
+function resize() {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+  bokeh.uniforms.aspect.value = camera.aspect;
+  scene.userData.points.uniforms.uScale.value = innerHeight * PR * 0.5 / Math.tan(camera.fov * Math.PI / 360);
+}
+addEventListener('resize', resize); resize();
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+let T = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  T += dt; U.time.value = T;
+  updateDNA(T); updateGolgi(T); updateMotors(T, dt); updateVesicles(T, dt);
+  mitos.forEach(g => { g.rotation.y += dt * 0.05; g.position.y += Math.sin(T * 0.4 + g.userData.ph) * dt * 0.08; });
+  nucleus.rotation.y = Math.sin(T * 0.05) * 0.03;
+  updateCamera(T, dt);
+  composer.render();
+});
+</script>
+</body>
+</html>

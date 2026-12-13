@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Poolside — Three Wonders</title>
+<meta name="demo:title" content="Poolside">
+<meta name="demo:description" content="Sunlit water ripples over mosaic tiles, with real-time waves, refraction and dancing caustics.">
+<meta name="demo:tags" content="Water Simulation, Caustics">
+<meta name="demo:engine" content="ogl">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+canvas#gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.ui{position:fixed;pointer-events:none;color:#fff;text-shadow:0 1px 8px rgba(0,30,50,.55)}
+#back{top:20px;left:24px;font-size:14px;letter-spacing:.08em;color:rgba(255,255,255,.9);text-decoration:none;pointer-events:auto}
+#back:hover{color:#fff}
+#ttl{left:24px;bottom:24px}
+#ttl h1{margin:0;font-weight:200;font-size:clamp(20px,3vw,34px);letter-spacing:.35em;text-transform:uppercase;opacity:.92}
+#ttl p{margin:8px 0 0;font-size:12px;letter-spacing:.06em;opacity:.7}
+#tod{position:fixed;right:24px;bottom:26px;pointer-events:auto;cursor:pointer;border:1px solid rgba(255,255,255,.55);background:rgba(10,40,60,.28);color:#fff;font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;letter-spacing:.22em;text-transform:uppercase;padding:12px 18px;border-radius:99px;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);touch-action:manipulation}
+#tod:hover{background:rgba(255,255,255,.22)}
+#msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#cfe;font-size:18px;text-align:center;padding:24px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="msg">This demo needs WebGL2 with float render targets.</div>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="ttl" class="ui"><h1>Poolside</h1><p>Move to ripple · click to drop a ball · tap the label to change the hour</p></div>
+<button id="tod" type="button">Noon</button>
+<script type="module">
+import { Renderer, Program, Mesh, Triangle, Geometry, RenderTarget } from 'https://cdn.jsdelivr.net/npm/ogl@1.0.11/src/index.js';
+
+const PX = 4, PZ = 2.5, DECK = 0.14;
+const small = innerWidth < 700;
+const canvas = document.getElementById('gl');
+const renderer = new Renderer({ canvas, dpr: 1, alpha: false, antialias: false, powerPreference: 'high-performance' });
+const gl = renderer.gl;
+renderer.autoClear = false;
+if (!renderer.isWebgl2 || !gl.getExtension('EXT_color_buffer_float')) {
+  document.getElementById('msg').style.display = 'flex';
+  throw new Error('no float render targets');
+}
+
+/* ---------- shaders ---------- */
+const VS = `#version 300 es
+in vec2 position; in vec2 uv; out vec2 vUv;
+void main(){ vUv = uv; gl_Position = vec4(position, 0., 1.); }`;
+
+const SIM_FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 vUv; out vec4 o;
+uniform sampler2D tState; uniform vec2 uRes; uniform vec4 uDrops[12]; uniform int uN; uniform float uStep, uWind;
+vec2 S(ivec2 p){ return texelFetch(tState, clamp(p, ivec2(0), ivec2(uRes) - 1), 0).rg; }
+void main(){
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec2 c = S(p);
+  float avg = (S(p + ivec2(-1,0)).r + S(p + ivec2(1,0)).r + S(p + ivec2(0,-1)).r + S(p + ivec2(0,1)).r) * .25;
+  vec2 w = gl_FragCoord.xy;
+  float fo = sin(dot(w, vec2(.21,.13)) - uStep * .15) + sin(dot(w, vec2(-.17,.19)) - uStep * .13 + 1.7) + sin(dot(w, vec2(.05,-.26)) - uStep * .17 + 4.) + sin(dot(w, vec2(-.11,-.08)) - uStep * .1 + 2.);
+  float v = c.g + (avg - c.r) * 2.0 + fo * uWind;
+  v *= 0.9985;
+  float h = c.r + v;
+  h *= 0.9997;
+  for (int i = 0; i < 12; i++) {
+    if (i >= uN) break;
+    vec4 d = uDrops[i];
+    float r = length(gl_FragCoord.xy - d.xy) / d.z;
+    if (r < 1.) h += (.5 - .5 * cos(3.14159 * (1. - r))) * d.w;
+  }
+  o = vec4(h, v, 0., 1.);
+}`;
+
+const SURF_FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 vUv; out vec4 o;
+uniform sampler2D tState; uniform vec2 uRes;
+float H(ivec2 p){ return texelFetch(tState, clamp(p, ivec2(0), ivec2(uRes) - 1), 0).r; }
+void main(){
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  float tl=H(p+ivec2(-1,1)), t=H(p+ivec2(0,1)), tr=H(p+ivec2(1,1));
+  float l=H(p+ivec2(-1,0)), c=H(p), r=H(p+ivec2(1,0));
+  float bl=H(p+ivec2(-1,-1)), b=H(p+ivec2(0,-1)), br=H(p+ivec2(1,-1));
+  float tw = 8. / uRes.x;
+  o = vec4(c, ((tr+2.*r+br)-(tl+2.*l+bl))/(8.*tw), ((tl+2.*t+tr)-(bl+2.*b+br))/(8.*tw), 1.);
+}`;
+
+const CAUS_VS = `#version 300 es
+in vec2 position;
+uniform sampler2D tSurf; uniform vec3 uSun; uniform float uEta;
+out vec3 vOld; out vec3 vNew;
+const float PX = 4., PZ = 2.5, DEP = 1.8;
+void main(){
+  vec2 uv = (position + vec2(PX, PZ)) / vec2(2. * PX, 2. * PZ);
+  vec4 s = textureLod(tSurf, uv, 0.);
+  vec3 n = normalize(vec3(-s.y, 1., -s.z));
+  vec3 ld = -uSun;
+  vec3 r0 = refract(ld, vec3(0., 1., 0.), uEta);
+  vec3 r = refract(ld, n, uEta);
+  vec3 P0 = vec3(position.x, 0., position.y);
+  vec3 P = vec3(position.x, s.x, position.y);
+  vOld = P0 + r0 * (DEP / -r0.y);
+  vNew = P + r * ((s.x + DEP) / -r.y);
+  gl_Position = vec4(vNew.x / PX, vNew.z / PZ, 0., 1.);
+}`;
+const CAUS_FS = `#version 300 es
+precision highp float;
+in vec3 vOld; in vec3 vNew; out vec4 o; uniform vec3 uChan; uniform float uGain;
+void main(){
+  float oa = length(dFdx(vOld.xz)) * length(dFdy(vOld.xz));
+  float na = length(dFdx(vNew.xz)) * length(dFdy(vNew.xz));
+  float I = min(oa / max(na, 1e-7), 9.) * uGain;
+  o = vec4(uChan * I, 0.);
+}`;
+
+const COMMON = `
+const float PX = 4., PZ = 2.5, DEP = 1.8, DECK = .14, PI = 3.14159265;
+float h11(float n){ return fract(sin(n * 127.1) * 43758.5453); }
+float h21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3. - 2.*f);
+  return mix(mix(h21(i), h21(i + vec2(1,0)), f.x), mix(h21(i + vec2(0,1)), h21(i + 1.), f.x), f.y); }
+float fbm(vec2 p){ float a = .5, s = 0.; for (int i = 0; i < 4; i++){ s += a * vn(p); p = p * 2.03 + 17.; a *= .5; } return s; }
+`;
+
+const MAIN_FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+out vec4 fragColor;
+uniform vec2 uRes; uniform float uTime;
+uniform vec3 uCam, uRight, uUp, uFwd; uniform vec2 uTan;
+uniform sampler2D tSurf, tCaus;
+uniform vec3 uSun, uSunCol, uHor, uZen, uAmbD, uAmbW, uBody;
+uniform float uLights, uNight, uDay;
+uniform vec4 uBall[6]; uniform vec4 uBallR[6]; uniform vec4 uRing; uniform vec4 uRingT;
+uniform vec4 uLeaf[16]; uniform vec4 uSpray[40]; uniform int uSprayN;
+${COMMON}
+const vec3 LP[4] = vec3[4](vec3(-2.1,-.85,-2.46), vec3(2.0,-.85,-2.46), vec3(-3.96,-.85,.5), vec3(3.96,-.85,.9));
+const vec3 LC[4] = vec3[4](vec3(.05,.85,1.), vec3(1.,.15,.6), vec3(.1,1.,.6), vec3(.2,.5,1.));
+const float RING_R = .78, RING_r = .2;
+
+/* ---------- palm shadows ---------- */
+float frond(vec2 d, float ang, float L, float W, float bend, float soft){
+  vec2 dir = vec2(cos(ang), sin(ang));
+  float u = dot(d, dir);
+  float v = -d.x * dir.y + d.y * dir.x;
+  v -= bend * u * u;
+  if (u < 0. || u > L) return 0.;
+  float x = u / L, av = abs(v);
+  float len = W * sin(PI * pow(x, .65)) * (1. - .3 * x);
+  if (av > len + soft + .05) return 0.;
+  float ph = fract(u * 5.0 - av * 1.5);
+  float gap = .05 + .5 * pow(av / (len + 1e-3), 1.7);
+  float e = .07 + soft * 5.;
+  float leaf = smoothstep(gap, gap + e, ph) * (1. - smoothstep(len - .06 - soft, len + soft, av));
+  float rib = (1. - smoothstep(.02 + soft * .5, .05 + soft * .7, av)) * (1. - x * .55);
+  return max(leaf, rib);
+}
+float palm(vec2 p, float soft){
+  float m = 0.;
+  for (int t = 0; t < 2; t++) {
+    vec2 A = t == 0 ? vec2(-5.2, 4.3) : vec2(5.4, -4.4);
+    float base = t == 0 ? -.66 : 2.48;
+    vec2 d = p - A;
+    if (dot(d, d) > 90.) continue;
+    for (int k = 0; k < 7; k++) {
+      float fk = float(k) - 3.;
+      float hh = h11(float(k) + float(t) * 13.);
+      float ang = base + fk * .36 + .06 * sin(uTime * .55 + float(k) * 1.7 + float(t) * 2.) + .03 * sin(uTime * 1.35 + float(k) * 3.1);
+      float L = 5.4 + 2.0 * hh;
+      m = max(m, frond(d, ang, L, 1.05 - .05 * abs(fk), .03 * fk / 3. + .01, soft));
+    }
+  }
+  return m;
+}
+float shade(vec2 s, float soft){
+  float m = palm(s, soft) * .7;
+  vec2 sh = uSun.xz / uSun.y;
+  for (int i = 0; i < 6; i++) {
+    vec4 b = uBall[i]; if (b.w < .02) continue;
+    vec2 c = b.xz - sh * b.y;
+    m = max(m, (1. - smoothstep(b.w * .72, b.w + soft * .6 + .05 + b.y * .05, length(s - c))) * .85);
+  }
+  { vec2 c = uRing.xy - sh * .15; float d = length(s - c);
+    m = max(m, (1. - smoothstep(.12, .2 + soft * .6 + .03, abs(d - RING_R))) * .6); }
+  for (int i = 0; i < 16; i++) {
+    vec4 l = uLeaf[i]; float dd = length(s - l.xy);
+    m = max(m, (1. - smoothstep(l.w * .45, l.w * .85 + soft * .4, dd)) * .65);
+  }
+  return clamp(m, 0., 1.);
+}
+
+/* ---------- sky ---------- */
+vec3 sky(vec3 d){
+  float y = max(d.y, 0.);
+  vec3 c = mix(uHor, uZen, pow(y, .5));
+  float s = max(dot(d, uSun), 0.);
+  c += uSunCol * (smoothstep(.9991, .9998, s) * 14. + pow(s, 24.) * .09 + pow(s, 6.) * .03);
+  if (d.y > .02) {
+    vec2 cp = d.xz / (d.y + .12) * .8 + vec2(uTime * .015, 0.);
+    float cl = smoothstep(.45, .85, fbm(cp * 1.6));
+    vec3 cc = (uHor * .45 + .62) * (.3 + .7 * uDay);
+    c = mix(c, cc, cl * .75 * (.25 + .75 * uDay));
+    vec2 sp = d.xz / (d.y + .25) * 55.;
+    float st = step(.985, h21(floor(sp))) * smoothstep(.35, .0, length(fract(sp) - .5));
+    c += vec3(.8, .9, 1.) * st * uNight * 1.6;
+  }
+  if (d.y < 0.) c = mix(c, vec3(.55, .5, .42) * (.15 + .5 * uDay), smoothstep(0., -.2, d.y));
+  return c;
+}
+vec3 envRefl(vec3 q, vec3 rf){
+  vec3 c = sky(rf);
+  if (rf.y > .1) {
+    vec2 hp = q.xz + rf.xz * (7. / rf.y);
+    float m = palm(hp * .8, .16) * smoothstep(.1, .3, rf.y);
+    c = mix(c, vec3(.02, .17, .06) * (.25 + .75 * uDay) + uSunCol * .015, m * .9);
+  }
+  return c;
+}
+
+/* ---------- caustics ---------- */
+vec3 causAt(vec2 xz){ return texture(tCaus, (xz + vec2(PX, PZ)) / vec2(2. * PX, 2. * PZ)).rgb; }
+
+/* ---------- tile patterns ---------- */
+vec3 turq(float h){
+  vec3 a = vec3(.02, .66, .78), b = vec3(.16, .88, .90), c = vec3(.0, .46, .68), w = vec3(.8, .98, .97);
+  vec3 col = mix(c, a, smoothstep(0., .3, h));
+  col = mix(col, b, smoothstep(.3, .8, h));
+  return mix(col, w, smoothstep(.93, .98, h));
+}
+vec3 floorPat(vec2 c, float h){
+  vec3 navy = vec3(.02, .1, .4), coral = vec3(1., .38, .3), cream = vec3(.99, .97, .92);
+  vec3 col = turq(h);
+  col *= mix(vec3(1.), vec3(.82, .93, 1.05), smoothstep(0., -3.5, c.x));
+  for (int i = 0; i < 2; i++) {
+    float z0 = i == 0 ? 1.55 : -1.55;
+    float lane = step(abs(c.y - z0), .1) * step(c.x, 2.5) * step(-3.45, c.x);
+    float tb = step(abs(c.y - z0), .46) * (step(abs(c.x + 3.45), .1) + step(abs(c.x - 2.5), .1));
+    col = mix(col, navy, max(lane, tb));
+  }
+  float bx = PX - abs(c.x), bz = PZ - abs(c.y), bm = min(bx, bz);
+  float al = bx < bz ? c.y : c.x;
+  if (bm < .26) {
+    float d = step(.5, fract(al * 4.));
+    if (bm > .13) col = navy;
+    else col = mix(col, mix(cream, vec3(.6, .95, .95), d), .9);
+  }
+  float r = length(c), an = atan(c.y, c.x);
+  if (r < 1.34) {
+    vec3 bg = mix(vec3(.0, .52, .72), vec3(.2, .8, .86), h * .6);
+    float sr = .36 + .7 * pow(abs(cos(an * 4.)), 3.);
+    float sec = mod(floor(an / (2. * PI) * 16. + 16.), 2.);
+    vec3 starc = sec < .5 ? coral : cream;
+    vec3 k = bg;
+    if (r < sr) k = starc;
+    if (r < .38 && r >= .3) k = navy;
+    if (r < .3) { k = vec3(1., .8, .24); if (r > .18 && r < .23) k = coral; if (r < .09) k = navy; }
+    if (r >= 1.08 && r < 1.17) k = cream;
+    if (r >= 1.17) { k = navy; if (mod(floor(an / (2. * PI) * 36. + 36.), 3.) < .5 && r > 1.21 && r < 1.3) k = cream; }
+    col = k;
+  }
+  return col;
+}
+float bedY(vec2 p){
+  if (p.y > -.4) return -DEP;
+  return p.x > 3.55 ? -.45 : p.x > 3.15 ? -.9 : p.x > 2.75 ? -1.35 : -DEP;
+}
+float stepX0(float x){ return x > 3.55 ? 3.55 : x > 3.15 ? 3.15 : 2.75; }
+
+vec3 mosaic(vec2 uv, int kind, vec3 P){
+  const float s = .08;
+  vec2 q = uv / s, cell = floor(q);
+  vec2 cen = (cell + .5) * s;
+  float h = h21(cell + float(kind) * 7.1);
+  vec3 alb;
+  if (kind == 1) {
+    alb = turq(h * .8) * mix(1., .72, smoothstep(0., -1.8, P.y));
+    float band = step(-.27, cen.y) * step(cen.y, -.17);
+    float alt = mod(floor(cen.x / s * .25) + floor(cen.y), 2.);
+    if (band > .5) alb = mod(floor(cen.x / (s * 4.)), 2.) < .5 ? vec3(1., .4, .32) : vec3(.99, .97, .92);
+    if (cen.y > -.17) alb = alb * .8;
+  } else if (kind == 2) {
+    float dx = P.x - stepX0(P.x);
+    float st = dx < .13 ? (mod(cell.y, 2.) < .5 ? 1. : 0.) : -1.;
+    alb = st < -.5 ? turq(h * .7 + .3) : (st > .5 ? vec3(1., .4, .32) : vec3(.99, .97, .92));
+  } else alb = floorPat(cen, h);
+  vec2 f = fract(q); float g = min(min(f.x, 1. - f.x), min(f.y, 1. - f.y));
+  float fw = fwidth(q.x) + fwidth(q.y);
+  float gm = smoothstep(.05, .05 + min(fw * 1.2, .3), g);
+  alb *= .9 + .18 * smoothstep(.05, .35, g);
+  return mix(vec3(.78, .92, .92), alb, gm);
+}
+
+/* ---------- ray / segment ---------- */
+float raySeg(vec3 ro, vec3 rd, vec3 a, vec3 b, out float tt, out vec3 n){
+  vec3 ba = b - a, oa = ro - a;
+  float baba = dot(ba, ba), bard = dot(ba, rd), baoa = dot(ba, oa), rdoa = dot(rd, oa);
+  float s = clamp((baoa - bard * rdoa) / max(baba - bard * bard, 1e-5), 0., 1.);
+  vec3 Q = a + ba * s;
+  tt = max(dot(Q - ro, rd), 0.);
+  vec3 d = ro + rd * tt - Q;
+  float dl = length(d);
+  n = dl > 1e-4 ? d / dl : vec3(0., 1., 0.);
+  return dl;
+}
+vec3 chrome(vec3 n, vec3 rd){
+  vec3 e = reflect(rd, n);
+  vec3 c = e.y > 0. ? sky(e) : vec3(.62, .55, .44) * (.2 + .55 * uDay);
+  float f = pow(1. - max(dot(n, -rd), 0.), 3.);
+  return c * vec3(.85, .9, .95) * (.7 + .3 * f) + uSunCol * pow(max(dot(e, uSun), 0.), 40.) * .5;
+}
+
+/* ---------- underwater ---------- */
+const float XR0 = -2.95, XR1 = -2.4, ZI = -2.4, ZO = -2.85;
+
+float traceBed(vec3 ro, vec3 rd, out vec3 P, out vec3 N, out int kind){
+  float tx = rd.x > 0. ? (PX - ro.x) / rd.x : (-PX - ro.x) / rd.x;
+  float tz = rd.z > 0. ? (PZ - ro.z) / rd.z : (-PZ - ro.z) / rd.z;
+  float tw = min(tx, tz), tf = (-DEP - ro.y) / rd.y;
+  float tm = min(tf, tw);
+  kind = tw < tf ? 1 : 0;
+  vec3 pe = ro + rd * tm;
+  if (max(ro.x, pe.x) > 2.75 && min(ro.z, pe.z) < -.4) {
+    float tp = 0., t = 0.; bool hit = false;
+    for (int i = 1; i <= 28; i++) {
+      t = tm * float(i) / 28.;
+      vec3 p = ro + rd * t;
+      if (p.y < bedY(p.xz)) { hit = true; break; }
+      tp = t;
+    }
+    if (hit) {
+      for (int j = 0; j < 6; j++) { float m = .5 * (tp + t); vec3 p = ro + rd * m; if (p.y < bedY(p.xz)) t = m; else tp = m; }
+      tm = t; kind = 2;
+    }
+  }
+  P = ro + rd * tm;
+  if (kind == 1) N = tx < tz ? vec3(-sign(rd.x), 0., 0.) : vec3(0., 0., -sign(rd.z));
+  else if (kind == 2) {
+    float e = .03;
+    float gx = (bedY(P.xz + vec2(e, 0.)) - bedY(P.xz - vec2(e, 0.))) / (2. * e);
+    float gz = (bedY(P.xz + vec2(0., e)) - bedY(P.xz - vec2(0., e))) / (2. * e);
+    N = normalize(vec3(-gx, 1., -gz));
+  } else N = vec3(0., 1., 0.);
+  return tm;
+}
+
+vec3 shadeBed(vec3 P, vec3 N, int kind){
+  vec3 alb;
+  if (kind == 1) alb = mosaic(abs(N.x) > .5 ? P.zy : P.xy, 1, P);
+  else alb = mosaic(P.xz, kind == 2 && N.y > .6 ? 2 : 0, P);
+  // drain
+  if (kind == 0) {
+    vec2 dd = P.xz - vec2(-2.7, 1.45); float r = length(dd);
+    if (r < .24) { float g = step(.5, fract(dd.x * 14.)) * step(.5, fract(dd.y * 14.)); alb = mix(vec3(.12, .14, .17), vec3(.5, .55, .6), g * step(r, .19)); if (r > .19) alb = vec3(.7, .74, .78); }
+  }
+  vec3 sunW = refract(-uSun, vec3(0., 1., 0.), 1. / 1.333);
+  float nl = max(dot(N, -sunW), 0.);
+  if (kind == 1) nl = nl * .8 + .12;
+  vec2 S = P.xz - sunW.xz * (P.y / sunW.y);
+  float sh = shade(S, .035 + .07 * (-P.y));
+  vec2 F = P.xz + sunW.xz * ((P.y + DEP) / -sunW.y);
+  vec3 C = causAt(clamp(F, vec2(-PX + .02, -PZ + .02), vec2(PX - .02, PZ - .02)));
+  vec3 C2 = C * C * .5 + C * .28;
+  vec3 lit = uSunCol * (1. - sh) * nl * (C2 + .03) * .68 + uAmbW;
+  vec3 glow = uSunCol * pow(max(C - 1.1, 0.), vec3(1.25)) * .3 * (1. - sh) * nl;
+  // pool lights
+  vec3 pl = vec3(0.);
+  float cm = dot(C, vec3(.33));
+  for (int i = 0; i < 4; i++) {
+    vec3 d = LP[i] - P; float dd = dot(d, d);
+    pl += LC[i] * max(dot(N, d * inversesqrt(dd)), 0.) / (.25 + dd * .5);
+  }
+  lit += pl * uLights * (.45 + .8 * cm) * .8;
+  vec3 col = alb * lit + glow;
+  if (kind == 1) for (int i = 0; i < 4; i++) {
+    float dd = length(P - LP[i]);
+    if (dd < .24) { float core = smoothstep(.14, .08, dd); col = mix(col, vec3(.3), smoothstep(.24, .2, dd) * .8); col += LC[i] * (core * 6. + .6) * uLights; }
+  }
+  return col;
+}
+
+/* ---------- water ---------- */
+vec3 shadeWater(vec3 q, vec3 rd, float fp){
+  vec2 uv = (q.xz + vec2(PX, PZ)) / vec2(2. * PX, 2. * PZ);
+  vec4 sf = texture(tSurf, uv);
+  vec3 n = normalize(vec3(-sf.y, 1., -sf.z));
+  vec3 rr = refract(rd, n, 1. / 1.333);
+  vec3 P, N; int kind;
+  float tb = traceBed(q, rr, P, N, kind);
+  vec3 bed = shadeBed(P, N, kind);
+  // underwater ladder
+  for (int i = 0; i < 5; i++) {
+    vec3 a, b; float rad = .04;
+    if (i < 2) { float x = i == 0 ? XR0 : XR1; a = vec3(x, -1.55, ZI); b = vec3(x, 0., ZI); }
+    else { float y = i == 2 ? -.4 : (i == 3 ? -.85 : -1.3); a = vec3(XR0, y, ZI); b = vec3(XR1, y, ZI); rad = .03; }
+    float tt; vec3 ln;
+    float dl = raySeg(q, rr, a, b, tt, ln);
+    float cov = clamp((rad - dl) / (fp * 8. * 1.2) + .5, 0., 1.) * step(tt, tb) * step(q.y + rr.y * tt, 0.);
+    if (cov > 0.) bed = mix(bed, chrome(ln, rr) * .8 + vec3(0., .05, .06), cov);
+  }
+  vec3 tr = exp(-tb * vec3(.26, .1, .06));
+  vec3 wc = bed * tr + uBody * (1. - tr);
+  // volumetric light glow
+  for (int i = 0; i < 4; i++) {
+    float tt = clamp(dot(LP[i] - q, rr), 0., tb);
+    float dm = length(LP[i] - (q + rr * tt));
+    wc += LC[i] * uLights * .035 / (.03 + dm * dm * 5.) * tr;
+  }
+  float cosi = clamp(dot(-rd, n), 0., 1.);
+  float F = .03 + .97 * pow(1. - cosi, 4.);
+  vec3 rf = reflect(rd, n);
+  vec3 env = envRefl(q, rf);
+  vec3 col = wc * (1. - F) + env * F;
+  // leaves & petals
+  for (int i = 0; i < 16; i++) {
+    vec4 l = uLeaf[i]; vec2 d = q.xz - l.xy; float sz = l.w;
+    if (dot(d, d) > sz * sz * 2.6) continue;
+    float ca = cos(l.z), sa = sin(l.z);
+    vec2 lp = vec2(ca * d.x + sa * d.y, -sa * d.x + ca * d.y) / sz;
+    bool petal = (i & 1) == 1;
+    float ax = abs(lp.x), hw;
+    if (!petal) hw = .42 * pow(max(1. - pow(ax, 1.7), 0.), .75);
+    else hw = .6 * sqrt(max(1. - lp.x * lp.x, 0.)) * (1. - .25 * lp.x);
+    float sd = (abs(lp.y) - hw) * sz;
+    float a = (1. - smoothstep(-.005, .006, sd)) * step(ax, 1.);
+    float hh = h11(float(i) * 3.7);
+    vec3 lc;
+    if (!petal) lc = mix(vec3(.05, .42, .1), vec3(.4, .72, .16), hh);
+    else lc = hh < .35 ? vec3(1., .36, .36) : (hh < .7 ? vec3(1., .62, .74) : vec3(1., .86, .32));
+    lc *= .75 + .4 * (1. - abs(lp.y) / max(hw, .01));
+    if (!petal) lc = mix(lc, lc * 1.5 + .12, (1. - smoothstep(.0, .05, abs(lp.y))) * .8);
+    float sh = shade(q.xz, .03);
+    vec3 lit = lc * (uSunCol * .65 * (1. - sh) * n.y + uAmbD * .9) + uSunCol * pow(max(dot(rf, uSun), 0.), 60.) * .2;
+    col *= 1. - .3 * (1. - smoothstep(0., .05, max(sd, 0.))) * (1. - a);
+    col = mix(col, lit, a);
+  }
+  // edge AO against coping
+  float de = min(PX - abs(q.x), PZ - abs(q.z));
+  col *= mix(.72, 1., smoothstep(0., .14, de));
+  // ball waterline lapping
+  for (int i = 0; i < 6; i++) {
+    vec4 b = uBall[i]; if (b.w < .02) continue;
+    float yy = clamp(b.y / b.w, -1., 1.);
+    float rw = b.w * sqrt(max(1. - yy * yy, 0.));
+    float dd = length(q.xz - b.xz);
+    col += vec3(.7, .95, 1.) * (1. - smoothstep(.0, .06, abs(dd - rw - .02))) * .22 * step(b.y, b.w * 1.05);
+  }
+  return col;
+}
+
+/* ---------- deck ---------- */
+float sdBox(vec2 p, vec2 b){ vec2 d = abs(p) - b; return length(max(d, 0.)) + min(max(d.x, d.y), 0.); }
+float sdEll(vec2 p, vec2 r){ return (length(p / r) - 1.) * min(r.x, r.y); }
+mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+
+vec3 deckDecals(vec2 p, vec3 col, vec2 shOff){
+  // towel
+  vec2 tc = vec2(-5.55, 1.1);
+  mat2 R = rot(.16);
+  vec2 q = R * (p - tc);
+  float sd = sdBox(q, vec2(.52, 1.08));
+  vec2 qs = R * (p + shOff * .6 - tc);
+  float sds = sdBox(qs, vec2(.52, 1.08));
+  col *= 1. - .4 * (1. - smoothstep(-.01, .06, sds)) * step(0., sd);
+  if (sd < 0.) {
+    float band = floor((q.y + 1.08) / .27);
+    vec3 tcol = mod(band, 3.) < 1. ? vec3(1., .4, .32) : (mod(band, 3.) < 2. ? vec3(.99, .97, .93) : vec3(.12, .74, .8));
+    float f = abs(fract((q.y + 1.08) / .27) - .5);
+    tcol *= .92 + .1 * smoothstep(.5, .1, f);
+    tcol *= .94 + .06 * sin(q.x * 30. + q.y * 9.) * sin(q.y * 17.);
+    float fr = smoothstep(1.0, 1.08, abs(q.y));
+    tcol = mix(tcol, tcol * (.75 + .25 * step(.5, fract(q.x * 36.))), fr);
+    col = tcol * mix(.8, 1., smoothstep(0., -.05, sd));
+  }
+  // sunglasses
+  vec2 gc = vec2(-5.5, .55);
+  vec2 g = rot(-.28) * (p - gc);
+  vec2 gs = rot(-.28) * (p + shOff * 1.0 - gc);
+  float lensS = min(sdEll(gs - vec2(-.22, 0.), vec2(.17, .13)), sdEll(gs - vec2(.22, 0.), vec2(.17, .13)));
+  col *= 1. - .5 * (1. - smoothstep(-.01, .03, lensS)) * step(0., min(sdEll(g - vec2(-.22, 0.), vec2(.17, .13)), sdEll(g - vec2(.22, 0.), vec2(.17, .13))));
+  float l1 = sdEll(g - vec2(-.22, 0.), vec2(.17, .13)), l2 = sdEll(g - vec2(.22, 0.), vec2(.17, .13));
+  float lens = min(l1, l2);
+  float temple = min(sdBox(g - vec2(-.38, .26), vec2(.014, .24)), sdBox(g - vec2(.38, .26), vec2(.014, .24)));
+  float bridge = sdBox(g - vec2(0., .02), vec2(.06, .014));
+  float fr = min(min(lens, temple), bridge);
+  if (fr < 0.) {
+    vec3 fc = vec3(.95, .3, .26);
+    vec3 lc = mix(vec3(.02, .06, .12), vec3(.1, .3, .45), smoothstep(-.1, .1, g.y + g.x * .5));
+    lc += vec3(.8) * smoothstep(.02, 0., abs(g.y + g.x * .6 - .02)) * .5;
+    col = (lens < -.022) ? lc : fc;
+  }
+  // flip-flops
+  for (int i = 0; i < 2; i++) {
+    vec2 fc = vec2(5.2 + float(i) * .45, .5 - float(i) * .12);
+    vec2 f = rot(.5 - float(i) * .12) * (p - fc);
+    vec2 fs = rot(.5 - float(i) * .12) * (p + shOff * .5 - fc);
+    float s = sdEll(f, vec2(.17, .42));
+    float ss = sdEll(fs, vec2(.17, .42));
+    col *= 1. - .4 * (1. - smoothstep(-.01, .05, ss)) * step(0., s);
+    if (s < 0.) {
+      vec3 sc = vec3(1., .42, .34) * (.9 + .1 * smoothstep(0., -.06, s));
+      float vm = step(abs(abs(f.x) - (.02 + (.3 - f.y) * .28)), .018) * step(f.y, .3) * step(-.02, f.y);
+      sc = mix(sc, vec3(.99, .97, .92), vm);
+      col = sc;
+    }
+  }
+  // lounger
+  { vec2 lc = vec2(-5.3, -3.35); vec2 q = rot(-.2) * (p - lc); vec2 qs = rot(-.2) * (p + shOff * 4. - lc);
+    float sd = sdBox(q, vec2(.45, .95)), sds = sdBox(qs, vec2(.45, .95));
+    col *= 1. - .45 * (1. - smoothstep(-.02, .12, sds)) * step(0., sd);
+    if (sd < 0.) {
+      vec3 fr = vec3(.97, .96, .93);
+      float inner = sdBox(q - vec2(0., -.04), vec2(.37, .84));
+      vec3 cu = mod(floor((q.y + .95) / .19), 2.) < .5 ? vec3(.12, .74, .8) : vec3(.97, .97, .94);
+      cu *= .9 + .1 * smoothstep(0., -.1, inner);
+      float pil = sdBox(q - vec2(0., .74), vec2(.3, .13)) - .05;
+      cu = pil < 0. ? mix(vec3(1., .42, .34), vec3(1., .6, .5), smoothstep(-.1, 0., pil)) : cu;
+      col = inner < 0. ? cu : fr * (.9 + .1 * smoothstep(0., -.04, sd));
+    } }
+  // potted plant (top right of frame)
+  vec2 pc = vec2(5.35, -3.0);
+  vec2 d = p - pc; float r = length(d), an = atan(d.y, d.x);
+  float lob = .55 + .5 * pow(abs(cos(an * 4.5 + 1.)), .8);
+  if (r < .46 * lob + .44) {
+    float rr = r / (.46 * lob + .44);
+    vec3 gcol = mix(vec3(.05, .38, .1), vec3(.35, .75, .2), smoothstep(.1, 1., rr) * (.5 + .5 * sin(an * 9.)) * .8 + .1);
+    gcol *= .7 + .4 * smoothstep(.0, .3, abs(fract(an * 4.5 / PI * .5 + .5) - .5));
+    col = gcol * (.6 + .6 * smoothstep(0., .5, rr));
+  }
+  return col;
+}
+
+vec3 shadeDeck(vec2 p, vec3 rd){
+  vec2 ap = abs(p);
+  float dx = ap.x - PX, dz = ap.y - PZ, dO = max(dx, dz);
+  vec3 alb; float joint = 0.;
+  if (dO < .55) {
+    float along = dx > dz ? p.y : p.x;
+    float sl = .92, cellI = floor(along / sl);
+    float f = abs(fract(along / sl) - .5) * 2.;
+    joint = smoothstep(.985, .998, f);
+    float hh = h21(vec2(cellI, dx > dz ? 1. : 2.) + step(0., dx > dz ? p.x : p.y) * 3.);
+    alb = vec3(.95, .89, .78) * (.95 + .08 * hh);
+    alb += .07 * smoothstep(.09, 0., dO);
+    joint = max(joint, smoothstep(.014, .0, abs(dO - .55)));
+  } else {
+    vec2 q = p / 1.1; float row = floor(q.y); q.x += mod(row, 2.) * .5;
+    vec2 cc = floor(q), f = abs(fract(q) - .5) * 2.;
+    joint = smoothstep(.986, .997, max(f.x, f.y));
+    float hh = h21(cc + row * .37);
+    alb = mix(vec3(.84, .70, .52), vec3(.92, .8, .64), hh) * (.92 + .16 * fbm(p * .35));
+    alb += (h21(floor(p * 45.)) - .5) * .05;
+  }
+  alb = mix(alb, vec3(.58, .5, .4), joint * .75);
+  vec2 shOff = uSun.xz / uSun.y * .05;
+  alb = deckDecals(p, alb, shOff);
+  float sh = shade(p, .035);
+  vec3 lit = uSunCol * uSun.y * (1. - sh) + uAmbD;
+  vec3 col = alb * lit;
+  // light bounced up from the water onto the coping + night glow
+  float nearW = 1. - smoothstep(0., .4, dO);
+  vec2 cp = clamp(p, vec2(-PX + .05, -PZ + .05), vec2(PX - .05, PZ - .05));
+  col += alb * causAt(cp) * nearW * vec3(.12, .26, .28) * uSunCol * uDay * (1. - sh * .6);
+  col += vec3(.04, .32, .38) * nearW * nearW * uLights * .55 * alb;
+  return col;
+}
+
+/* ---------- objects ---------- */
+vec3 litObj(vec3 alb, vec3 n, vec3 p, vec3 rd, float gloss, float fr0){
+  float sh = shade(p.xz - uSun.xz / uSun.y * max(p.y, 0.), .04);
+  float dif = max(dot(n, uSun), 0.);
+  vec3 amb = mix(uAmbD * .7 + vec3(.0, .16, .18) * uDay * .6, uAmbD * 1.3, n.y * .5 + .5);
+  vec3 h = normalize(uSun - rd);
+  float sp = pow(max(dot(n, h), 0.), gloss);
+  vec3 rf = reflect(rd, n);
+  float F = fr0 + (1. - fr0) * pow(1. - max(dot(n, -rd), 0.), 5.);
+  vec3 col = alb * (uSunCol * dif * (1. - sh * .9) + amb);
+  col += uSunCol * sp * (1. - sh) * .35 + sky(rf) * F * .3;
+  col += alb * vec3(.05, .4, .5) * uLights * .35 * (1. - n.y * .5);
+  return col;
+}
+vec3 beachBall(int i, vec3 p, vec3 n, vec3 rd){
+  vec4 br = uBallR[i];
+  float cs = cos(br.x), sn = sin(br.x);
+  vec3 q = vec3(cs * n.x - sn * n.z, n.y, sn * n.x + cs * n.z);
+  float ct = cos(br.y), st = sin(br.y);
+  q = vec3(q.x, ct * q.y - st * q.z, st * q.y + ct * q.z);
+  float ph = atan(q.z, q.x);
+  float pa = (ph / PI + 1.) * 3.;
+  int pi = int(mod(floor(pa) + br.z, 6.));
+  vec3 pc = pi == 0 ? vec3(1., .3, .26) : pi == 2 ? vec3(1., .78, .15) : pi == 4 ? vec3(.06, .6, .95) : vec3(.99, .98, .95);
+  float fr = fract(pa);
+  pc *= .78 + .22 * smoothstep(0., .04, fr) * smoothstep(1., .96, fr);
+  float cap = smoothstep(.84, .88, abs(q.y));
+  pc = mix(pc, vec3(.99, .98, .95), cap);
+  pc = mix(pc, vec3(1., .3, .26), smoothstep(.972, .976, abs(q.y)));
+  return litObj(pc, n, p, rd, 70., .05);
+}
+vec4 objects(vec3 ro, vec3 rd, float fp, float tLim){
+  vec4 best = vec4(0.); float tBest = tLim;
+  for (int i = 0; i < 6; i++) {
+    vec4 b = uBall[i]; if (b.w < .02) continue;
+    vec3 oc = b.xyz - ro; float tc = dot(oc, rd); if (tc < 0.) continue;
+    float dc = length(oc - rd * tc), R = b.w;
+    float cov = clamp((R - dc) / (fp * tc) + .5, 0., 1.);
+    if (cov <= 0.) continue;
+    float t = tc - sqrt(max(R * R - dc * dc, 0.));
+    vec3 p = ro + rd * t;
+    vec3 n = dc < R ? normalize(p - b.xyz) : normalize(ro + rd * tc - b.xyz);
+    cov *= smoothstep(-.012, .02, p.y);
+    if (cov < .01 || t >= tBest) continue;
+    tBest = t; best = vec4(beachBall(i, p, n, rd), cov);
+  }
+  { // ring
+    vec3 rc = vec3(uRing.x, .15 + uRing.w, uRing.y);
+    vec3 ax = normalize(vec3(uRingT.x, 1., uRingT.y));
+    vec3 oc = rc - ro; float tc = dot(oc, rd);
+    float dc = length(oc - rd * tc);
+    if (tc > 0. && dc < 1.05 + fp * tc * 2.) {
+      float t = max(tc - 1.05, 0.), tEnd = tc + 1.05, minSd = 1e5, tMin = t; bool hit = false;
+      for (int k = 0; k < 44; k++) {
+        vec3 pw = ro + rd * t;
+        float sd = max(length(vec2(length((pw - rc) - ax * dot(pw - rc, ax)) - RING_R, dot(pw - rc, ax))) - RING_r, -pw.y);
+        if (sd < minSd) { minSd = sd; tMin = t; }
+        if (sd < .002) { hit = true; tMin = t; break; }
+        t += max(sd * .85, .004);
+        if (t > tEnd) break;
+      }
+      float cov = hit ? 1. : clamp(.5 - minSd / (fp * tMin), 0., 1.);
+      if (cov > .01 && tMin < tBest) {
+        vec3 p = ro + rd * tMin; vec3 d = p - rc;
+        // normal by gradient
+        vec2 e = vec2(.004, 0.);
+        float h0 = max(length(vec2(length(d - ax * dot(d, ax)) - RING_R, dot(d, ax))) - RING_r, -p.y);
+        vec3 gd;
+        { vec3 dx = d + e.xyy; gd.x = max(length(vec2(length(dx - ax * dot(dx, ax)) - RING_R, dot(dx, ax))) - RING_r, -p.y) - h0; }
+        { vec3 dy = d + e.yxy; gd.y = max(length(vec2(length(dy - ax * dot(dy, ax)) - RING_R, dot(dy, ax))) - RING_r, -p.y - e.x) - h0; }
+        { vec3 dz = d + e.yyx; gd.z = max(length(vec2(length(dz - ax * dot(dz, ax)) - RING_R, dot(dz, ax))) - RING_r, -p.y) - h0; }
+        vec3 n = normalize(gd);
+        vec3 bx = normalize(cross(ax, vec3(0., 0., 1.))), bz = cross(ax, bx);
+        vec3 pr = d - ax * dot(d, ax);
+        float phi = atan(dot(pr, bz), dot(pr, bx)) + uRing.z;
+        float seg = mod(floor(phi / (2. * PI) * 12.), 2.);
+        vec3 alb = seg < .5 ? vec3(1., .26, .22) : vec3(.97, .96, .93);
+        alb *= .88 + .12 * smoothstep(.0, .12, abs(fract(phi / (2. * PI) * 12.) - .5));
+        best = vec4(litObj(alb, n, p, rd, 90., .06), cov);
+        tBest = tMin;
+      }
+    }
+  }
+  // ladder (above water)
+  for (int i = 0; i < 6; i++) {
+    float x = i < 3 ? XR0 : XR1; int k = i % 3;
+    vec3 a = k == 0 ? vec3(x, 0., ZI) : k == 1 ? vec3(x, .95, ZI) : vec3(x, .95, ZO);
+    vec3 b = k == 0 ? vec3(x, .95, ZI) : k == 1 ? vec3(x, .95, ZO) : vec3(x, DECK, ZO);
+    float tt; vec3 n;
+    float dl = raySeg(ro, rd, a, b, tt, n);
+    float cov = clamp((.04 - dl) / (fp * tt) + .5, 0., 1.) * step(0., ro.y + rd.y * tt);
+    if (cov > .02 && tt < tBest + .05) { best = vec4(mix(best.rgb, chrome(n, rd), cov), max(best.a, cov)); if (best.a < cov + .01) tBest = tt; }
+  }
+  return best;
+}
+
+void main(){
+  vec2 ndc = gl_FragCoord.xy / uRes * 2. - 1.;
+  vec3 rd = normalize(uFwd + uRight * ndc.x * uTan.x + uUp * ndc.y * uTan.y);
+  vec3 ro = uCam;
+  float fp = 2. * uTan.y / uRes.y;
+  vec3 col; float tS;
+  float tD = (DECK - ro.y) / rd.y; vec3 pd = ro + rd * tD;
+  if (abs(pd.x) > PX || abs(pd.z) > PZ) { col = shadeDeck(pd.xz, rd); tS = tD; }
+  else {
+    float tW = -ro.y / rd.y; vec3 pw = ro + rd * tW;
+    if (abs(pw.x) < PX && abs(pw.z) < PZ) { col = shadeWater(pw, rd, fp); tS = tW; }
+    else { col = vec3(.1, .5, .58) * (.12 + .3 * uDay + uLights * .1); tS = tD; }
+  }
+  vec4 o = objects(ro, rd, fp, tS + 1.);
+  col = mix(col, o.rgb, o.a);
+  // spray
+  for (int i = 0; i < 40; i++) {
+    if (i >= uSprayN) break;
+    vec4 s = uSpray[i];
+    vec2 d = (ndc - s.xy) * vec2(uRes.x / uRes.y, 1.);
+    float r = s.z;
+    float a = smoothstep(r, r * .35, length(d)) * s.w;
+    col = mix(col, vec3(.92, .98, 1.) * (.8 + 1.2 * uDay), a);
+  }
+  fragColor = vec4(max(col, 0.), 1.);
+}`;
+
+const BRIGHT_FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 vUv; out vec4 o; uniform sampler2D tMap; uniform vec2 uTexel;
+void main(){
+  vec3 c = texture(tMap, vUv + uTexel * vec2(-.5,-.5)).rgb + texture(tMap, vUv + uTexel * vec2(.5,-.5)).rgb
+         + texture(tMap, vUv + uTexel * vec2(-.5,.5)).rgb + texture(tMap, vUv + uTexel * vec2(.5,.5)).rgb;
+  c *= .25;
+  float l = max(max(c.r, c.g), c.b);
+  o = vec4(c * smoothstep(1.2, 3.4, l), 1.);
+}`;
+const BLUR_FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 vUv; out vec4 o; uniform sampler2D tMap; uniform vec2 uDir;
+void main(){
+  vec3 c = texture(tMap, vUv).rgb * .227;
+  c += (texture(tMap, vUv + uDir * 1.38).rgb + texture(tMap, vUv - uDir * 1.38).rgb) * .316;
+  c += (texture(tMap, vUv + uDir * 3.23).rgb + texture(tMap, vUv - uDir * 3.23).rgb) * .070;
+  o = vec4(c, 1.);
+}`;
+const COMP_FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 vUv; out vec4 o; uniform sampler2D tScene, tB1, tB2; uniform float uExp, uBloom, uTime;
+vec3 aces(vec3 x){ return clamp((x * (2.51 * x + .03)) / (x * (2.43 * x + .59) + .14), 0., 1.); }
+void main(){
+  vec3 c = texture(tScene, vUv).rgb;
+  c += (texture(tB1, vUv).rgb * .55 + texture(tB2, vUv).rgb * .75) * uBloom;
+  c = aces(c * uExp);
+  float l = dot(c, vec3(.299, .587, .114));
+  c = mix(vec3(l), c, 1.3);
+  vec2 d = vUv - .5;
+  c *= 1. - .5 * dot(d, d) * 1.1;
+  c = pow(c, vec3(1. / 2.2));
+  c += (fract(sin(dot(gl_FragCoord.xy + uTime, vec2(12.9898, 78.233))) * 43758.5453) - .5) / 255.;
+  o = vec4(c, 1.);
+}`;
+
+/* ---------- GL objects ---------- */
+const SW = small ? 320 : 512, SH = small ? 200 : 320;
+const tri = new Triangle(gl);
+const mkRT = (w, h, full, nearest) => new RenderTarget(gl, {
+  width: Math.max(1, w | 0), height: Math.max(1, h | 0), depth: false,
+  type: full ? gl.FLOAT : gl.HALF_FLOAT, format: gl.RGBA, internalFormat: full ? gl.RGBA32F : gl.RGBA16F,
+  minFilter: nearest ? gl.NEAREST : gl.LINEAR, magFilter: nearest ? gl.NEAREST : gl.LINEAR,
+});
+const pass = (fs, uniforms) => new Mesh(gl, { geometry: tri, frustumCulled: false,
+  program: new Program(gl, { vertex: VS, fragment: fs, uniforms, depthTest: false, depthWrite: false }) });
+const T = (v) => ({ value: v });
+
+let stA = mkRT(SW, SH, true, true), stB = mkRT(SW, SH, true, true);
+const surfRT = mkRT(SW, SH, false, false);
+const CW = small ? 640 : 1024, CH = small ? 400 : 640;
+const causRT = mkRT(CW, CH, false, false);
+const dropArr = new Array(48).fill(0);
+const simM = pass(SIM_FS, { tState: T(null), uRes: T([SW, SH]), uDrops: T(dropArr), uN: T(0), uStep: T(0), uWind: T(8e-7) });
+const surfM = pass(SURF_FS, { tState: T(null), uRes: T([SW, SH]) });
+
+// caustic grid (extends beyond the pool so that obliquely entering light still lands inside)
+const GM = 1.3, GX = small ? 220 : 340, GZ = small ? 140 : 220;
+const gp = new Float32Array((GX + 1) * (GZ + 1) * 2), gi = new Uint32Array(GX * GZ * 6);
+for (let j = 0, k = 0; j <= GZ; j++) for (let i = 0; i <= GX; i++, k += 2) {
+  gp[k] = (i / GX * 2 - 1) * (PX + GM); gp[k + 1] = (j / GZ * 2 - 1) * (PZ + GM);
+}
+for (let j = 0, k = 0; j < GZ; j++) for (let i = 0; i < GX; i++) {
+  const a = j * (GX + 1) + i, b = a + 1, c = a + GX + 1, d = c + 1;
+  gi.set([a, c, b, b, c, d], k); k += 6;
+}
+const causGeo = new Geometry(gl, { position: { size: 2, data: gp }, index: { data: gi } });
+const causProg = new Program(gl, { vertex: CAUS_VS, fragment: CAUS_FS, depthTest: false, depthWrite: false, cullFace: false,
+  transparent: true, blendFunc: { src: gl.ONE, dst: gl.ONE },
+  uniforms: { tSurf: T(surfRT.texture), uSun: T([0, 1, 0]), uEta: T(.75), uChan: T([1, 0, 0]), uGain: T(1) } });
+causProg.setBlendFunc(gl.ONE, gl.ONE);
+const causM = new Mesh(gl, { geometry: causGeo, program: causProg, frustumCulled: false });
+
+const ballArr = new Array(24).fill(0), ballRArr = new Array(24).fill(0), leafArr = new Array(64).fill(0), sprayArr = new Array(160).fill(0);
+const mainU = {
+  uRes: T([1, 1]), uTime: T(0), uCam: T([0, 0, 0]), uRight: T([1, 0, 0]), uUp: T([0, 1, 0]), uFwd: T([0, 0, -1]), uTan: T([1, 1]),
+  tSurf: T(surfRT.texture), tCaus: T(causRT.texture),
+  uSun: T([0, 1, 0]), uSunCol: T([1, 1, 1]), uHor: T([1, 1, 1]), uZen: T([0, 0, 1]), uAmbD: T([.3, .3, .3]), uAmbW: T([.2, .2, .2]), uBody: T([0, .5, .5]),
+  uLights: T(0), uNight: T(0), uDay: T(1),
+  uBall: T(ballArr), uBallR: T(ballRArr), uRing: T([0, 0, 0, 0]), uRingT: T([0, 0, 0, 0]), uLeaf: T(leafArr), uSpray: T(sprayArr), uSprayN: T(0),
+};
+const mainM = pass(MAIN_FS, mainU);
+const brightM = pass(BRIGHT_FS, { tMap: T(null), uTexel: T([0, 0]) });
+const blurM = pass(BLUR_FS, { tMap: T(null), uDir: T([0, 0]) });
+const compM = pass(COMP_FS, { tScene: T(null), tB1: T(null), tB2: T(null), uExp: T(1), uBloom: T(.3), uTime: T(0) });
+
+let sceneRT, b1a, b1b, b2a, b2b, quality = 1, W = 0, H = 0, cw = 1, ch = 1;
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2, Math.sqrt(2.4e6 / (innerWidth * innerHeight))) * quality;
+  renderer.dpr = Math.max(.5, dpr);
+  renderer.setSize(innerWidth, innerHeight);
+  cw = Math.max(2, Math.round(innerWidth * renderer.dpr)); ch = Math.max(2, Math.round(innerHeight * renderer.dpr));
+  sceneRT = mkRT(cw, ch, false, false);
+  b1a = mkRT(cw / 4, ch / 4, false); b1b = mkRT(cw / 4, ch / 4, false);
+  b2a = mkRT(cw / 8, ch / 8, false); b2b = mkRT(cw / 8, ch / 8, false);
+  mainU.uRes.value = [cw, ch];
+}
+resize();
+addEventListener('resize', resize);
+
+/* ---------- camera ---------- */
+const cam = { pos: [0, 0, 0], right: [1, 0, 0], up: [0, 1, 0], fwd: [0, 0, -1], tanV: .36, asp: 1.7 };
+const norm = (v) => { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+function updateCam(t) {
+  const asp = innerWidth / innerHeight;
+  const dist = 10.2, pitch = 57 * Math.PI / 180;
+  const tgt = [Math.sin(t * .11) * .25, -.15, -.2 + Math.cos(t * .09) * .12];
+  const pos = [tgt[0] + Math.sin(t * .07) * .2, tgt[1] + dist * Math.sin(pitch), tgt[2] + dist * Math.cos(pitch)];
+  const fwd = norm([tgt[0] - pos[0], tgt[1] - pos[1], tgt[2] - pos[2]]);
+  const right = norm(cross(fwd, [0, 1, 0]));
+  const up = cross(right, fwd);
+  const tanV = Math.max(Math.tan(20 * Math.PI / 180), 4.75 / (dist * asp));
+  Object.assign(cam, { pos, right, up, fwd, tanV, asp });
+}
+function pick(cx, cy) {
+  const x = cx / innerWidth * 2 - 1, y = 1 - cy / innerHeight * 2;
+  const r = [0, 1, 2].map(i => cam.fwd[i] + cam.right[i] * x * cam.tanV * cam.asp + cam.up[i] * y * cam.tanV);
+  const t = -cam.pos[1] / r[1];
+  return [cam.pos[0] + r[0] * t, cam.pos[2] + r[2] * t];
+}
+
+/* ---------- time of day ---------- */
+const K = [
+  { sun: [-.30, 1.0, -.55], sunCol: [1.1, 1.0, .85], hor: [.80, .91, 1.], zen: [.10, .42, .95], ambD: [.2, .23, .3], ambW: [.07, .12, .16], body: [.0, .36, .46], lights: 0, night: 0, day: 1, exp: .95, bloom: .22 },
+  { sun: [-.55, .42, -.72], sunCol: [1.75, .95, .42], hor: [1., .52, .36], zen: [.32, .2, .58], ambD: [.34, .24, .34], ambW: [.2, .15, .22], body: [.05, .3, .4], lights: .3, night: .2, day: .5, exp: 1.0, bloom: .38 },
+  { sun: [.30, .75, -.55], sunCol: [.08, .12, .26], hor: [.06, .08, .22], zen: [.01, .02, .08], ambD: [.028, .042, .1], ambW: [.012, .02, .05], body: [0, .035, .07], lights: 1, night: 1, day: 0, exp: 1.15, bloom: .45 },
+];
+const NAMES = ['Noon', 'Sunset', 'Night'];
+let todT = 0, todTarget = 0, todIdx = 0;
+const tod = {};
+function lerpK() {
+  const s = Math.floor(todT) % 3, f = todT - Math.floor(todT), e = f * f * (3 - 2 * f);
+  const a = K[s], b = K[(s + 1) % 3];
+  for (const k in a) tod[k] = Array.isArray(a[k]) ? a[k].map((v, i) => v + (b[k][i] - v) * e) : a[k] + (b[k] - a[k]) * e;
+  tod.sun = norm(tod.sun);
+}
+const todBtn = document.getElementById('tod');
+todBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+todBtn.addEventListener('click', () => { todIdx = (todIdx + 1) % 3; todTarget = Math.round(todTarget) + 1; todBtn.textContent = NAMES[todIdx]; });
+
+/* ---------- simulation state ---------- */
+const rnd = (a, b) => a + Math.random() * (b - a);
+const drops = [];
+const ents = [];
+function drop(x, z, r, s) {
+  if (drops.length >= 12) return;
+  drops.push([(x + PX) / (2 * PX) * SW, (z + PZ) / (2 * PZ) * SH, r, s]);
+  const f = Math.abs(s) * 38;
+  for (const e of ents) {
+    const dx = e.x - x, dz = e.z - z, d = Math.hypot(dx, dz);
+    if (d < 2.2) { const k = f / (d + .45) / e.m; e.vx += dx / (d + .05) * k; e.vz += dz / (d + .05) * k; }
+  }
+}
+const ring = { x: .9, z: -.6, vx: 0, vz: 0, r: 1, m: 1.6, spin: 0, ph: 1.2 };
+ents.push(ring);
+const balls = [];
+for (let i = 0; i < 6; i++) balls.push({ x: 0, z: 0, vx: 0, vz: 0, y: 0, vy: 0, r: .38, sc: 0, tsc: 0, state: 'off', age: 0, spin: 0, tilt: 0, col: i, m: .8, bt: 0, hit: 0 });
+Object.assign(balls[0], { x: -1.7, z: 1.0, y: .3, sc: 1, tsc: 1, state: 'float', col: 0 });
+ents.push(balls[0]);
+const leaves = [];
+for (let i = 0; i < 16; i++) {
+  const e = { x: rnd(-3.4, 3.4), z: rnd(-2, 2), vx: 0, vz: 0, r: .14, m: .3, ang: rnd(0, 6.28), w: rnd(-.2, .2), sz: i % 2 ? rnd(.09, .13) : rnd(.17, .24) };
+  leaves.push(e); ents.push(e);
+}
+const spray = [];
+const later = [];
+
+function splashAt(x, z, big) {
+  drop(x, z, big ? 7 : 4.5, big ? .1 : .04);
+  if (big) later.push({ t: .07, f: () => drop(x, z, 12, -.032) });
+  const n = big ? (small ? 14 : 26) : (small ? 5 : 9);
+  for (let i = 0; i < n; i++) {
+    const a = rnd(0, 6.28), s = rnd(.3, big ? 1.5 : .9);
+    spray.push({ x: x + Math.cos(a) * .05, y: .1, z: z + Math.sin(a) * .05, vx: Math.cos(a) * s, vy: rnd(2.2, big ? 5.4 : 3.6), vz: Math.sin(a) * s, life: 1.4, r: rnd(.018, .04) });
+  }
+}
+function dropBall(x, z) {
+  x = Math.max(-PX + .5, Math.min(PX - .5, x)); z = Math.max(-PZ + .5, Math.min(PZ - .5, z));
+  let live = balls.filter((b, i) => i > 0 && b.state !== 'off' && b.tsc > 0);
+  if (live.length >= 4) { live.sort((a, b) => b.age - a.age); const o = live[0]; o.tsc = 0; o.state = 'sink'; const i = balls.indexOf(o); const k = ents.indexOf(o); if (k >= 0) ents.splice(k, 1); }
+  let b = balls.find((q, i) => i > 0 && q.state === 'off');
+  if (!b) b = balls.find((q, i) => i > 0 && q.sc < .05);
+  if (!b) return;
+  Object.assign(b, { x, z, vx: 0, vz: 0, y: 2.4, vy: 0, sc: 1, tsc: 1, state: 'fall', age: 0, spin: rnd(0, 6), tilt: rnd(0, 1), col: Math.floor(rnd(0, 6)), bt: 0, hit: 0 });
+}
+function stepPhysics(dt, t) {
+  for (let i = 0; i < later.length; i++) { later[i].t -= dt; if (later[i].t <= 0) { later[i].f(); later.splice(i--, 1); } }
+  for (const e of ents) {
+    const fx = .05 + .035 * Math.sin(t * .2 + e.z * .6), fz = .015 * Math.cos(t * .17 + e.x * .5) - .01;
+    const k = Math.min(1, dt * .9);
+    e.vx += (fx - e.vx) * k; e.vz += (fz - e.vz) * k;
+    const sp = Math.hypot(e.vx, e.vz); if (sp > 2) { e.vx *= 2 / sp; e.vz *= 2 / sp; }
+    e.x += e.vx * dt; e.z += e.vz * dt;
+    const lx = PX - (e === ring ? .95 : e.r + .05), lz = PZ - (e === ring ? .95 : e.r + .05);
+    if (e.x > lx) { e.x = lx; e.vx = -Math.abs(e.vx) * .5; } if (e.x < -lx) { e.x = -lx; e.vx = Math.abs(e.vx) * .5; }
+    if (e.z > lz) { e.z = lz; e.vz = -Math.abs(e.vz) * .5; } if (e.z < -lz) { e.z = -lz; e.vz = Math.abs(e.vz) * .5; }
+  }
+  // ring/ball separation
+  const big = [ring, ...balls.filter(b => b.state === 'float' || b.state === 'fall')];
+  for (let i = 0; i < big.length; i++) for (let j = i + 1; j < big.length; j++) {
+    const a = big[i], b = big[j], dx = b.x - a.x, dz = b.z - a.z, d = Math.hypot(dx, dz) || .01;
+    const ra = a === ring ? .98 : .4, rb = b === ring ? .98 : .4, o = ra + rb - d;
+    if (o > 0 && a.state !== 'fall' && b.state !== 'fall') { const nx = dx / d, nz = dz / d; a.x -= nx * o * .5; a.z -= nz * o * .5; b.x += nx * o * .5; b.z += nz * o * .5; a.vx -= nx * .15; a.vz -= nz * .15; b.vx += nx * .15; b.vz += nz * .15; }
+  }
+  ring.spin += (ring.vx * .6 - ring.vz * .3 + .05) * dt;
+  ring.ph = t;
+  for (const l of leaves) { l.ang += (l.w + Math.sin(t * .7 + l.x * 2.) * .25 + l.vz * .8) * dt; }
+  for (const b of balls) {
+    if (b.state === 'off') continue;
+    b.age += dt; b.sc += (b.tsc - b.sc) * Math.min(1, dt * (b.tsc > 0 ? 14 : 7));
+    b.spin += (b.vx * 1.4 + .25) * dt; b.tilt += b.vz * .8 * dt;
+    const rest = b.r * .62;
+    if (b.state === 'fall') {
+      b.vy -= 11 * dt; b.y += b.vy * dt;
+      if (b.y <= rest) { b.y = rest; b.vy = 1.7; b.state = 'float'; b.bt = 0; splashAt(b.x, b.z, true); b.hit = 1; ents.push(b); }
+    } else if (b.state === 'float') {
+      b.bt += dt;
+      if (b.vy !== 0 || b.y > rest) { b.vy -= 9 * dt; b.y += b.vy * dt; if (b.y <= rest) { b.y = rest; if (b.vy < -.8) { splashAt(b.x, b.z, false); b.vy = -b.vy * .3; } else b.vy = 0; } }
+    } else if (b.state === 'sink') { b.y -= dt * .4; if (b.sc < .03) { b.state = 'off'; b.sc = 0; } }
+  }
+  for (let i = spray.length - 1; i >= 0; i--) {
+    const p = spray[i]; p.vy -= 9 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; p.life -= dt;
+    if (p.y < 0 || p.life < 0) { if (p.y < 0 && Math.abs(p.x) < PX && Math.abs(p.z) < PZ) drop(p.x, p.z, 1.8, .003); spray.splice(i, 1); }
+  }
+}
+
+/* ---------- input ---------- */
+let lastP = null, down = null;
+canvas.addEventListener('pointermove', (e) => {
+  const [x, z] = pick(e.clientX, e.clientY);
+  if (Math.abs(x) > PX || Math.abs(z) > PZ) { lastP = null; return; }
+  if (lastP) {
+    const d = Math.hypot(x - lastP[0], z - lastP[1]);
+    if (d > .09) { const n = Math.min(4, Math.floor(d / .09)); for (let i = 1; i <= n; i++) drop(lastP[0] + (x - lastP[0]) * i / n, lastP[1] + (z - lastP[1]) * i / n, 2.6, 0.008); lastP = [x, z]; }
+  } else lastP = [x, z];
+});
+canvas.addEventListener('pointerleave', () => { lastP = null; });
+canvas.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', (e) => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) >= 5) { down = null; return; }
+  down = null;
+  const [x, z] = pick(e.clientX, e.clientY);
+  if (Math.abs(x) < PX + .3 && Math.abs(z) < PZ + .3) dropBall(x, z);
+});
+
+/* ---------- frame ---------- */
+let stepCount = 0;
+function simStep(dropsOn) {
+  const u = simM.program.uniforms;
+  u.tState.value = stA.texture;
+  const n = dropsOn ? drops.length : 0;
+  for (let i = 0; i < 48; i++) dropArr[i] = i < n * 4 ? drops[(i / 4) | 0][i & 3] : 0;
+  u.uN.value = n; u.uStep.value = ++stepCount;
+  renderer.render({ scene: simM, target: stB });
+  const t = stA; stA = stB; stB = t;
+}
+function ambient(dt, t) {
+  const n = Math.round(3 * dt * 60);
+  for (let i = 0; i < n; i++) drop(rnd(-PX, PX), rnd(-PZ, PZ), 1.8, rnd(-1, 1) * .0025);
+  if (Math.random() < dt * 1.5) drop(rnd(-PX + .3, PX - .3), rnd(-PZ + .3, PZ - .3), 3, rnd(.012, .024));
+}
+// warm-up so the very first frame is already full of ripples
+for (let f = 0; f < 90; f++) {
+  drops.length = 0; ambient(1 / 60, f / 60);
+  if (f % 8 === 0) drop(rnd(-3, 3), rnd(-1.8, 1.8), 4, .02 * (Math.random() < .5 ? -1 : 1));
+  simStep(true); simStep(false); simStep(false);
+  for (const e of ents) { e.vx = 0; e.vz = 0; }
+}
+drops.length = 0;
+
+let last = performance.now(), t0 = last, fpsAcc = 0, fpsN = 0, lowCount = 0;
+const causCh = [[1, 0, 0, .7514], [0, 1, 0, .7500], [0, 0, 1, .7485]];
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  const t = (now - t0) / 1000;
+  fpsAcc += dt; fpsN++;
+  if (fpsAcc > 2) { const fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; if (fps < 40 && quality > .55) { lowCount++; if (lowCount >= 2) { quality *= .85; lowCount = 0; resize(); } } else lowCount = 0; }
+
+  updateCam(t);
+  if (todT !== todTarget) { const d = todTarget - todT, st = Math.sign(d) * Math.min(Math.abs(d), dt * .6); todT += st; if (todT >= 3 && todTarget >= 3) { todT -= 3; todTarget -= 3; } }
+  lerpK();
+
+  stepPhysics(dt, t);
+  ambient(dt, t);
+  const steps = Math.max(1, Math.min(6, Math.round(dt * 180)));
+  for (let s = 0; s < steps; s++) simStep(s === 0);
+  drops.length = 0;
+
+  surfM.program.uniforms.tState.value = stA.texture;
+  renderer.render({ scene: surfM, target: surfRT });
+
+  causProg.uniforms.uSun.value = tod.sun;
+  const first = true;
+  causCh.forEach((c, i) => {
+    causProg.uniforms.uChan.value = [c[0], c[1], c[2]];
+    causProg.uniforms.uEta.value = c[3];
+    renderer.render({ scene: causM, target: causRT, clear: i === 0 });
+  });
+
+  // uniforms
+  const U = mainU;
+  U.uTime.value = t; U.uCam.value = cam.pos; U.uRight.value = cam.right; U.uUp.value = cam.up; U.uFwd.value = cam.fwd;
+  U.uTan.value = [cam.tanV * cam.asp, cam.tanV];
+  U.uSun.value = tod.sun; U.uSunCol.value = tod.sunCol; U.uHor.value = tod.hor; U.uZen.value = tod.zen;
+  U.uAmbD.value = tod.ambD; U.uAmbW.value = tod.ambW; U.uBody.value = tod.body;
+  U.uLights.value = tod.lights; U.uNight.value = tod.night; U.uDay.value = tod.day;
+  for (let i = 0; i < 6; i++) {
+    const b = balls[i], r = b.r * b.sc;
+    const wob = b.state === 'float' ? .012 * Math.sin(t * 2.1 + i * 1.7 + b.x) + (b.bt < 2.5 ? .03 * Math.exp(-b.bt * 1.6) * Math.sin(b.bt * 9) : 0) : 0;
+    ballArr[i * 4] = b.x; ballArr[i * 4 + 1] = b.y + wob; ballArr[i * 4 + 2] = b.z; ballArr[i * 4 + 3] = b.state === 'off' ? 0 : r;
+    ballRArr[i * 4] = b.spin; ballRArr[i * 4 + 1] = b.tilt; ballRArr[i * 4 + 2] = b.col;
+  }
+  U.uRing.value = [ring.x, ring.z, ring.spin, .012 * Math.sin(t * 1.7)];
+  U.uRingT.value = [.07 * Math.sin(t * 1.3 + 2) + ring.vx * .1, .06 * Math.cos(t * 1.1) + ring.vz * .1, 0, 0];
+  for (let i = 0; i < 16; i++) { const l = leaves[i]; leafArr[i * 4] = l.x; leafArr[i * 4 + 1] = l.z; leafArr[i * 4 + 2] = l.ang; leafArr[i * 4 + 3] = l.sz; }
+  let sn = 0;
+  for (const p of spray) {
+    if (sn >= 40) break;
+    const rx = p.x - cam.pos[0], ry = p.y - cam.pos[1], rz = p.z - cam.pos[2];
+    const zc = rx * cam.fwd[0] + ry * cam.fwd[1] + rz * cam.fwd[2];
+    sprayArr[sn * 4] = (rx * cam.right[0] + ry * cam.right[1] + rz * cam.right[2]) / (zc * cam.tanV * cam.asp);
+    sprayArr[sn * 4 + 1] = (rx * cam.up[0] + ry * cam.up[1] + rz * cam.up[2]) / (zc * cam.tanV);
+    sprayArr[sn * 4 + 2] = p.r / (zc * cam.tanV); sprayArr[sn * 4 + 3] = Math.min(1, p.life * 2) * .95; sn++;
+  }
+  U.uSprayN.value = sn;
+  renderer.render({ scene: mainM, target: sceneRT });
+
+  // bloom
+  brightM.program.uniforms.tMap.value = sceneRT.texture; brightM.program.uniforms.uTexel.value = [2 / cw, 2 / ch];
+  renderer.render({ scene: brightM, target: b1a });
+  const blur = (src, dst, dx, dy) => { blurM.program.uniforms.tMap.value = src.texture; blurM.program.uniforms.uDir.value = [dx, dy]; renderer.render({ scene: blurM, target: dst }); };
+  const q1x = 4 / cw * 1.2, q1y = 4 / ch * 1.2;
+  blur(b1a, b1b, q1x, 0); blur(b1b, b1a, 0, q1y);
+  blur(b1a, b2a, 8 / cw * 1.3, 0); blur(b2a, b2b, 0, 8 / ch * 1.3);
+  blur(b2b, b2a, 8 / cw * 2.2, 0); blur(b2a, b2b, 0, 8 / ch * 2.2);
+  const cu = compM.program.uniforms;
+  cu.tScene.value = sceneRT.texture; cu.tB1.value = b1a.texture; cu.tB2.value = b2b.texture;
+  cu.uExp.value = tod.exp; cu.uBloom.value = tod.bloom; cu.uTime.value = t % 10;
+  renderer.render({ scene: compM, target: null });
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glass Chess — Three Wonders</title>
+<meta name="demo:title" content="Glass Chess">
+<meta name="demo:description" content="A crystal and obsidian chess set plays out a game by itself under studio light.">
+<meta name="demo:tags" content="PBR refraction, Procedural modelling">
+<meta name="demo:engine" content="babylon">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  .ui { position: fixed; pointer-events: none; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .back { top: 18px; left: 22px; pointer-events: auto; color: rgba(255,255,255,.75); text-decoration: none; font-size: 14px; letter-spacing: .06em; }
+  .back:hover { color: #fff; }
+  .title { left: 24px; bottom: 22px; }
+  .title h1 { margin: 0; font-weight: 200; font-size: clamp(22px, 3.4vw, 40px); letter-spacing: .32em; text-transform: uppercase; color: rgba(255,255,255,.9); }
+  .title p { margin: 8px 0 0; font-size: 12px; letter-spacing: .05em; color: rgba(255,255,255,.55); }
+  .info { right: 24px; bottom: 22px; text-align: right; font-size: 12px; letter-spacing: .14em; text-transform: uppercase; }
+  #mv { color: rgba(255,228,180,.9); font-size: 13px; letter-spacing: .24em; min-height: 18px; margin-bottom: 10px; }
+  #theme { pointer-events: auto; cursor: pointer; display: inline-block; padding: 7px 12px; border: 1px solid rgba(255,255,255,.28); border-radius: 16px; color: rgba(255,255,255,.7); background: rgba(0,0,0,.25); user-select: none; -webkit-user-select: none; }
+  #theme:hover { color: #fff; border-color: rgba(255,255,255,.6); }
+  @media (max-width: 700px) { .info { top: 16px; bottom: auto; } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Glass Chess</h1><p>Drag to orbit · click for the next move · double-click to pause · hover a piece for its moves</p></div>
+<div class="ui info"><div id="mv"></div><div id="theme">Theme · Studio</div></div>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@9.39.0/babylon.js"></script>
+<script>
+(() => {
+const B = BABYLON, V3 = B.Vector3, C3 = B.Color3;
+const small = innerWidth < 700;
+const canvas = document.getElementById('c');
+const engine = new B.Engine(canvas, true, { stencil: true, antialias: true }, false);
+engine.setHardwareScalingLevel(1 / Math.min(devicePixelRatio || 1, 2));
+const scene = new B.Scene(engine);
+scene.clearColor = new B.Color4(0.006, 0.005, 0.006, 1);
+scene.skipPointerMovePicking = true;
+const TESS = small ? 40 : 64; // multiple of 8 (queen coronet)
+
+// ---------- camera ----------
+const camera = new B.ArcRotateCamera('cam', -Math.PI / 2 + 0.5, 1.12, small ? 18 : 12.2, new V3(0, 0.55, 0.3), scene);
+camera.lowerRadiusLimit = 6; camera.upperRadiusLimit = 24;
+camera.lowerBetaLimit = 0.25; camera.upperBetaLimit = 1.38;
+camera.wheelDeltaPercentage = 0.01; camera.inertia = 0.9; camera.panningSensibility = 0;
+camera.minZ = 0.1; camera.maxZ = 300; camera.fov = 0.62;
+camera.attachControl(canvas, true);
+camera.useAutoRotationBehavior = true;
+camera.autoRotationBehavior.idleRotationSpeed = 0.06;
+camera.autoRotationBehavior.idleRotationWaitTime = 3000;
+camera.autoRotationBehavior.idleRotationSpinupTime = 1500;
+
+// ---------- noise + procedural textures ----------
+const hash = (x, y) => { let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+const vn = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1); return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v; };
+const fbm = (x, y, o) => { let s = 0, a = 0.5; for (let i = 0; i < o; i++) { s += a * vn(x, y); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; a *= 0.5; } return s; };
+const mix = (a, b, t) => a + (b - a) * t;
+function pixTex(name, W, H, fn, post) {
+  const dt = new B.DynamicTexture(name, { width: W, height: H }, scene, true);
+  const g = dt.getContext(), img = g.createImageData(W, H), d = img.data, o = [0, 0, 0];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { fn(x, y, o); const k = (y * W + x) * 4; d[k] = o[0] * 255; d[k + 1] = o[1] * 255; d[k + 2] = o[2] * 255; d[k + 3] = 255; }
+  g.putImageData(img, 0, 0); if (post) post(g, W, H);
+  dt.update(); dt.anisotropicFilteringLevel = 8; return dt;
+}
+function dynTex(name, W, H, draw) { const t = new B.DynamicTexture(name, { width: W, height: H }, scene, true); draw(t.getContext(), W, H); t.update(); return t; }
+// marble: light (white Calacatta) or dark (Nero) with gold veins
+function marble(u, v, s, o, dark) {
+  const n = fbm(u * 2.2 + s * 7.3, v * 2.2 + s * 3.1, 5), n2 = fbm(u * 5 + s, v * 5 - s, 4), m = fbm(u * 1.3 - s, v * 1.3 + s * 2, 3);
+  const l1 = Math.abs(Math.sin((u * 0.8 + v * 1.5 + s) * 2.6 + n * 8));
+  const vein = (Math.pow(1 - l1, 22) + 0.35 * Math.pow(1 - l1, 5)) * Math.min(1, Math.max(0, m * 2.4 - 0.7));
+  const vein2 = Math.pow(1 - Math.abs(Math.sin((u * 1.7 - v * 0.9 - s) * 4 + n2 * 7)), 40) * Math.min(1, Math.max(0, n2 * 2.6 - 0.9)) * 0.8;
+  const cl = n * 0.45 + n2 * 0.2;
+  if (!dark) { const b = 0.93 - cl * 0.1; o[0] = b - vein * 0.42 - vein2 * 0.12; o[1] = b - vein * 0.43 - vein2 * 0.2; o[2] = b - 0.025 - vein * 0.4 - vein2 * 0.34; }
+  else { const b = 0.02 + cl * 0.03; o[0] = b + vein * 0.62 + vein2 * 0.55; o[1] = b + vein * 0.6 + vein2 * 0.42; o[2] = b + 0.004 + vein * 0.56 + vein2 * 0.2; }
+}
+// wood: a = along grain, w = across
+function wood(a, w, s, o, c1, c2) {
+  const warp = fbm(a * 1.3 + s, w * 5 + s, 4);
+  const ring = w * 9 + warp * 3.4 + s * 5, f = ring - Math.floor(ring);
+  const band = Math.pow(Math.sin(f * Math.PI), 0.7), fine = fbm(a * 2.5 + s, w * 80, 2);
+  const pore = vn(a * 90 + s, w * 420) > 0.78 ? 0.72 : 1;
+  const t = Math.min(1, band * 0.55 + fine * 0.6);
+  for (let k = 0; k < 3; k++) o[k] = mix(c1[k], c2[k], t) * pore;
+}
+const THEMES = [
+  { name: 'Studio', lightSq: (u, v, s, o) => marble(u, v, s, o, false), darkSq: (u, v, s, o, al) => wood(al ? u : v, al ? v : u, s, o, [0.10, 0.045, 0.02], [0.34, 0.17, 0.08]),
+    wood: [[0.09, 0.04, 0.018], [0.30, 0.15, 0.07]], crystal: new C3(0.88, 0.95, 1.0), crystalD: 1.4, obs: new C3(0.16, 0.11, 0.13), obsD: 0.22 },
+  { name: 'Noir', lightSq: (u, v, s, o, al) => wood(al ? u : v, al ? v : u, s, o, [0.56, 0.4, 0.24], [0.82, 0.64, 0.42]), darkSq: (u, v, s, o) => marble(u, v, s, o, true),
+    wood: [[0.06, 0.018, 0.012], [0.22, 0.07, 0.04]], crystal: new C3(1.0, 0.84, 0.6), crystalD: 1.0, obs: new C3(0.03, 0.22, 0.15), obsD: 0.3 },
+];
+const BN = small ? 512 : 1024;
+function boardTex(th) {
+  const sq = BN / 8;
+  return pixTex('board' + th.name, BN, BN, (x, y, o) => {
+    const f = (x / sq) | 0, rTop = (y / sq) | 0, r = 7 - rTop, u = (x % sq) / sq, v = (y % sq) / sq, s = hash(f * 7 + 3, r * 13 + 1) * 10;
+    if ((f + r) % 2 === 0) th.darkSq(u, v, s, o, f % 2 === 0); else th.lightSq(u, v, s, o, r % 2 === 0);
+    const e = Math.min(x % sq, sq - 1 - (x % sq), y % sq, sq - 1 - (y % sq));
+    if (e < 1) { o[0] *= 0.55; o[1] *= 0.55; o[2] *= 0.55; }
+  });
+}
+const FN = small ? 512 : 1024;
+function frameTex(th) {
+  return pixTex('frame' + th.name, FN, FN, (x, y, o) => {
+    const X = (x / FN - 0.5) * 9.6, Y = (0.5 - y / FN) * 9.6, side = Math.abs(X) > Math.abs(Y);
+    wood(side ? Y * 0.25 : X * 0.25, (side ? X : Y) * 0.25, side ? (X > 0 ? 1 : 2) : (Y > 0 ? 3 : 4), o, th.wood[0], th.wood[1]);
+    if (Math.abs(Math.abs(X) - Math.abs(Y)) < 0.012) { o[0] *= 0.5; o[1] *= 0.5; o[2] *= 0.5; }
+  }, (g, W) => {
+    g.fillStyle = 'rgba(232,190,110,0.92)'; g.font = `${Math.round(W * 0.026)}px Georgia, "Times New Roman", serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+    const P = u => (u / 9.6 + 0.5) * W;
+    for (let i = 0; i < 8; i++) {
+      const c = i - 3.5;
+      for (const [x, y, rot, t] of [[P(c), P(4.38), 0, 'abcdefgh'[i]], [P(c), P(-4.38), Math.PI, 'abcdefgh'[i]], [P(-4.38), P(-c), -Math.PI / 2, '' + (i + 1)], [P(4.38), P(-c), Math.PI / 2, '' + (i + 1)]]) {
+        g.save(); g.translate(x, y); g.rotate(rot); g.fillText(t, 0, 0); g.restore();
+      }
+    }
+  });
+}
+
+// ---------- materials ----------
+const FQ = B.Constants.TEXTURE_FILTERING_QUALITY_LOW ?? 8;
+function pbr(name, col, metal, rough) {
+  const m = new B.PBRMaterial(name, scene); m.albedoColor = col; m.metallic = metal; m.roughness = rough;
+  m.realTimeFiltering = true; m.realTimeFilteringQuality = FQ; return m;
+}
+const gold = pbr('gold', new C3(1.0, 0.76, 0.34), 1, 0.16);
+const brass = pbr('brass', new C3(0.92, 0.72, 0.42), 1, 0.26);
+function glass(name) {
+  const m = pbr(name, new C3(1, 1, 1), 0, 0.02);
+  const ss = m.subSurface; ss.isRefractionEnabled = true; ss.refractionIntensity = 1; ss.indexOfRefraction = 1.5;
+  ss.invertRefractionY = true; ss.minimumThickness = 0; ss.maximumThickness = 0.6; ss.isDispersionEnabled = true; ss.dispersion = 0.35;
+  m.environmentIntensity = 1.1; m.directIntensity = 1.2;
+  m.transparencyMode = B.PBRMaterial.PBRMATERIAL_OPAQUE;
+  return m;
+}
+const crystal = glass('crystal'), obsidian = glass('obsidian');
+crystal.subSurface.refractionIntensity = 0.94; crystal.albedoColor = new C3(0.6, 0.66, 0.72);
+obsidian.albedoColor = new C3(0.02, 0.02, 0.022); obsidian.roughness = 0.035;
+
+// ---------- board, frame, table ----------
+let theme = 0;
+const tex = [{ board: boardTex(THEMES[0]), frame: frameTex(THEMES[0]) }];
+const bodyTex = pixTex('bodyWood', 256, 256, (x, y, o) => wood(x / 64, y / 256, 9, o, [0.07, 0.032, 0.015], [0.22, 0.11, 0.05]));
+const mirror = new B.MirrorTexture('mirror', { ratio: small ? 0.35 : 0.6 }, scene, true);
+mirror.mirrorPlane = new B.Plane(0, -1, 0, 0); mirror.adaptiveBlurKernel = small ? 8 : 14; mirror.renderList = [];
+const boardMat = pbr('boardM', new C3(1, 1, 1), 0, 0.12);
+boardMat.albedoTexture = tex[0].board; boardMat.reflectionTexture = mirror; boardMat.indexOfRefraction = 2.1; boardMat.realTimeFiltering = false; boardMat.roughness = 0.17; boardMat.specularIntensity = 0.3;
+const frameMat = pbr('frameM', new C3(1, 1, 1), 0, 0.42); frameMat.albedoTexture = tex[0].frame;
+frameMat.environmentIntensity = 0.5; frameMat.specularIntensity = 0.5; frameMat.clearCoat.isEnabled = true; frameMat.clearCoat.roughness = 0.06; frameMat.clearCoat.intensity = 0.9;
+const bodyMat = pbr('bodyM', new C3(1, 1, 1), 0, 0.45); bodyMat.albedoTexture = bodyTex; bodyMat.environmentIntensity = 0.5; bodyMat.clearCoat.isEnabled = true; bodyMat.clearCoat.roughness = 0.1;
+const tableTex = pixTex('table', 256, 256, (x, y, o) => { const n = fbm(x / 9, y / 9, 4) * 0.6 + vn(x * 1.3, y * 1.3) * 0.4; o[0] = 0.13 + n * 0.06; o[1] = 0.06 + n * 0.03; o[2] = 0.045 + n * 0.02; });
+tableTex.uScale = tableTex.vScale = 22;
+const tableMat = pbr('tableM', new C3(1, 1, 1), 0, 0.62); tableMat.albedoTexture = tableTex; tableMat.environmentIntensity = 0.5;
+
+const statics = [];
+function box(name, w, h, d, x, y, z, mat) { const m = B.MeshBuilder.CreateBox(name, { width: w, height: h, depth: d }, scene); m.position.set(x, y, z); m.material = mat; m.receiveShadows = true; m.isPickable = false; statics.push(m); return m; }
+const play = B.MeshBuilder.CreateGround('play', { width: 8, height: 8 }, scene); play.material = boardMat; play.receiveShadows = true; play.isPickable = false; statics.push(play);
+box('playBody', 8, 0.02, 8, 0, -0.011, 0, bodyMat);
+const ftop = B.MeshBuilder.CreateGround('ftop', { width: 9.6, height: 9.6 }, scene); ftop.position.y = -0.011; ftop.material = frameMat; ftop.receiveShadows = true; ftop.isPickable = false; statics.push(ftop);
+box('frameBody', 9.6, 0.31, 9.6, 0, -0.1665, 0, bodyMat);
+box('plinth', 9.95, 0.08, 9.95, 0, -0.36, 0, bodyMat);
+for (const [o, w, y, h] of [[4.04, 0.08, -0.005, 0.014], [4.7, 0.05, -0.0095, 0.006]]) {
+  box('br', 2 * o + w, h, w, 0, y, o, brass); box('br', 2 * o + w, h, w, 0, y, -o, brass);
+  box('br', w, h, 2 * o - w, o, y, 0, brass); box('br', w, h, 2 * o - w, -o, y, 0, brass);
+}
+for (const [x, z] of [[4.85, 4.85], [-4.85, 4.85], [4.85, -4.85], [-4.85, -4.85]]) { const f = box('foot', 0.5, 0.04, 0.5, x * 0.96, -0.30, z * 0.96, brass); }
+const table = B.MeshBuilder.CreateGround('table', { width: 60, height: 60 }, scene); table.position.y = -0.4; table.material = tableMat; table.receiveShadows = true; table.isPickable = false; statics.push(table);
+
+// ---------- lights & shadows ----------
+const keyDir = new V3(-0.42, -0.82, -0.4).normalize();
+const key = new B.DirectionalLight('key', keyDir, scene);
+key.position = keyDir.scale(-16); key.intensity = 2.3; key.diffuse = new C3(1, 0.9, 0.78); key.specular = new C3(1, 0.92, 0.8);
+key.shadowMinZ = 2; key.shadowMaxZ = 32;
+const rim = new B.DirectionalLight('rim', new V3(0.6, -0.35, 0.72).normalize(), scene);
+rim.intensity = 0.7; rim.diffuse = new C3(0.55, 0.72, 1); rim.specular = new C3(0.6, 0.8, 1);
+const sg = new B.ShadowGenerator(small ? 1024 : 2048, key);
+sg.useContactHardeningShadow = true; sg.contactHardeningLightSizeUVRatio = 0.04; sg.filteringQuality = small ? B.ShadowGenerator.QUALITY_LOW : B.ShadowGenerator.QUALITY_MEDIUM;
+sg.bias = 0.0015; sg.normalBias = 0.01; sg.darkness = 0.3;
+const shadowList = sg.getShadowMap().renderList;
+
+// ---------- procedural studio environment (probe rendered once; also the glass refraction source) ----------
+const panels = [];
+function panel(w, h, pos, col) {
+  const p = B.MeshBuilder.CreatePlane('panel', { width: w, height: h, sideOrientation: B.Mesh.DOUBLESIDE }, scene);
+  const mt = new B.StandardMaterial('pm', scene); mt.disableLighting = true; mt.emissiveColor = col; p.material = mt;
+  p.position = pos; p.lookAt(new V3(0, 1, 0)); p.isPickable = false; panels.push(p); return p;
+}
+panel(11, 6, new V3(5, 14, 6), new C3(2.6, 2.35, 2.0));
+panel(1.8, 13, new V3(-15, 5, -1), new C3(0.45, 0.8, 1.6));
+panel(1.8, 13, new V3(15, 5, 3), new C3(1.8, 1.05, 0.5));
+panel(9, 2.6, new V3(0, 4, 18), new C3(0.6, 0.25, 0.75));
+panel(6, 4, new V3(-4, 6, -16), new C3(1.0, 0.92, 0.85));
+panel(1.2, 9, new V3(9, 7, -13), new C3(0.9, 1.0, 1.3));
+// ring of tall strip lights at eye level: gives the glass its crisp vertical highlights
+for (let k = 0; k < 10; k++) { const a = k / 10 * Math.PI * 2 + 0.2, w = k % 3 === 0 ? 2.2 : 0.9, c = [new C3(2.2, 2.1, 2.0), new C3(0.7, 1.1, 2.0), new C3(2.0, 1.2, 0.6), new C3(1.6, 0.8, 1.8)][k % 4];
+  panel(w, 9, new V3(Math.cos(a) * 17, 3.5, Math.sin(a) * 17), c.scale(0.8)); }
+const roomTex = dynTex('room', 256, 256, (g, w, h) => { const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, '#2a2830'); gr.addColorStop(0.3, '#6a6470'); gr.addColorStop(0.42, '#c8c0b8'); gr.addColorStop(0.47, '#9a9090'); gr.addColorStop(0.5, '#3a3436'); gr.addColorStop(1, '#3a3436'); g.fillStyle = gr; g.fillRect(0, 0, w, h); });
+const room = B.MeshBuilder.CreateSphere('room', { diameter: 80, segments: 16, sideOrientation: B.Mesh.BACKSIDE }, scene);
+const roomM = new B.StandardMaterial('roomM', scene); roomM.disableLighting = true; roomM.backFaceCulling = false; roomM.emissiveTexture = roomTex; roomM.emissiveColor = new C3(0.3, 0.3, 0.32); room.material = roomM; room.isPickable = false; panels.push(room);
+const probe = new B.ReflectionProbe('probe', small ? 128 : 256, scene, true, true);
+probe.position = new V3(0, 1.4, 0); probe.refreshRate = 1;
+// unlit proxies of the board for the probe (the real board samples the probe, so it cannot render into it)
+function proxy(m, tx, k) { const c = m.clone('px'); const mt = new B.StandardMaterial('pxM', scene); mt.disableLighting = true; mt.backFaceCulling = false; mt.emissiveTexture = tx; mt.emissiveColor = new C3(k, k, k); c.material = mt; c.isPickable = false; panels.push(c); return mt; }
+const pxBoard = proxy(play, tex[0].board, 0.24), pxFrame = proxy(ftop, tex[0].frame, 0.35);
+proxy(statics.find(m => m.name === 'frameBody'), bodyTex, 0.5); proxy(table, tableTex, 1.4);
+panels.forEach(p => { probe.renderList.push(p); p.setEnabled(false); });
+probe.cubeTexture.onBeforeRenderObservable.add(() => panels.forEach(p => p.setEnabled(true)));
+probe.cubeTexture.onAfterRenderObservable.add(() => panels.forEach(p => p.setEnabled(false)));
+// box-projected: glass refracts and reflects the part of the board actually around it
+probe.cubeTexture.boundingBoxSize = new V3(50, 3.6, 50); probe.cubeTexture.boundingBoxPosition = new V3(0, 1.4, 0);
+scene.environmentTexture = probe.cubeTexture; scene.environmentIntensity = 1.0;
+crystal.subSurface.refractionTexture = probe.cubeTexture; obsidian.subSurface.refractionTexture = probe.cubeTexture;
+let envFrames = 0;
+scene.onAfterRenderObservable.add(() => {
+  if (++envFrames === 90) { probe.refreshRate = 1e9; probe.cubeTexture.forceSphericalPolynomialsRecompute?.(); }
+});
+
+// ---------- backdrop & bokeh ----------
+B.Effect.ShadersStore.bgVertexShader = `precision highp float; attribute vec3 position; uniform mat4 worldViewProjection; varying vec3 vD;
+void main(){ vD=position; gl_Position=worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.bgFragmentShader = `precision highp float; varying vec3 vD;
+void main(){ vec3 d=normalize(vD); float hz=exp(-abs(d.y+.02)*4.);
+  vec3 c=vec3(.006,.005,.007)+vec3(.05,.028,.014)*pow(max(dot(d,normalize(vec3(.6,.15,.75))),0.),5.)
+   +vec3(.012,.022,.04)*pow(max(dot(d,normalize(vec3(-.8,.2,-.3))),0.),4.)+vec3(.014,.01,.012)*hz;
+  gl_FragColor=vec4(c,1.); }`;
+const bgMat = new B.ShaderMaterial('bgM', scene, { vertex: 'bg', fragment: 'bg' }, { attributes: ['position'], uniforms: ['worldViewProjection'] });
+bgMat.backFaceCulling = false;
+const bg = B.MeshBuilder.CreateSphere('bg', { diameter: 260, segments: 24 }, scene); bg.material = bgMat; bg.isPickable = false; bg.infiniteDistance = true;
+// studio sweep: a cylindrical backdrop with soft coloured light pools (blurred by the depth of field)
+B.Effect.ShadersStore.wallVertexShader = `precision highp float; attribute vec3 position; uniform mat4 world; uniform mat4 viewProjection; varying vec3 vW;
+void main(){ vec4 w=world*vec4(position,1.); vW=w.xyz; gl_Position=viewProjection*w; }`;
+B.Effect.ShadersStore.wallFragmentShader = `precision highp float; varying vec3 vW;
+void main(){ float a=atan(vW.z,vW.x); float h=vW.y;
+  float warm=pow(max(cos(a-.76),0.),3.)*exp(-pow((h-1.8)/3.,2.));
+  float cool=pow(max(cos(a+2.3),0.),3.)*exp(-pow((h-2.5)/3.,2.));
+  float mag=pow(max(cos(a-2.6),0.),6.)*exp(-pow((h-1.2)/2.2,2.));
+  float floorGlow=exp(-max(h+.4,0.)*1.3);
+  vec3 c=vec3(.007,.006,.008)+vec3(.24,.12,.045)*warm+vec3(.035,.08,.15)*cool+vec3(.11,.03,.11)*mag+vec3(.012,.008,.007)*floorGlow;
+  gl_FragColor=vec4(c,1.); }`;
+const wallMat = new B.ShaderMaterial('wallM', scene, { vertex: 'wall', fragment: 'wall' }, { attributes: ['position'], uniforms: ['world', 'viewProjection'] });
+wallMat.backFaceCulling = false;
+const wall = B.MeshBuilder.CreateCylinder('wall', { diameter: 54, height: 18, tessellation: 96, cap: B.Mesh.NO_CAP }, scene);
+wall.position.y = 8.6; wall.material = wallMat; wall.isPickable = false;
+const bokTex = dynTex('bok', 128, 128, (g, w) => { const gr = g.createRadialGradient(64, 64, 0, 64, 64, 64); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.7, 'rgba(255,255,255,.75)'); gr.addColorStop(0.86, 'rgba(255,255,255,.9)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, w, w); });
+bokTex.hasAlpha = true;
+const BOKC = [new C3(0.9, 0.55, 0.22), new C3(0.25, 0.55, 0.9), new C3(0.75, 0.3, 0.7), new C3(0.95, 0.8, 0.5), new C3(0.2, 0.75, 0.65)];
+for (let i = 0; i < (small ? 10 : 22); i++) {
+  const a = hash(i, 5) * Math.PI * 2, R = 21 + hash(i, 6) * 4, s = 1 + hash(i, 7) * 2.4;
+  const p = B.MeshBuilder.CreatePlane('bok', { size: s }, scene); p.position.set(Math.cos(a) * R, 0.3 + hash(i, 8) * 4.5, Math.sin(a) * R);
+  p.billboardMode = B.Mesh.BILLBOARDMODE_ALL; p.isPickable = false;
+  const m = new B.StandardMaterial('bokM', scene); m.disableLighting = true; m.emissiveColor = BOKC[i % 5].scale(0.3 + hash(i, 9) * 0.35);
+  m.opacityTexture = bokTex; m.alphaMode = B.Engine.ALPHA_ADD; m.disableDepthWrite = true; p.material = m;
+}
+
+// ---------- piece geometry ----------
+// profile ops: [r,y] point, 'C' crease (duplicate point), ['a',cx,cy,rx,ry,deg0,deg1,n] arc
+function profile(ops) {
+  const raw = [];
+  for (const o of ops) {
+    if (o === 'C') raw.push('C');
+    else if (o[0] === 'a') { const [, cx, cy, rx, ry, a0, a1, n] = o; for (let i = 0; i <= n; i++) { const a = (a0 + (a1 - a0) * i / n) * Math.PI / 180; raw.push([cx + rx * Math.cos(a), cy + ry * Math.sin(a)]); } }
+    else raw.push(o);
+  }
+  // split at creases and Catmull-Rom smooth each span
+  const spans = [[]]; for (const p of raw) { if (p === 'C') spans.push([spans[spans.length - 1].slice(-1)[0]]); else spans[spans.length - 1].push(p); }
+  const out = [];
+  spans.forEach((S, si) => {
+    const n = S.length, P = k => S[Math.max(0, Math.min(n - 1, k))];
+    for (let k = 0; k < n - 1; k++) for (let s = 0; s < 4; s++) {
+      const t = s / 4, p0 = P(k - 1), p1 = P(k), p2 = P(k + 1), p3 = P(k + 2), q = [0, 0];
+      for (let d = 0; d < 2; d++) q[d] = 0.5 * (2 * p1[d] + (-p0[d] + p2[d]) * t + (2 * p0[d] - 5 * p1[d] + 4 * p2[d] - p3[d]) * t * t + (-p0[d] + 3 * p1[d] - 3 * p2[d] + p3[d]) * t * t * t);
+      q[0] = Math.max(0, q[0]); out.push(q);
+    }
+    out.push(S[n - 1].slice());
+  });
+  return out;
+}
+function lathe(pts, T) {
+  const p = [], idx = [], rings = [];
+  for (const [r, y] of pts) {
+    const ring = [];
+    if (r < 1e-5) { ring.pole = p.length / 3; p.push(0, y, 0); }
+    else for (let j = 0; j < T; j++) { const a = j / T * Math.PI * 2; ring.push(p.length / 3); p.push(r * Math.cos(a), y, r * Math.sin(a)); }
+    rings.push(ring);
+  }
+  for (let s = 0; s < rings.length - 1; s++) {
+    const A = rings[s], Bq = rings[s + 1], pa = pts[s], pb = pts[s + 1];
+    if (Math.abs(pa[0] - pb[0]) < 1e-7 && Math.abs(pa[1] - pb[1]) < 1e-7) continue;
+    if (A.pole !== undefined && Bq.pole !== undefined) continue;
+    for (let j = 0; j < T; j++) {
+      const j1 = (j + 1) % T;
+      if (A.pole !== undefined) idx.push(A.pole, Bq[j], Bq[j1]);
+      else if (Bq.pole !== undefined) idx.push(A[j], Bq.pole, A[j1]);
+      else idx.push(A[j], Bq[j], A[j1], A[j1], Bq[j], Bq[j1]);
+    }
+  }
+  return { p, i: idx };
+}
+function fin(g) { // normals, oriented outward
+  const n = []; B.VertexData.ComputeNormals(g.p, g.i, n);
+  const N = g.p.length / 3; let cx = 0, cy = 0, cz = 0, s = 0;
+  for (let k = 0; k < N; k++) { cx += g.p[3 * k]; cy += g.p[3 * k + 1]; cz += g.p[3 * k + 2]; } cx /= N; cy /= N; cz /= N;
+  for (let k = 0; k < N; k++) s += n[3 * k] * (g.p[3 * k] - cx) + n[3 * k + 1] * (g.p[3 * k + 1] - cy) + n[3 * k + 2] * (g.p[3 * k + 2] - cz);
+  if (s < 0) { for (let k = 0; k < g.i.length; k += 3) { const t = g.i[k + 1]; g.i[k + 1] = g.i[k + 2]; g.i[k + 2] = t; } for (let k = 0; k < n.length; k++) n[k] = -n[k]; }
+  g.n = n; return g;
+}
+const vd2g = (vd, x = 0, y = 0, z = 0) => { const p = Array.from(vd.positions); for (let k = 0; k < p.length; k += 3) { p[k] += x; p[k + 1] += y; p[k + 2] += z; } return { p, n: Array.from(vd.normals), i: Array.from(vd.indices) }; };
+function merge(parts) { const p = [], n = [], i = []; for (const g of parts) { const o = p.length / 3; for (const v of g.p) p.push(v); for (const v of g.n) n.push(v); for (const k of g.i) i.push(k + o); } return { p, n, i }; }
+function sector(ri, ro, y0, y1, a0, a1, m) {
+  const p = [], i = [], P = (r, a, y) => [r * Math.cos(a), y, r * Math.sin(a)];
+  const quad = (A, Bv, Cv, D) => { const o = p.length / 3; p.push(...A, ...Bv, ...Cv, ...D); i.push(o, o + 1, o + 2, o, o + 2, o + 3); };
+  for (let j = 0; j < m; j++) {
+    const b0 = a0 + (a1 - a0) * j / m, b1 = a0 + (a1 - a0) * (j + 1) / m;
+    quad(P(ro, b0, y0), P(ro, b1, y0), P(ro, b1, y1), P(ro, b0, y1));
+    quad(P(ri, b0, y0), P(ri, b0, y1), P(ri, b1, y1), P(ri, b1, y0));
+    quad(P(ro, b0, y1), P(ro, b1, y1), P(ri, b1, y1), P(ri, b0, y1));
+  }
+  quad(P(ri, a0, y0), P(ro, a0, y0), P(ro, a0, y1), P(ri, a0, y1));
+  quad(P(ri, a1, y0), P(ri, a1, y1), P(ro, a1, y1), P(ro, a1, y0));
+  const g = fin({ p, i });
+  // smooth the curved walls: radial normals on outer/inner faces
+  for (let k = 0; k < g.p.length / 3; k++) { const x = g.p[3 * k], z = g.p[3 * k + 2], r = Math.hypot(x, z), ny = g.n[3 * k + 1];
+    if (Math.abs(ny) < 0.5 && Math.abs(Math.abs(r - ro) < 1e-4 || Math.abs(r - ri) < 1e-4)) { const sgn = g.n[3 * k] * x + g.n[3 * k + 2] * z > 0 ? 1 : -1; const tang = Math.abs(g.n[3 * k] * -z + g.n[3 * k + 2] * x) / r; if (tang < 0.5) { g.n[3 * k] = sgn * x / r; g.n[3 * k + 2] = sgn * z / r; } } }
+  return g;
+}
+function earclip(P) { // P ccw [[x,y]]
+  const idx = P.map((_, k) => k), out = []; let guard = 0;
+  const cross = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  while (idx.length > 3 && guard++ < 20000) {
+    let cut = false;
+    for (let k = 0; k < idx.length; k++) {
+      const ia = idx[(k + idx.length - 1) % idx.length], ib = idx[k], ic = idx[(k + 1) % idx.length], a = P[ia], b = P[ib], c = P[ic];
+      if (cross(a, b, c) <= 1e-9) continue;
+      let inside = false;
+      for (const j of idx) { if (j === ia || j === ib || j === ic) continue; const q = P[j]; if (cross(a, b, q) >= 0 && cross(b, c, q) >= 0 && cross(c, a, q) >= 0) { inside = true; break; } }
+      if (inside) continue;
+      out.push(ia, ib, ic); idx.splice(k, 1); cut = true; break;
+    }
+    if (!cut) break;
+  }
+  for (let k = 1; k < idx.length - 1; k++) out.push(idx[0], idx[k], idx[k + 1]);
+  return out;
+}
+function knightHead() {
+  let S = [[-0.22, 0.2], [-0.255, 0.32], [-0.27, 0.45], [-0.265, 0.58], [-0.245, 0.7], [-0.21, 0.82], [-0.16, 0.93], [-0.11, 1.01], [-0.075, 1.06], [-0.068, 1.115], [-0.045, 1.175], [-0.02, 1.15],
+    [-0.005, 1.1], [0.05, 1.08], [0.12, 1.05], [0.2, 0.995], [0.28, 0.925], [0.35, 0.855], [0.4, 0.79], [0.418, 0.74], [0.412, 0.69], [0.392, 0.656], [0.358, 0.648], [0.332, 0.628],
+    [0.342, 0.602], [0.31, 0.575], [0.24, 0.565], [0.16, 0.578], [0.09, 0.61], [0.05, 0.66], [0.03, 0.71], [0.0, 0.705], [-0.03, 0.64], [-0.022, 0.55], [0.03, 0.45], [0.09, 0.36], [0.14, 0.27], [0.15, 0.2]];
+  for (let it = 0; it < 2; it++) { const Q = []; for (let j = 0; j < S.length; j++) { const a = S[j], b = S[(j + 1) % S.length]; Q.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25], [a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]); } S = Q; }
+  let area = 0; for (let j = 0; j < S.length; j++) { const a = S[j], b = S[(j + 1) % S.length]; area += a[0] * b[1] - b[0] * a[1]; }
+  if (area < 0) S.reverse();
+  const n = S.length, NR = S.map((_, j) => { const a = S[(j + n - 1) % n], b = S[(j + 1) % n]; let nx = b[1] - a[1], ny = -(b[0] - a[0]); const l = Math.hypot(nx, ny) || 1; return [nx / l, ny / l]; });
+  const W = (x, y) => { let w = 0.135 - Math.max(0, y - 0.35) * 0.03; if (y > 0.58) { const k = Math.min(1, Math.max(0, (x + 0.02) / 0.39)); w = Math.min(w, 0.125 - 0.05 * k); }
+    if (y > 1.0) w = Math.min(w, 0.122 - (y - 1.0) * 0.33); return Math.max(w, 0.056); };
+  const r = 0.03, layers = [];
+  for (const t of [90, 62, 32, 0]) layers.push([r * (1 - Math.cos(t * Math.PI / 180)), -1, Math.sin(t * Math.PI / 180)]);
+  for (const t of [0, 32, 62, 90]) layers.push([r * (1 - Math.cos(t * Math.PI / 180)), 1, Math.sin(t * Math.PI / 180)]);
+  const p = [], i = [];
+  for (const [ins, sd, st] of layers) for (let j = 0; j < n; j++) { const x = S[j][0] - NR[j][0] * ins, y = S[j][1] - NR[j][1] * ins, w = W(S[j][0], S[j][1]); p.push(x, y, sd * ((w - r) + r * st)); }
+  for (let L = 0; L < layers.length - 1; L++) for (let j = 0; j < n; j++) { const j1 = (j + 1) % n, a = L * n + j, b = L * n + j1, c = (L + 1) * n + j, d = (L + 1) * n + j1; i.push(a, c, b, b, c, d); }
+  const ins = S.map((s, j) => [s[0] - NR[j][0] * r, s[1] - NR[j][1] * r]), tri = earclip(ins), last = (layers.length - 1) * n;
+  for (let k = 0; k < tri.length; k += 3) { i.push(tri[k], tri[k + 2], tri[k + 1]); i.push(last + tri[k], last + tri[k + 1], last + tri[k + 2]); }
+  // eyes: shallow dimples
+  for (let k = 0; k < p.length / 3; k++) { const x = p[3 * k], y = p[3 * k + 1], d = Math.hypot(x - 0.075, y - 0.93); if (d < 0.035) p[3 * k + 2] *= 1 - 0.18 * (1 - d / 0.035); }
+  return fin({ p, i });
+}
+const base = R => [[0, 0], [R, 0], 'C', [R, 0.03], 'C', ['a', R - 0.04, 0.072, 0.045, 0.042, -70, 90, 8], 'C', [R * 0.84, 0.114], [R * 0.79, 0.13], [R * 0.755, 0.155], [R * 0.74, 0.18], ['a', R * 0.72, 0.205, 0.03, 0.025, -90, 90, 6]];
+const L = (ops, deform) => { const g = lathe(profile(ops), TESS); if (deform) deform(g.p); return fin(g); };
+const sph = (d, x, y, z) => vd2g(B.CreateSphereVertexData({ diameter: d, segments: 10 }), x, y, z);
+const tor = (rad, th, y) => vd2g(B.CreateTorusVertexData({ diameter: rad * 2, thickness: th, tessellation: TESS }), 0, y, 0);
+const GEO = {}, TRIM = {};
+GEO.p = [L([...base(0.29), [0.17, 0.25], [0.145, 0.3], [0.122, 0.38], [0.108, 0.46], [0.103, 0.505], 'C', ['a', 0.17, 0.525, 0.018, 0.02, -90, 90, 5], 'C', [0.095, 0.545], [0.082, 0.57], ['a', 0, 0.69, 0.135, 0.135, -52, 90, 14]])];
+TRIM.p = [tor(0.29 * 0.72 + 0.012, 0.03, 0.205), tor(0.172, 0.036, 0.525)];
+GEO.r = [L([...base(0.33), [0.235, 0.26], [0.215, 0.33], [0.205, 0.45], [0.207, 0.56], [0.218, 0.615], 'C', ['a', 0.255, 0.64, 0.018, 0.025, -90, 90, 5], 'C', [0.228, 0.665], [0.24, 0.71], [0.262, 0.75], [0.279, 0.775], 'C', [0.279, 0.87], 'C', [0.195, 0.87], 'C', [0.195, 0.8], 'C', [0, 0.8]])];
+for (let k = 0; k < 6; k++) { const a = k / 6 * Math.PI * 2; GEO.r.push(sector(0.195, 0.279, 0.869, 0.975, a, a + 0.62, 8)); }
+TRIM.r = [tor(0.33 * 0.72 + 0.012, 0.03, 0.205), tor(0.257, 0.05, 0.64)];
+GEO.b = [L([...base(0.32), [0.22, 0.26], [0.18, 0.32], [0.148, 0.42], [0.124, 0.54], [0.112, 0.62], 'C', ['a', 0.19, 0.64, 0.016, 0.02, -90, 90, 5], 'C', [0.15, 0.66], ['a', 0.152, 0.68, 0.012, 0.018, -90, 90, 4], 'C', [0.096, 0.698], [0.09, 0.725], [0.115, 0.75], [0.148, 0.795], [0.166, 0.85], [0.168, 0.91], [0.155, 0.97], [0.13, 1.03], [0.095, 1.08], [0.055, 1.12], [0.028, 1.14], 'C', ['a', 0, 1.185, 0.048, 0.048, -55, 90, 10]], P => {
+  const nx = 0.62, ny = 0.78; // mitre cut: V-groove along a tilted plane on one side of the head
+  for (let k = 0; k < P.length; k += 3) { const x = P[k], y = P[k + 1]; if (y < 0.76 || y > 1.16) continue; const d = x * nx + (y - 0.985) * ny, f = Math.max(0, 1 - Math.abs(d) / 0.034);
+    const side = Math.min(1, Math.max(0, (x + 0.05) / 0.09)); const s = 1 - 0.62 * f * side; P[k] *= s; P[k + 2] *= s; }
+})];
+TRIM.b = [tor(0.32 * 0.72 + 0.012, 0.03, 0.205), tor(0.19, 0.04, 0.64)];
+const ACC = { q: [], k: [] };
+GEO.q = [L([...base(0.35), [0.25, 0.26], [0.205, 0.33], [0.165, 0.45], [0.135, 0.6], [0.118, 0.75], [0.112, 0.83], 'C', ['a', 0.2, 0.85, 0.016, 0.02, -90, 90, 5], 'C', [0.16, 0.87], ['a', 0.165, 0.89, 0.012, 0.018, -90, 90, 4], 'C', [0.098, 0.908], [0.1, 0.95], [0.118, 1.01], [0.15, 1.08], [0.188, 1.145], [0.212, 1.185], [0.218, 1.2], 'C', [0.185, 1.2], 'C', [0.165, 1.212], [0.12, 1.24], [0.06, 1.258], [0, 1.262]], P => {
+  for (let k = 0; k < P.length; k += 3) { const x = P[k], y = P[k + 1], z = P[k + 2], r = Math.hypot(x, z); if (y < 1.15 || r < 0.18) continue;
+    const ramp = Math.min(1, (y - 1.15) / 0.05), a = Math.atan2(z, x); P[k + 1] += 0.075 * Math.pow(0.5 + 0.5 * Math.cos(8 * a), 3) * ramp; }
+})];
+for (let k = 0; k < 8; k++) { const a = k / 8 * Math.PI * 2; ACC.q.push(sph(0.042, 0.208 * Math.cos(a), 1.287, 0.208 * Math.sin(a))); }
+ACC.q.push(L([['a', 0, 1.325, 0.056, 0.056, -90, 90, 12]]));
+TRIM.q = [tor(0.35 * 0.72 + 0.012, 0.03, 0.205), tor(0.2, 0.04, 0.85)];
+GEO.k = [L([...base(0.36), [0.255, 0.26], [0.21, 0.33], [0.168, 0.46], [0.138, 0.62], [0.122, 0.8], [0.116, 0.88], 'C', ['a', 0.21, 0.9, 0.016, 0.02, -90, 90, 5], 'C', [0.17, 0.92], ['a', 0.175, 0.94, 0.012, 0.018, -90, 90, 4], 'C', [0.105, 0.958], [0.108, 1.0], [0.128, 1.08], [0.16, 1.16], [0.19, 1.23], [0.205, 1.28], [0.208, 1.3], 'C', [0.19, 1.31], [0.165, 1.335], [0.12, 1.365], [0.06, 1.385], [0, 1.39]])];
+ACC.k.push(L([[0, 1.37], [0.048, 1.37], 'C', [0.052, 1.4], [0.042, 1.44], 'C', [0, 1.44]]));
+ACC.k.push(vd2g(B.CreateBoxVertexData({ width: 0.07, height: 0.27, depth: 0.07 }), 0, 1.565, 0));
+ACC.k.push(vd2g(B.CreateBoxVertexData({ width: 0.22, height: 0.07, depth: 0.07 }), 0, 1.6, 0));
+TRIM.k = [tor(0.36 * 0.72 + 0.012, 0.03, 0.205), tor(0.21, 0.04, 0.9)];
+GEO.n = [L([...base(0.33), [0.236, 0.255], [0.232, 0.29], 'C', [0, 0.29]]), knightHead()];
+TRIM.n = [tor(0.33 * 0.72 + 0.012, 0.03, 0.205), tor(0.233, 0.026, 0.27)];
+const HGT = { p: 0.83, r: 0.98, b: 1.23, n: 1.2, q: 1.38, k: 1.67 };
+function meshOf(name, g, mat) {
+  const m = new B.Mesh(name, scene), vd = new B.VertexData(); vd.positions = g.p; vd.normals = g.n; vd.indices = g.i; vd.applyToMesh(m);
+  m.material = mat; m.isVisible = false; m.isPickable = false; m.renderingGroupId = 1; return m;
+}
+// glass draws in group 1 (depth kept) so the additive floor quads of group 0 never paint over it
+scene.setRenderingAutoClearDepthStencil(1, false, false, false);
+const TPL = {}, GTPL = {};
+for (const t of 'prnbqk') {
+  TPL[t] = [meshOf('w' + t, merge(GEO[t].concat(ACC[t] || [])), crystal), meshOf('b' + t, merge(GEO[t]), obsidian)];
+  GTPL[t] = meshOf('g' + t, merge(TRIM[t].concat(ACC[t] || [])), gold);
+}
+
+// ---------- caustics + markers (custom shaders) ----------
+B.Effect.ShadersStore.qVertexShader = `precision highp float; attribute vec3 position; attribute vec2 uv; uniform mat4 world; uniform mat4 viewProjection; varying vec2 vUV; varying vec2 vSeed;
+void main(){ vUV=uv; vSeed=world[3].xz; gl_Position=viewProjection*world*vec4(position,1.); }`;
+B.Effect.ShadersStore.causFragmentShader = `precision highp float; varying vec2 vUV; varying vec2 vSeed; uniform float time; uniform vec3 tint; uniform float amp;
+void main(){ vec2 p=vUV*2.-1.; float r=length(p); float mask=smoothstep(1.,.3,r);
+  vec2 q=p*vec2(2.,3.)+vSeed*.7; float t=time*.3; vec2 i=q; float c=1.;
+  for(int n=0;n<4;n++){ float tt=t*(1.-(3.5/float(n+1))); i=q+vec2(cos(tt-i.x)+sin(tt+i.y),sin(tt-i.y)+cos(tt+i.x)); c+=1./length(vec2(q.x/(sin(i.x+tt)/.006),q.y/(cos(i.y+tt)/.006))); }
+  c/=4.; c=1.17-pow(c,1.4); float caus=pow(abs(c),8.);
+  float core=exp(-pow(p.x*6.,2.)-pow((p.y+.15)*3.,2.));
+  vec3 spec=.55+.45*cos(6.2832*(r*1.4+vec3(0.,.33,.67)));
+  float ring=exp(-pow((r-.62)*5.,2.));
+  vec3 col=(tint*.6+spec*.5)*min(caus,1.5)*.6*mask*smoothstep(1.,.2,r)+tint*core*.5+spec*ring*.25*mask;
+  gl_FragColor=vec4(col*amp,1.); }`;
+B.Effect.ShadersStore.mkFragmentShader = `precision highp float; varying vec2 vUV; uniform float time; uniform vec3 col; uniform float kind;
+void main(){ vec2 p=vUV*2.-1.; float r=length(p); float a;
+  if(kind<.5) a=smoothstep(.34,.24,r)+.35*smoothstep(.8,.2,r);
+  else if(kind<1.5) a=exp(-pow((r-.8)*8.,2.))+.18*smoothstep(1.,.5,r);
+  else { vec2 q=abs(p); float m=max(q.x,q.y); a=.18+.8*smoothstep(.8,.98,m)*step(m,1.); }
+  a*=.82+.18*sin(time*4.); gl_FragColor=vec4(col*a,1.); }`;
+const shaderMats = [];
+function qmat(name, frag, uniforms) {
+  const m = new B.ShaderMaterial(name, scene, { vertex: 'q', fragment: frag }, { attributes: ['position', 'uv'], uniforms: ['world', 'viewProjection', 'time', ...uniforms], needAlphaBlending: true });
+  m.alphaMode = B.Engine.ALPHA_ONEONE; m.disableDepthWrite = true; m.backFaceCulling = false; shaderMats.push(m); return m;
+}
+const causMat = [qmat('causW', 'caus', ['tint', 'amp']), qmat('causB', 'caus', ['tint', 'amp'])];
+causMat[0].setColor3('tint', new C3(0.95, 0.97, 1)); causMat[0].setFloat('amp', 0.2);
+causMat[1].setColor3('tint', new C3(1, 0.62, 0.3)); causMat[1].setFloat('amp', 0.07);
+const causTpl = B.MeshBuilder.CreateGround('caus', { width: 1, height: 1 }, scene); causTpl.isVisible = false; causTpl.isPickable = false;
+const shDir = new V3(keyDir.x, 0, keyDir.z).normalize(), shAng = Math.atan2(shDir.x, shDir.z);
+const mkMat = [qmat('mkDot', 'mk', ['col', 'kind']), qmat('mkRing', 'mk', ['col', 'kind']), qmat('mkSq', 'mk', ['col', 'kind'])];
+mkMat[0].setColor3('col', new C3(0.35, 0.85, 1.0)); mkMat[0].setFloat('kind', 0);
+mkMat[1].setColor3('col', new C3(1.0, 0.35, 0.25)); mkMat[1].setFloat('kind', 1);
+mkMat[2].setColor3('col', new C3(0.75, 0.5, 0.18)); mkMat[2].setFloat('kind', 2);
+const markers = [];
+for (let k = 0; k < 30; k++) { const m = B.MeshBuilder.CreateGround('mk', { width: 0.92, height: 0.92 }, scene); m.position.y = 0.004; m.isPickable = false; m.setEnabled(false); markers.push(m); }
+const lastSq = [0, 1].map(() => { const m = B.MeshBuilder.CreateGround('ls', { width: 1, height: 1 }, scene); m.position.y = 0.003; m.material = mkMat[2]; m.isPickable = false; m.setEnabled(false); return m; });
+
+// ---------- shards & sparkle ----------
+const shardG = (() => { const v = [[0, 0.07, 0], [-0.04, -0.035, 0.015], [0.05, -0.03, -0.012], [0.004, -0.02, 0.045]], F = [[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]], p = [], i = [];
+  F.forEach(f => f.forEach(k => { i.push(p.length / 3); p.push(...v[k]); })); return fin({ p, i }); })();
+const sparkTex = dynTex('spark', 64, 64, (g, w) => { const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.25, 'rgba(255,255,255,.5)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, w, w); });
+sparkTex.hasAlpha = true;
+const spark = new B.ParticleSystem('spark', 300, scene);
+spark.particleTexture = sparkTex; spark.emitter = new V3(0, 0.5, 0); spark.minEmitBox = new V3(-0.18, 0, -0.18); spark.maxEmitBox = new V3(0.18, 0.9, 0.18);
+spark.color1 = new B.Color4(1, 0.95, 0.85, 1); spark.color2 = new B.Color4(0.6, 0.85, 1, 1); spark.colorDead = new B.Color4(0, 0, 0, 0);
+spark.minSize = 0.02; spark.maxSize = 0.07; spark.minLifeTime = 0.25; spark.maxLifeTime = 0.8; spark.emitRate = 0; spark.manualEmitCount = 0;
+spark.blendMode = B.ParticleSystem.BLENDMODE_ADD; spark.direction1 = new V3(-1.5, 1, -1.5); spark.direction2 = new V3(1.5, 3, 1.5); spark.gravity = new V3(0, -6, 0);
+spark.minEmitPower = 0.6; spark.maxEmitPower = 1.6; spark.updateSpeed = 0.016; spark.start();
+const shardSets = [];
+function shatter(pc) {
+  const N = small ? 26 : 46, H = HGT[pc.t], pos = pc.mesh.position.clone();
+  const mesh = new B.Mesh('shards', scene); const vd = new B.VertexData(); vd.positions = shardG.p; vd.normals = shardG.n; vd.indices = shardG.i; vd.applyToMesh(mesh);
+  mesh.material = pc.c ? obsidian : crystal; mesh.isPickable = false; mesh.renderingGroupId = 1;
+  const parts = [];
+  for (let k = 0; k < N; k++) {
+    const a = Math.random() * Math.PI * 2, rr = Math.random() * 0.22, sp = 0.8 + Math.random() * 2.2, y = Math.random() * H;
+    parts.push({ p: new V3(pos.x + Math.cos(a) * rr, y, pos.z + Math.sin(a) * rr), v: new V3(Math.cos(a) * sp, 1 + Math.random() * 3, Math.sin(a) * sp),
+      q: B.Quaternion.RotationYawPitchRoll(Math.random() * 6, Math.random() * 6, Math.random() * 6), w: new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).scale(16),
+      s: new V3(0.6 + Math.random(), 0.6 + Math.random() * 1.4, 0.4 + Math.random() * 0.6) });
+  }
+  const buf = new Float32Array(16 * N); mesh.thinInstanceSetBuffer('matrix', buf, 16, false);
+  mirror.renderList.push(mesh);
+  shardSets.push({ mesh, parts, buf, age: 0 });
+  spark.emitter = new V3(pos.x, 0.05, pos.z); spark.color2 = pc.c ? new B.Color4(1, 0.7, 0.35, 1) : new B.Color4(0.6, 0.85, 1, 1); spark.manualEmitCount = small ? 60 : 120;
+  removePiece(pc);
+}
+const tmpM = new B.Matrix(), tmpS = new V3(), dq = new B.Quaternion();
+function updateShards(dt) {
+  for (let s = shardSets.length - 1; s >= 0; s--) {
+    const S = shardSets[s]; S.age += dt; const shrink = Math.max(0, 1 - Math.max(0, S.age - 1.9) / 0.8);
+    S.parts.forEach((P, k) => {
+      P.v.y -= 9.8 * dt; P.p.addInPlace(P.v.scale(dt));
+      const floor = Math.abs(P.p.x) < 4.8 && Math.abs(P.p.z) < 4.8 ? 0.015 : -0.385;
+      if (P.p.y < floor) { P.p.y = floor; P.v.y *= -0.32; P.v.x *= 0.55; P.v.z *= 0.55; P.w.scaleInPlace(0.5); }
+      const wl = P.w.length(); if (wl > 1e-3) { B.Quaternion.RotationAxisToRef(P.w.scale(1 / wl), wl * dt, dq); dq.multiplyToRef(P.q, P.q); }
+      tmpS.copyFrom(P.s).scaleInPlace(shrink); B.Matrix.ComposeToRef(tmpS, P.q, P.p, tmpM); tmpM.copyToArray(S.buf, 16 * k);
+    });
+    S.mesh.thinInstanceBufferUpdated('matrix');
+    if (S.age > 2.75) { mirror.renderList.splice(mirror.renderList.indexOf(S.mesh), 1); S.mesh.dispose(); shardSets.splice(s, 1); }
+  }
+}
+
+// ---------- chess rules ----------
+const VAL = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+const NO = [[1, 2], [2, 1], [2, -1], [1, -2], [-1, -2], [-2, -1], [-2, 1], [-1, 2]], KO = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+const RD = [[1, 0], [-1, 0], [0, 1], [0, -1]], BD = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+const at = (bd, f, r) => (f < 0 || f > 7 || r < 0 || r > 7) ? undefined : bd[r * 8 + f];
+function attacked(bd, sq, by) {
+  const f = sq & 7, r = sq >> 3, pr = r - (by === 0 ? 1 : -1);
+  for (const df of [-1, 1]) { const p = at(bd, f + df, pr); if (p && p.c === by && p.t === 'p') return true; }
+  for (const [a, b] of NO) { const p = at(bd, f + a, r + b); if (p && p.c === by && p.t === 'n') return true; }
+  for (const [a, b] of KO) { const p = at(bd, f + a, r + b); if (p && p.c === by && p.t === 'k') return true; }
+  for (const [D, ts] of [[RD, 'rq'], [BD, 'bq']]) for (const [a, b] of D) {
+    let ff = f + a, rr = r + b;
+    for (;;) { const p = at(bd, ff, rr); if (p === undefined) break; if (p) { if (p.c === by && ts.includes(p.t)) return true; break; } ff += a; rr += b; }
+  }
+  return false;
+}
+function pseudo(bd, side) {
+  const out = [];
+  for (let s = 0; s < 64; s++) {
+    const p = bd[s]; if (!p || p.c !== side) continue; const f = s & 7, r = s >> 3;
+    const add = (ff, rr) => { const q = at(bd, ff, rr); if (q === undefined) return false; if (q === null) { out.push({ from: s, to: rr * 8 + ff }); return true; } if (q.c !== side) out.push({ from: s, to: rr * 8 + ff, cap: q }); return false; };
+    if (p.t === 'p') {
+      const d = side === 0 ? 1 : -1, last = side === 0 ? 7 : 0, r1 = r + d;
+      if (at(bd, f, r1) === null) { out.push({ from: s, to: r1 * 8 + f, promo: r1 === last }); if (r === (side === 0 ? 1 : 6) && at(bd, f, r + 2 * d) === null) out.push({ from: s, to: (r + 2 * d) * 8 + f }); }
+      for (const df of [-1, 1]) { const q = at(bd, f + df, r1); if (q && q.c !== side) out.push({ from: s, to: r1 * 8 + f + df, cap: q, promo: r1 === last }); }
+    } else if (p.t === 'n') NO.forEach(([a, b]) => add(f + a, r + b));
+    else if (p.t === 'k') KO.forEach(([a, b]) => add(f + a, r + b));
+    else for (const [a, b] of (p.t === 'r' ? RD : p.t === 'b' ? BD : RD.concat(BD))) { let ff = f + a, rr = r + b; while (add(ff, rr)) { ff += a; rr += b; } }
+  }
+  return out;
+}
+const applyM = (bd, m) => { const nb = bd.slice(), p = nb[m.from]; nb[m.to] = m.promo ? { t: 'q', c: p.c } : p; nb[m.from] = null; return nb; };
+const kingSq = (bd, side) => bd.findIndex(p => p && p.t === 'k' && p.c === side);
+const legal = (bd, side) => pseudo(bd, side).filter(m => { const nb = applyM(bd, m); return !attacked(nb, kingSq(nb, side), 1 - side); });
+const START = 'rnbqkbnr';
+const initBoard = () => { const bd = Array(64).fill(null); for (let f = 0; f < 8; f++) { bd[f] = { t: START[f], c: 0 }; bd[8 + f] = { t: 'p', c: 0 }; bd[48 + f] = { t: 'p', c: 1 }; bd[56 + f] = { t: START[f], c: 1 }; } return bd; };
+console.assert(legal(initBoard(), 0).length === 20, 'move generator: 20 opening moves expected');
+function choose(bd, side, ply) {
+  const ms = legal(bd, side); if (!ms.length) return null;
+  let tot = 0;
+  const ws = ms.map(m => {
+    const p = bd[m.from]; let w = 1;
+    if (m.cap) w += 4 + 3 * VAL[m.cap.t];
+    if (m.promo) w += 25;
+    const nb = applyM(bd, m);
+    if (attacked(nb, kingSq(nb, 1 - side), side)) { m.check = true; w += 2; if (!legal(nb, 1 - side).length) { m.mate = true; w += 1000; } }
+    if (ply < 8) { if (p.t === 'p' && (m.from & 7) > 1 && (m.from & 7) < 6) w += 2.5; if (p.t === 'n' || p.t === 'b') w += 1.5; if (p.t === 'k' || p.t === 'q') w *= 0.3; }
+    if (p.t === 'k' && !m.cap) w *= 0.5;
+    tot += w; return w;
+  });
+  let x = Math.random() * tot; for (let k = 0; k < ms.length; k++) { x -= ws[k]; if (x <= 0) return ms[k]; } return ms[ms.length - 1];
+}
+const sqName = s => 'abcdefgh'[s & 7] + ((s >> 3) + 1);
+const san = (m, p) => (p.t === 'p' ? (m.cap ? 'abcdefgh'[m.from & 7] + 'x' : '') + sqName(m.to) + (m.promo ? '=Q' : '') : p.t.toUpperCase() + (m.cap ? 'x' : '') + sqName(m.to)) + (m.mate ? '#' : m.check ? '+' : '');
+
+// ---------- pieces in the scene ----------
+const sqPos = s => [(s & 7) - 3.5, (s >> 3) - 3.5];
+let board = [], turn = 0, ply = 0, quiet = 0, over = false, anim = null, nextAt = 0, paused = false, overAt = 0, topple = null;
+function placeMesh(pc) {
+  pc.mesh = TPL[pc.t][pc.c].createInstance('pc'); pc.mesh.metadata = { pc }; pc.mesh.isPickable = true;
+  const [x, z] = sqPos(pc.sq); pc.mesh.position.set(x, 0, z); pc.mesh.rotation.y = pc.rot;
+  shadowList.push(pc.mesh); mirror.renderList.push(pc.mesh);
+  if (pc.c === 1) { pc.gold = GTPL[pc.t].createInstance('gd'); pc.gold.parent = pc.mesh; pc.gold.isPickable = false; shadowList.push(pc.gold); mirror.renderList.push(pc.gold); }
+  if (!pc.caus) { pc.caus = causTpl.clone('cs'); pc.caus.isVisible = true; pc.caus.material = causMat[pc.c]; pc.caus.rotation.y = shAng; }
+  const H = HGT[pc.t]; pc.caus.scaling.set(0.62, 1, 0.5 + H * 0.75); pc.causOff = 0.18 + H * 0.36;
+}
+function dropMesh(pc) {
+  for (const m of [pc.mesh, pc.gold]) { if (!m) continue; for (const L of [shadowList, mirror.renderList]) { const i = L.indexOf(m); if (i >= 0) L.splice(i, 1); } }
+  if (pc.gold) pc.gold.dispose(); pc.mesh.dispose(); pc.gold = null; pc.mesh = null;
+}
+function removePiece(pc) { dropMesh(pc); if (pc.caus) pc.caus.dispose(); pc.caus = null; pc.dead = true; if (hovered === pc) clearHover(); }
+const facing = (dx, dz) => Math.atan2(-dz, dx);
+function newGame(appear) {
+  board.forEach(pc => pc && !pc.dead && removePiece(pc));
+  const bd = initBoard(); let n = 0;
+  board = bd.map((p, s) => {
+    if (!p) return null;
+    const pc = { t: p.t, c: p.c, sq: s, lift: 0, appear: appear ? -(n++ % 16) * 0.035 - (p.c ? 0.3 : 0) : 1 };
+    const fwd = p.c === 0 ? 1 : -1;
+    pc.rot = p.t === 'n' ? facing((s & 7) < 4 ? 1 : -1, fwd * 0.6) : p.t === 'b' ? (p.c ? -1 : 1) * Math.PI / 2 + 0.6 * ((s & 7) < 4 ? 1 : -1) : (hash(s, 3) - 0.5) * 0.6;
+    placeMesh(pc); return pc;
+  });
+  turn = 0; ply = 0; quiet = 0; over = false; topple = null; anim = null; lastSq.forEach(m => m.setEnabled(false));
+  nextAt = performance.now() + (appear ? 2200 : 1100);
+  mvEl.textContent = appear ? 'New game' : '';
+}
+const mvEl = document.getElementById('mv');
+function playMove() {
+  const m = choose(board, turn, ply);
+  if (!m) return;
+  const pc = board[m.from], cap = m.cap ? board[m.to] : null, text = san(m, pc);
+  mvEl.textContent = (turn === 0 ? `${(ply >> 1) + 1}. ` : `${(ply >> 1) + 1}… `) + text;
+  board[m.to] = pc; board[m.from] = null; pc.sq = m.to;
+  const [x0, z0] = sqPos(m.from), [x1, z1] = sqPos(m.to);
+  const r0 = pc.rot, r1 = pc.t === 'n' ? facing(x1 - x0, z1 - z0) : pc.rot;
+  let dr = r1 - r0; dr = Math.atan2(Math.sin(dr), Math.cos(dr));
+  const dist = Math.hypot(x1 - x0, z1 - z0);
+  anim = { pc, cap, m, x0, z0, x1, z1, r0, dr, t: 0, dur: pc.t === 'n' ? 0.95 : 0.55 + Math.min(dist, 7) * 0.07, hop: pc.t === 'n' || !!cap, done: false };
+  [m.from, m.to].forEach((s, k) => { const [x, z] = sqPos(s); lastSq[k].position.x = x; lastSq[k].position.z = z; lastSq[k].setEnabled(true); });
+  quiet = (cap || pc.t === 'p') ? 0 : quiet + 1; ply++; turn = 1 - turn;
+  if (hovered) showMoves(hovered);
+}
+function finishMove() {
+  const { pc, m, x1, z1 } = anim;
+  pc.mesh.position.set(x1, 0, z1); pc.mesh.rotation.set(0, pc.rot = anim.r0 + anim.dr, 0);
+  if (m.promo) { pc.t = 'q'; dropMesh(pc); placeMesh(pc); spark.emitter = new V3(x1, 0.05, z1); spark.manualEmitCount = 120; }
+  anim = null;
+  // game state for side to move
+  const ms = legal(board, turn), live = board.filter(p => p);
+  let end = null;
+  if (!ms.length) end = attacked(board, kingSq(board, turn), 1 - turn) ? (turn ? 'Checkmate · White wins' : 'Checkmate · Black wins') : 'Stalemate';
+  else if (live.length === 2) end = 'Draw · bare kings';
+  else if (quiet >= 100 || ply >= 260) end = 'Draw';
+  if (end) {
+    over = true; overAt = performance.now(); mvEl.textContent = (mvEl.textContent ? mvEl.textContent + '  ·  ' : '') + end;
+    if (end.startsWith('Check')) { const k = board[kingSq(board, turn)]; topple = { pc: k, t: 0, dir: Math.random() < 0.5 ? 1 : -1 }; }
+  } else nextAt = performance.now() + 1300;
+}
+
+// ---------- hover / markers ----------
+let hovered = null;
+function clearHover() { hovered = null; markers.forEach(m => m.setEnabled(false)); }
+function showMoves(pc) {
+  markers.forEach(m => m.setEnabled(false));
+  if (pc.dead || over) return;
+  legal(board, pc.c).filter(m => m.from === pc.sq).slice(0, markers.length).forEach((m, k) => {
+    const [x, z] = sqPos(m.to); const mk = markers[k]; mk.position.x = x; mk.position.z = z; mk.material = m.cap ? mkMat[1] : mkMat[0]; mk.setEnabled(true);
+  });
+}
+function hoverAt(x, y) {
+  const pick = scene.pick(x, y, mm => !!(mm.metadata && mm.metadata.pc));
+  const pc = pick && pick.hit ? pick.pickedMesh.metadata.pc : null;
+  if (pc === hovered) return pc;
+  if (!pc) { clearHover(); return null; }
+  hovered = pc; showMoves(pc); return pc;
+}
+canvas.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' && !down) hoverAt(scene.pointerX, scene.pointerY); });
+let down = null, lastTap = 0;
+canvas.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', e => {
+  const d = down; down = null;
+  if (!d || Math.hypot(e.clientX - d[0], e.clientY - d[1]) >= 5) return;
+  const now = performance.now();
+  if (now - lastTap < 320) { paused = !paused; lastTap = 0; mvEl.textContent = paused ? 'Paused' : 'Playing'; if (!paused) nextAt = now + 400; return; }
+  lastTap = now;
+  if (e.pointerType !== 'mouse') { const r = canvas.getBoundingClientRect(); if (hoverAt(e.clientX - r.left, e.clientY - r.top)) return; }
+  if (over) { newGame(true); return; }
+  if (anim) { anim.t = anim.dur; } else nextAt = now;
+});
+const themeEl = document.getElementById('theme');
+themeEl.addEventListener('click', () => {
+  theme = 1 - theme; const th = THEMES[theme];
+  if (!tex[theme]) tex[theme] = { board: boardTex(th), frame: frameTex(th) };
+  boardMat.albedoTexture = pxBoard.emissiveTexture = tex[theme].board; frameMat.albedoTexture = pxFrame.emissiveTexture = tex[theme].frame;
+  crystal.subSurface.tintColor = th.crystal; crystal.subSurface.tintColorAtDistance = th.crystalD;
+  obsidian.subSurface.tintColor = th.obs; obsidian.subSurface.tintColorAtDistance = th.obsD;
+  causMat[0].setColor3('tint', theme ? new C3(1, 0.8, 0.5) : new C3(0.95, 0.97, 1));
+  causMat[1].setColor3('tint', theme ? new C3(0.3, 1, 0.6) : new C3(1, 0.62, 0.3));
+  themeEl.textContent = 'Theme · ' + th.name;
+  probe.refreshRate = 1; envFrames = 0;
+});
+crystal.subSurface.tintColor = THEMES[0].crystal; crystal.subSurface.tintColorAtDistance = THEMES[0].crystalD;
+obsidian.subSurface.tintColor = THEMES[0].obs; obsidian.subSurface.tintColorAtDistance = THEMES[0].obsD;
+
+// ---------- post ----------
+const pipe = new B.DefaultRenderingPipeline('pipe', true, scene, [camera]);
+pipe.samples = small ? 1 : 4;
+pipe.imageProcessing.toneMappingEnabled = true;
+pipe.imageProcessing.toneMappingType = B.ImageProcessingConfiguration.TONEMAPPING_ACES;
+pipe.imageProcessing.exposure = 1.0; pipe.imageProcessing.contrast = 1.12;
+pipe.imageProcessing.vignetteEnabled = true; pipe.imageProcessing.vignetteWeight = 2.0; pipe.imageProcessing.vignetteColor = new B.Color4(0, 0, 0, 0);
+pipe.bloomEnabled = true; pipe.bloomThreshold = 0.95; pipe.bloomWeight = 0.28; pipe.bloomKernel = 48; pipe.bloomScale = 0.5;
+pipe.depthOfFieldEnabled = true; pipe.depthOfFieldBlurLevel = small ? B.DepthOfFieldEffectBlurLevel.Low : B.DepthOfFieldEffectBlurLevel.Medium;
+pipe.depthOfField.focalLength = 150; pipe.depthOfField.fStop = 2.2;
+pipe.sharpenEnabled = true; pipe.sharpen.edgeAmount = 0.2;
+pipe.fxaaEnabled = small;
+
+// ---------- frame loop ----------
+newGame(false);
+const ease = t => t * t * t * (t * (t * 6 - 15) + 10);
+let time = 0;
+scene.onBeforeRenderObservable.add(() => {
+  const dt = Math.min(engine.getDeltaTime() / 1000, 0.05), now = performance.now(); time += dt;
+  shaderMats.forEach(m => m.setFloat('time', time));
+  if (!anim && !over && !paused && now >= nextAt) playMove();
+  if (anim) {
+    anim.t = Math.min(anim.dur, anim.t + dt);
+    const u = anim.t / anim.dur, e = ease(u), mesh = anim.pc.mesh;
+    mesh.position.x = mix(anim.x0, anim.x1, e); mesh.position.z = mix(anim.z0, anim.z1, e);
+    mesh.position.y = Math.sin(Math.PI * u) * (anim.pc.t === 'n' ? 0.8 : anim.hop ? 0.32 : 0.1);
+    mesh.rotation.y = anim.r0 + anim.dr * e;
+    const lean = Math.sin(Math.PI * u) * 0.14, dx = anim.x1 - anim.x0, dz = anim.z1 - anim.z0, dl = Math.hypot(dx, dz) || 1;
+    mesh.rotation.x = 0; mesh.rotation.z = 0;
+    mesh.rotationQuaternion = null;
+    mesh.rotation.x = dz / dl * lean * Math.cos(mesh.rotation.y) + dx / dl * lean * Math.sin(mesh.rotation.y);
+    mesh.rotation.z = -dx / dl * lean * Math.cos(mesh.rotation.y) + dz / dl * lean * Math.sin(mesh.rotation.y);
+    if (anim.cap && !anim.cap.dead && u > (anim.pc.t === 'n' ? 0.88 : 0.8)) shatter(anim.cap);
+    if (anim.t >= anim.dur) finishMove();
+  }
+  if (topple) {
+    topple.t = Math.min(1, topple.t + dt / 1.1); const k = topple.pc.mesh, e = topple.t * topple.t;
+    k.rotation.z = topple.dir * e * 1.42; k.position.y = 0.05 * Math.sin(e * Math.PI);
+  }
+  if (over && performance.now() - overAt > 5000) newGame(true);
+  for (const pc of board) {
+    if (!pc || pc.dead || !pc.mesh) continue;
+    if (pc.appear < 1) { pc.appear = Math.min(1, pc.appear + dt * 1.6); const a = Math.max(0, pc.appear), s = ease(a); pc.mesh.scaling.setAll(Math.max(0.001, s)); pc.mesh.position.y = (1 - s) * 0.8; }
+    const tl = pc === hovered ? 0.07 : 0; pc.lift += (tl - pc.lift) * Math.min(1, dt * 10);
+    if (!anim || anim.pc !== pc) { if (!topple || topple.pc !== pc) pc.mesh.position.y = (pc.appear < 1 ? pc.mesh.position.y : 0) + pc.lift; }
+    const p = pc.mesh.position, fade = Math.max(0, 1 - p.y * 1.2) * (pc.appear < 1 ? Math.max(0, pc.appear) : 1);
+    pc.caus.position.set(p.x + shDir.x * (pc.causOff + p.y * 0.7), 0.005, p.z + shDir.z * (pc.causOff + p.y * 0.7));
+    pc.caus.visibility = fade; pc.caus.isVisible = fade > 0.02;
+  }
+  updateShards(dt);
+  pipe.depthOfField.focusDistance = V3.Distance(camera.position, camera.target) * 1000;
+});
+engine.runRenderLoop(() => scene.render());
+addEventListener('resize', () => engine.resize());
+})();
+</script>
+</body>
+</html>

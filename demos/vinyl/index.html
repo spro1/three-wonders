@@ -1,0 +1,790 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vinyl — Three Wonders</title>
+<meta name="demo:title" content="Vinyl">
+<meta name="demo:description" content="A turntable spins a record in warm lamplight as the grooves turn sound into rings of colour.">
+<meta name="demo:tags" content="Anisotropic shading, Procedural audio">
+<meta name="demo:engine" content="babylon">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  .ui { position: fixed; pointer-events: none; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .back { top: 18px; left: 22px; pointer-events: auto; color: rgba(255,255,255,.75); text-decoration: none; font-size: 14px; letter-spacing: .06em; }
+  .back:hover { color: #fff; }
+  .title { left: 24px; bottom: 22px; right: 160px; }
+  .title h1 { margin: 0; font-weight: 200; font-size: clamp(22px, 3.4vw, 40px); letter-spacing: .32em; text-transform: uppercase; color: rgba(255,255,255,.9); }
+  .title p { margin: 8px 0 0; font-size: 12px; letter-spacing: .05em; color: rgba(255,255,255,.55); }
+  .snd { right: 22px; bottom: 22px; pointer-events: auto; cursor: pointer; user-select: none; font-size: 11px; letter-spacing: .18em; text-transform: uppercase;
+    color: rgba(255,226,180,.8); border: 1px solid rgba(255,226,180,.35); border-radius: 14px; padding: 6px 12px; background: rgba(0,0,0,.25); }
+  .snd:hover { color: #fff; border-color: rgba(255,226,180,.7); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Vinyl</h1><p>Click to drop / lift the needle · drag the record to scratch · tap the label to change vinyl · drag to orbit</p></div>
+<div class="ui snd" id="snd">♪ sound off</div>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@9.39.0/babylon.js"></script>
+<script>
+(() => {
+const B = BABYLON, V3 = B.Vector3, C3 = B.Color3;
+const small = innerWidth < 700;
+const canvas = document.getElementById('c');
+const engine = new B.Engine(canvas, true, { stencil: true, antialias: true }, false);
+engine.setHardwareScalingLevel(1 / Math.min(devicePixelRatio || 1, 2));
+const scene = new B.Scene(engine);
+scene.clearColor = new B.Color4(0.01, 0.007, 0.006, 1);
+scene.skipPointerMovePicking = true;
+
+// ---------- layout (1 unit ≈ 10 cm, table top at y = 0, camera looks toward +z) ----------
+const PC = new V3(-0.45, 0, -0.05);          // platter centre (xz)
+const PLINTH_TOP = 0.67, REC_Y = 0.956, REC_R = 1.52, LABEL_R = 0.5;
+const PIVOT = new V3(1.62, 1.12, 1.15), ARM_L = 2.45;
+const BPM = 78, STEP = 60 / BPM / 4, OMEGA = 33.333 / 60 * Math.PI * 2;
+
+// ---------- camera ----------
+const CAM_A = -Math.PI / 2 - 0.42;
+const camera = new B.ArcRotateCamera('cam', CAM_A, 1.14, small ? 10.5 : 7.4, new V3(0.75, 1.1, 0.25), scene);
+camera.lowerRadiusLimit = 4.2; camera.upperRadiusLimit = 13;
+camera.lowerBetaLimit = 0.35; camera.upperBetaLimit = 1.38;
+camera.lowerAlphaLimit = -Math.PI / 2 - 1.15; camera.upperAlphaLimit = -Math.PI / 2 + 1.15;
+camera.wheelDeltaPercentage = 0.01; camera.pinchDeltaPercentage = 0.004; camera.inertia = 0.9; camera.panningSensibility = 0;
+camera.minZ = 0.05; camera.maxZ = 120; camera.fov = 0.62;
+camera.attachControl(canvas, true);
+
+// ---------- helpers ----------
+function dynTex(name, w, h, draw) { const t = new B.DynamicTexture(name, { width: w, height: h }, scene, true); draw(t.getContext(), w, h); t.update(); return t; }
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const FQ = B.Constants.TEXTURE_FILTERING_QUALITY_LOW ?? 8;
+function pbr(name, col, metal, rough, o = {}) {
+  const m = new B.PBRMaterial(name, scene);
+  m.albedoColor = col; m.metallic = metal; m.roughness = rough;
+  m.realTimeFiltering = true; m.realTimeFilteringQuality = FQ;
+  if (o.cc) { m.clearCoat.isEnabled = true; m.clearCoat.roughness = o.ccr ?? 0.05; m.clearCoat.intensity = o.cc; }
+  if (o.tex) m.albedoTexture = o.tex;
+  if (o.em) m.emissiveColor = o.em;
+  if (o.aniso) { m.anisotropy.isEnabled = true; m.anisotropy.intensity = o.aniso; }
+  if (o.alpha !== undefined) { m.alpha = o.alpha; m.transparencyMode = B.PBRMaterial.PBRMATERIAL_ALPHABLEND; }
+  return m;
+}
+// thin glass / acrylic: additive fresnel rim plus a sharp reflection of the lamp
+B.Effect.ShadersStore.glassVertexShader = `precision highp float; attribute vec3 position; attribute vec3 normal; uniform mat4 world; uniform mat4 worldViewProjection;
+varying vec3 vN; varying vec3 vW;
+void main(){ vN=(world*vec4(normal,0.)).xyz; vW=(world*vec4(position,1.)).xyz; gl_Position=worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.glassFragmentShader = `precision highp float; varying vec3 vN; varying vec3 vW;
+uniform vec3 camPos, tint, lampPos, lampCol; uniform float base;
+void main(){ vec3 n=normalize(vN); vec3 v=normalize(camPos-vW); if(dot(n,v)<0.) n=-n;
+  float f=1.-max(dot(n,v),0.); vec3 rf=reflect(-v,n); vec3 l=normalize(lampPos-vW);
+  float s=pow(max(dot(rf,l),0.),220.);
+  vec3 c=tint*(pow(f,3.)*.9+base)+lampCol*s;
+  gl_FragColor=vec4(c,1.); }`;
+const glassMats = [];
+B.Effect.ShadersStore.spriteVertexShader = `precision highp float; attribute vec3 position; attribute vec2 uv; uniform mat4 worldViewProjection; varying vec2 vUV;
+void main(){ vUV=uv; gl_Position=worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.spriteFragmentShader = `precision highp float; varying vec2 vUV; uniform sampler2D tex; uniform vec3 col;
+void main(){ vec4 t=texture2D(tex,vUV); gl_FragColor=vec4(col*t.rgb*t.a,1.); }`;
+function spriteMat(name, tex, col) {
+  const m = new B.ShaderMaterial(name, scene, { vertex: 'sprite', fragment: 'sprite' }, { attributes: ['position', 'uv'], uniforms: ['worldViewProjection', 'col'], samplers: ['tex'] });
+  m.backFaceCulling = false; m.alphaMode = B.Engine.ALPHA_ADD; m.disableDepthWrite = true; m.needAlphaBlending = () => true;
+  m.setTexture('tex', tex); m.setColor3('col', col); return m;
+}
+function glassMat(name, tint, base, lampK) {
+  const m = new B.ShaderMaterial(name, scene, { vertex: 'glass', fragment: 'glass' }, { attributes: ['position', 'normal'], uniforms: ['world', 'worldViewProjection', 'camPos', 'tint', 'lampPos', 'lampCol', 'base'] });
+  m.backFaceCulling = false; m.alphaMode = B.Engine.ALPHA_ADD; m.disableDepthWrite = true; m.needAlphaBlending = () => true;
+  m.setColor3('tint', tint); m.setFloat('base', base); m.setColor3('lampCol', new C3(1, 0.75, 0.5).scale(lampK));
+  glassMats.push(m); return m;
+}
+const casters = [], receivers = [];
+function add(mesh, mat, cast = true, recv = true) { mesh.material = mat; mesh.isPickable = false; if (cast) casters.push(mesh); if (recv) receivers.push(mesh); return mesh; }
+const box = (n, w, h, d, x, y, z, mat, cast, recv) => { const m = B.MeshBuilder.CreateBox(n, { width: w, height: h, depth: d }, scene); m.position.set(x, y, z); return add(m, mat, cast, recv); };
+const cyl = (n, dia, h, x, y, z, mat, o = {}) => { const m = B.MeshBuilder.CreateCylinder(n, { diameter: dia, height: h, tessellation: o.t ?? 48, diameterTop: o.top, diameterBottom: o.bot, faceUV: o.faceUV, cap: o.cap }, scene); m.position.set(x, y, z); return add(m, mat, o.cast ?? true, o.recv ?? true); };
+
+// ---------- procedural textures ----------
+function woodDraw(base, dark, light, lines) {
+  return (g, w, h) => {
+    g.fillStyle = base; g.fillRect(0, 0, w, h);
+    for (let i = 0; i < lines; i++) {
+      const y0 = rnd() * h, a1 = 2 + rnd() * 9, f1 = 0.002 + rnd() * 0.006, ph = rnd() * 6.3, a2 = rnd() * 3, f2 = 0.02 + rnd() * 0.03;
+      g.strokeStyle = rnd() < 0.7 ? dark : light; g.globalAlpha = 0.05 + rnd() * 0.22; g.lineWidth = 0.6 + rnd() * rnd() * 5;
+      g.beginPath();
+      for (let x = 0; x <= w; x += 8) { const y = y0 + Math.sin(x * f1 + ph) * a1 + Math.sin(x * f2 + i) * a2; x ? g.lineTo(x, y) : g.moveTo(x, y); }
+      g.stroke();
+    }
+    g.globalAlpha = 1;
+  };
+}
+const walnutTex = dynTex('walnut', 1024, 512, woodDraw('#5b341d', '#21110a', '#8a5a34', 420));
+const tableTex = dynTex('table', 1024, 512, woodDraw('#2a1a12', '#0b0604', '#4a3122', 380));
+tableTex.uScale = 3; tableTex.vScale = 1.4;
+const rimTex = dynTex('rim', 2048, 64, (g, w, h) => {
+  g.fillStyle = '#b9bcc0'; g.fillRect(0, 0, w, h);
+  for (let y = 0; y < h; y++) { g.fillStyle = `rgba(${rnd() < 0.5 ? '255,255,255' : '40,40,45'},${0.05 + rnd() * 0.12})`; g.fillRect(0, y, w, 1); }
+  g.fillStyle = '#15161a';
+  for (let i = 0; i < 180; i++) { g.fillRect(i * w / 180 + 2, 8, w / 360, 10); g.fillRect(i * w / 180 + 2, h - 18, w / 360, 10); }
+});
+const labelTex = dynTex('label', 1024, 1024, (g, w) => {
+  const c = w / 2;
+  const gr = g.createRadialGradient(c * 0.8, c * 0.7, 20, c, c, c);
+  gr.addColorStop(0, '#ffb347'); gr.addColorStop(0.45, '#e2572b'); gr.addColorStop(0.8, '#7a1f3d'); gr.addColorStop(1, '#2b0d26');
+  g.fillStyle = gr; g.fillRect(0, 0, w, w);
+  // original mark: a setting sun over waves
+  g.save(); g.translate(c, c * 0.86);
+  g.fillStyle = '#fff1d6'; g.beginPath(); g.arc(0, 0, 120, Math.PI, 0); g.fill();
+  g.strokeStyle = '#2b0d26'; g.lineWidth = 9;
+  for (let i = 0; i < 4; i++) { g.beginPath(); for (let x = -160; x <= 160; x += 4) { const y = 20 + i * 26 + Math.sin(x * 0.05 + i) * 6; x > -160 ? g.lineTo(x, y) : g.moveTo(x, y); } g.stroke(); }
+  g.restore();
+  g.fillStyle = '#fff1d6'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = '200 78px Helvetica, Arial, sans-serif'; g.fillText('A F T E R G L O W', c, c + 150);
+  g.font = '500 30px Helvetica, Arial, sans-serif'; g.fillText('SIDE A  ·  33⅓', c, c + 222);
+  g.font = '400 26px Helvetica, Arial, sans-serif';
+  const txt = 'LUMEN SOUND WORKS  ·  STEREO  ·  ORIGINAL RECORDING  ·  HAND-CUT LACQUER  ·  ';
+  for (let i = 0; i < txt.length; i++) { const a = i / txt.length * Math.PI * 2; g.save(); g.translate(c + Math.cos(a - Math.PI / 2) * 440, c + Math.sin(a - Math.PI / 2) * 440); g.rotate(a); g.fillText(txt[i], 0, 0); g.restore(); }
+  g.strokeStyle = 'rgba(255,241,214,.6)'; g.lineWidth = 3; g.beginPath(); g.arc(c, c, 405, 0, 7); g.stroke();
+});
+function sleeveTex(i) {
+  return dynTex('sleeve' + i, 512, 512, (g, w) => {
+    const pals = [['#13294b', '#f2a541', '#f25c54', '#f7e7ce'], ['#1b1b1b', '#2ec4b6', '#ff9f1c', '#e71d36'], ['#3d0c45', '#ff6b9a', '#ffd166', '#06d6a0'],
+      ['#0b3d2e', '#e9c46a', '#f4a261', '#e76f51'], ['#f1e9da', '#2e294e', '#d90368', '#ffd400'], ['#101820', '#8338ec', '#3a86ff', '#ffbe0b']][i % 6];
+    g.fillStyle = pals[0]; g.fillRect(0, 0, w, w);
+    for (let k = 0; k < 7; k++) {
+      g.fillStyle = pals[1 + (k % 3)]; g.globalAlpha = 0.85;
+      const t = k % 3, x = rnd() * w, y = rnd() * w, s = 40 + rnd() * 200;
+      g.beginPath();
+      if (t === 0) g.arc(x, y, s / 2, 0, 7); else if (t === 1) g.rect(x - s / 2, y - s / 4, s, s / 2); else { g.moveTo(x, y - s / 2); g.lineTo(x + s / 2, y + s / 2); g.lineTo(x - s / 2, y + s / 2); }
+      g.fill();
+    }
+    g.globalAlpha = 1; g.strokeStyle = pals[3]; g.lineWidth = 6; g.strokeRect(28, 28, w - 56, w - 56);
+  });
+}
+
+// ---------- materials ----------
+const M = {
+  walnut: pbr('walnutM', new C3(1, 1, 1), 0, 0.42, { tex: walnutTex, cc: 0.7, ccr: 0.12 }),
+  table: pbr('tableM', new C3(0.9, 0.9, 0.9), 0, 0.55, { tex: tableTex, cc: 0.25, ccr: 0.3 }),
+  alu: pbr('alu', new C3(0.8, 0.81, 0.83), 1, 0.32),
+  rim: pbr('rimM', new C3(1, 1, 1), 1, 0.22, { tex: rimTex, aniso: 0.8 }),
+  chrome: pbr('chrome', new C3(0.95, 0.95, 0.97), 1, 0.07),
+  black: pbr('blk', new C3(0.012, 0.012, 0.014), 0.2, 0.32, { cc: 0.8 }),
+  satin: pbr('satin', new C3(0.02, 0.018, 0.018), 0.3, 0.6),
+  champagne: pbr('champ', new C3(0.85, 0.72, 0.52), 1, 0.3, { aniso: 0.7 }),
+  red: pbr('cart', new C3(0.65, 0.06, 0.04), 0.6, 0.25, { cc: 1 }),
+  brass: pbr('brass', new C3(0.95, 0.72, 0.38), 1, 0.2),
+  acrylic: glassMat('acryl', new C3(0.16, 0.13, 0.11), 0.012, 1.2),
+  glass: glassMat('glass', new C3(0.5, 0.3, 0.16), 0.01, 1.5),
+  bakelite: pbr('bake', new C3(0.04, 0.025, 0.02), 0, 0.35, { cc: 0.6 }),
+  plate: pbr('plate', new C3(0.25, 0.25, 0.27), 0.8, 0.5),
+  wall: pbr('wallM', new C3(0.16, 0.11, 0.085), 0, 0.9),
+  felt: pbr('felt', new C3(0.03, 0.028, 0.03), 0, 0.95),
+};
+
+// ---------- room: table, wall, shelf ----------
+box('table', 34, 0.5, 16, 0, -0.25, 1.5, M.table, false, true);
+box('wall', 40, 16, 0.3, 0, 6, 6.5, M.wall, false, true);
+const shelfY = [1.7, 3.7];
+const shelfWood = pbr('shelf', new C3(0.75, 0.75, 0.75), 0, 0.55, { tex: walnutTex });
+for (const y of shelfY) box('shelf', 16, 0.1, 1.4, -1, y, 5.6, shelfWood, false, true);
+{ // record spines on the shelves, merged per colour
+  const cols = ['#7a2331', '#d9822b', '#1f4e5f', '#e8d8b0', '#30343f', '#8c5e9c', '#2a7f62', '#c94f3d', '#111111'];
+  const groups = cols.map(() => []);
+  for (const y of shelfY) {
+    let x = -8.6;
+    while (x < 6.6) {
+      const t = 0.05 + rnd() * 0.06, hgt = 1.45 + rnd() * 0.12, ci = Math.floor(rnd() * cols.length);
+      if (rnd() < 0.04) { x += 0.6; continue; }
+      const m = B.MeshBuilder.CreateBox('sp', { width: t, height: hgt, depth: 1.25 }, scene);
+      m.position.set(x, y + 0.05 + hgt / 2, 5.6); m.rotation.z = (rnd() - 0.5) * 0.03; groups[ci].push(m); x += t + 0.006;
+    }
+  }
+  groups.forEach((g, i) => { if (!g.length) return; const mm = B.Mesh.MergeMeshes(g, true, true); add(mm, pbr('spine' + i, C3.FromHexString(cols[i]).toLinearSpace(), 0, 0.6), false, true); });
+}
+// little warm string lights on the wall, they bloom into soft bokeh behind the deck
+const bokehTex = dynTex('bokeh', 128, 128, (g) => { const gr = g.createRadialGradient(64, 64, 0, 64, 64, 62);
+  gr.addColorStop(0, 'rgba(255,255,255,.55)'); gr.addColorStop(0.8, 'rgba(255,255,255,.7)'); gr.addColorStop(0.92, 'rgba(255,255,255,.95)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.beginPath(); g.arc(64, 64, 62, 0, 7); g.fill(); });
+bokehTex.hasAlpha = true;
+const bokehCols = [new C3(3, 1.3, 0.4), new C3(2.6, 0.75, 0.3), new C3(3, 1.3, 0.4), new C3(0.5, 1.4, 2.4), new C3(3, 1.3, 0.4), new C3(2.4, 0.5, 1.3)];
+for (let i = 0; i < 26; i++) {
+  const x = -7.5 + i * 0.58, y = 2.25 - 0.3 * Math.abs(Math.sin(i * 0.45));
+  if (i % 2) continue;
+  const s = B.MeshBuilder.CreatePlane('bokeh', { size: 0.24 + (i % 3) * 0.05 }, scene); s.billboardMode = B.Mesh.BILLBOARDMODE_ALL;
+  s.material = spriteMat('bm' + i, bokehTex, bokehCols[(i / 2) % 6].scale(0.14)); s.position.set(x, y, 4.75); s.isPickable = false;
+}
+
+// ---------- turntable ----------
+const plinth = box('plinth', 4.6, 0.55, 3.6, 0, 0.12 + 0.275, 0, M.walnut);
+for (const [x, z] of [[-2, -1.5], [2, -1.5], [-2, 1.5], [2, 1.5]]) cyl('foot', 0.42, 0.12, x, 0.06, z, M.alu);
+cyl('bearing', 1.1, 0.07, PC.x, PLINTH_TOP + 0.04, PC.z, M.satin);
+const platter = cyl('platter', 3.16, 0.2, PC.x, 0.83, PC.z, M.rim, { t: 128, faceUV: [new B.Vector4(0.5, 0.5, 0.51, 0.52), new B.Vector4(0, 0, 1, 1), new B.Vector4(0.5, 0.5, 0.51, 0.52)] });
+cyl('mat', 3.0, 0.012, PC.x, 0.936, PC.z, M.felt, { t: 96 });
+// record: spinning node holding the shaded disc, its edge and spindle
+const spinNode = new B.TransformNode('spin', scene); spinNode.position.set(PC.x, 0, PC.z);
+const recEdge = cyl('recEdge', REC_R * 2, 0.018, 0, 0.943, 0, M.black, { t: 128 }); recEdge.parent = spinNode;
+const recDisc = B.MeshBuilder.CreateDisc('record', { radius: REC_R, tessellation: 160 }, scene);
+recDisc.rotation.x = Math.PI / 2; recDisc.position.y = REC_Y; recDisc.parent = spinNode;
+cyl('spindle', 0.07, 0.16, PC.x, 1.0, PC.z, M.chrome, { t: 24 });
+// controls: speed knob, start button with LED
+cyl('knob', 0.36, 0.1, -1.9, PLINTH_TOP + 0.06, -1.35, M.alu, { t: 48 });
+cyl('btn', 0.26, 0.06, -1.35, PLINTH_TOP + 0.04, -1.42, M.alu, { t: 40 });
+const ledM = new B.StandardMaterial('led', scene); ledM.disableLighting = true; ledM.emissiveColor = new C3(0.1, 1.2, 0.4);
+const led = B.MeshBuilder.CreateSphere('ledS', { diameter: 0.05, segments: 8 }, scene); led.position.set(-1.05, PLINTH_TOP + 0.03, -1.45); led.material = ledM;
+// dust cover, opened up on its rear hinges
+const coverNode = new B.TransformNode('cover', scene); coverNode.position.set(0, PLINTH_TOP + 0.02, 1.78); coverNode.rotation.x = 1.75;
+for (const [w, h, d, x, y, z] of [[4.5, 0.03, 3.5, 0, 0.75, -1.75], [4.5, 0.75, 0.03, 0, 0.375, -3.5], [0.03, 0.75, 3.5, -2.25, 0.375, -1.75], [0.03, 0.75, 3.5, 2.25, 0.375, -1.75], [4.5, 0.75, 0.03, 0, 0.375, 0]]) {
+  const p = box('acr', w, h, d, x, y, z, M.acrylic, false, false); p.parent = coverNode;
+}
+for (const x of [-1.5, 1.5]) { box('hinge', 0.4, 0.14, 0.22, x, PLINTH_TOP + 0.07, 1.72, M.alu); cyl('hpin', 0.06, 0.44, x, PLINTH_TOP + 0.12, 1.78, M.chrome, { t: 16 }).rotation.z = Math.PI / 2; }
+
+// ---------- tonearm ----------
+cyl('armBase', 0.5, 0.26, PIVOT.x, PLINTH_TOP + 0.13, PIVOT.z, M.alu, { t: 64 });
+cyl('armCollar', 0.32, 0.1, PIVOT.x, PLINTH_TOP + 0.31, PIVOT.z, M.black, { t: 48 });
+const armRest = cyl('rest', 0.07, 0.42, PIVOT.x - 0.05, PLINTH_TOP + 0.21, PIVOT.z - 1.72, M.black, { t: 16 });
+box('cradle', 0.16, 0.04, 0.09, armRest.position.x, PLINTH_TOP + 0.43, armRest.position.z, M.felt);
+cyl('cueBase', 0.14, 0.32, PIVOT.x + 0.38, PLINTH_TOP + 0.16, PIVOT.z - 0.32, M.alu, { t: 16 });
+box('cueLever', 0.06, 0.04, 0.34, PIVOT.x + 0.38, PLINTH_TOP + 0.33, PIVOT.z - 0.45, M.chrome);
+const armYaw = new B.TransformNode('armYaw', scene); armYaw.position.copyFrom(PIVOT);
+const armPitch = new B.TransformNode('armPitch', scene); armPitch.parent = armYaw;
+{
+  const yoke = B.MeshBuilder.CreateTorus('yoke', { diameter: 0.3, thickness: 0.05, tessellation: 40 }, scene); yoke.rotation.x = Math.PI / 2; add(yoke, M.alu).parent = armYaw;
+  const hub = cyl('hub', 0.16, 0.22, 0, 0, 0, M.chrome, { t: 32 }); hub.parent = armPitch;
+  const OFF = -0.38, E = new V3(ARM_L - 0.15 * Math.cos(OFF), 0, 0.15 * Math.sin(OFF));
+  const tube = B.MeshBuilder.CreateTube('armTube', { path: [new V3(-0.5, 0, 0), new V3(ARM_L * 0.62, 0, 0), new V3(ARM_L * 0.86, 0, E.z * 0.4), E], radius: 0.045, tessellation: 24, cap: B.Mesh.CAP_ALL }, scene);
+  add(tube, pbr('armM', new C3(0.8, 0.8, 0.82), 1, 0.32)).parent = armPitch;
+  const cw = cyl('cweight', 0.42, 0.34, -0.62, 0, 0, M.alu, { t: 48 }); cw.rotation.z = Math.PI / 2; cw.parent = armPitch;
+  const cw2 = cyl('cweight2', 0.38, 0.03, -0.5, 0, 0, M.black, { t: 48 }); cw2.rotation.z = Math.PI / 2; cw2.parent = armPitch;
+  const head = new B.TransformNode('head', scene); head.parent = armPitch; head.position.copyFrom(E); head.rotation.y = OFF;
+  const shell = box('shell', 0.36, 0.025, 0.17, 0.08, -0.02, 0, M.black); shell.parent = head;
+  const lift = box('flift', 0.22, 0.02, 0.03, 0.12, 0.0, -0.13, M.chrome); lift.rotation.y = 0.5; lift.parent = head;
+  const cart = box('cartridge', 0.18, 0.1, 0.12, 0.13, -0.085, 0, M.red); cart.parent = head;
+  const cant = cyl('cantilever', 0.012, 0.09, 0.24, -0.135, 0, M.chrome, { t: 8 }); cant.rotation.z = 1.1; cant.parent = head;
+}
+function stylusPos(yaw) { return new V3(PIVOT.x + ARM_L * Math.cos(yaw), 0, PIVOT.z - ARM_L * Math.sin(yaw)); }
+function yawForRadius(r) { // bisection between parked yaw (outside) and yaw toward the spindle
+  let lo = Math.PI / 2, hi = Math.atan2(-(PC.z - PIVOT.z), PC.x - PIVOT.x);
+  for (let i = 0; i < 24; i++) { const m = (lo + hi) / 2; const s = stylusPos(m); (Math.hypot(s.x - PC.x, s.z - PC.z) > r) ? lo = m : hi = m; }
+  return (lo + hi) / 2;
+}
+const PARK_YAW = Math.PI / 2;
+
+// ---------- valve amplifier ----------
+const AX = 4.75, AZ = 0.35;
+box('ampBody', 2.6, 0.9, 2.2, AX, 0.12 + 0.45, AZ, M.satin);
+box('ampTop', 2.64, 0.04, 2.24, AX, 1.04, AZ, M.champagne);
+for (const s of [-1, 1]) box('cheek', 0.12, 0.98, 2.3, AX + s * 1.36, 0.12 + 0.49, AZ, M.walnut);
+const face = box('ampFace', 2.6, 0.9, 0.04, AX, 0.57, AZ - 1.12, M.champagne);
+for (const [x, z] of [[-1.1, -0.9], [1.1, -0.9], [-1.1, 0.9], [1.1, 0.9]]) cyl('afoot', 0.2, 0.12, AX + x, 0.06, AZ + z, M.black, { t: 24 });
+// VU meters
+const vuTex = dynTex('vu', 512, 320, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, '#ffd99a'); gr.addColorStop(1, '#f0a652'); g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  const cx = w / 2, cy = h * 1.05, R = h * 0.82;
+  g.lineWidth = 4; g.strokeStyle = '#2a1408'; g.beginPath(); g.arc(cx, cy, R, -Math.PI / 2 - 0.75, -Math.PI / 2 + 0.38); g.stroke();
+  g.strokeStyle = '#c41e12'; g.lineWidth = 10; g.beginPath(); g.arc(cx, cy, R - 4, -Math.PI / 2 + 0.38, -Math.PI / 2 + 0.75); g.stroke();
+  g.fillStyle = '#2a1408'; g.font = '600 22px Helvetica, Arial'; g.textAlign = 'center';
+  [-20, -10, -7, -5, -3, -1, 0, 1, 2, 3].forEach(db => {
+    const a = -Math.PI / 2 + (db <= 0 ? -0.75 + (db + 20) / 20 * 0.75 : db / 3 * 0.75);
+    g.save(); g.translate(cx, cy); g.rotate(a + Math.PI / 2); g.fillRect(-2, -R - 14, 4, 18); g.fillStyle = db > 0 ? '#c41e12' : '#2a1408'; g.fillText(Math.abs(db), 0, -R - 26); g.restore();
+  });
+  g.font = '300 40px Helvetica, Arial'; g.fillText('VU', cx, h * 0.78);
+});
+const vuMat = new B.StandardMaterial('vuM', scene); vuMat.disableLighting = true; vuMat.emissiveTexture = vuTex; vuMat.emissiveColor = new C3(0.55, 0.45, 0.36);
+const needles = [];
+for (const dx of [-0.62, 0.62]) {
+  box('bezel', 0.9, 0.56, 0.05, AX + dx, 0.68, AZ - 1.145, M.black, false, false);
+  const vp = B.MeshBuilder.CreatePlane('vuFace', { width: 0.8, height: 0.48 }, scene); vp.material = vuMat; vp.position.set(AX + dx, 0.68, AZ - 1.175); vp.isPickable = false;
+  const pv = new B.TransformNode('np', scene); pv.position.set(AX + dx, 0.68 - 0.24 + 0.01, AZ - 1.18);
+  const nd = B.MeshBuilder.CreateBox('needle', { width: 0.008, height: 0.4, depth: 0.004 }, scene); nd.position.y = 0.2; nd.parent = pv;
+  const ndm = new B.StandardMaterial('ndm', scene); ndm.disableLighting = true; ndm.emissiveColor = new C3(0.02, 0.01, 0.01); nd.material = ndm; nd.isPickable = false;
+  needles.push({ node: pv, v: 0 });
+  const gl = B.MeshBuilder.CreatePlane('vuGlass', { width: 0.82, height: 0.5 }, scene); gl.position.set(AX + dx, 0.68, AZ - 1.2); gl.material = M.glass; gl.isPickable = false;
+}
+for (const dx of [-0.9, -0.3, 0.3, 0.9]) { const k = cyl('aknob', 0.2, 0.1, AX + dx, 0.27, AZ - 1.17, M.alu, { t: 40 }); k.rotation.x = Math.PI / 2; }
+// transformers
+for (const dx of [-0.75, 0.75]) { box('xfmr', 0.75, 0.6, 0.6, AX + dx, 1.36, AZ + 0.65, M.black); for (const ox of [-0.25, 0.25]) cyl('bolt', 0.06, 0.04, AX + dx + ox, 1.67, AZ + 0.65, M.chrome, { t: 12 }); }
+// valves
+const glowTex = dynTex('glow', 128, 128, (g, w) => { const gr = g.createRadialGradient(64, 64, 0, 64, 64, 64); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.3, 'rgba(255,255,255,.4)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, w, w); });
+glowTex.hasAlpha = true;
+const filM = new B.StandardMaterial('fil', scene); filM.disableLighting = true; filM.emissiveColor = new C3(4, 1.3, 0.25);
+const haloM = spriteMat('halo', glowTex, new C3(1.3, 0.42, 0.08));
+const valves = [];
+[[-0.95, 0.24, 0.62], [-0.35, 0.3, 0.85], [0.35, 0.3, 0.85], [0.95, 0.24, 0.62]].forEach(([dx, d, h]) => {
+  const x = AX + dx, z = AZ - 0.35, y0 = 1.06;
+  cyl('vbase', d + 0.06, 0.1, x, y0 + 0.05, z, M.bakelite, { t: 32 });
+  box('vplate', d * 0.55, h * 0.48, d * 0.22, x, y0 + 0.1 + h * 0.4, z, M.plate);
+  const f = cyl('vfil', 0.025, h * 0.45, x, y0 + 0.1 + h * 0.38, z, filM, { t: 8, cast: false, recv: false });
+  const env = cyl('venv', d, h, x, y0 + 0.1 + h / 2, z, M.glass, { t: 40, cast: false, recv: false, cap: B.Mesh.CAP_START });
+  const dome = B.MeshBuilder.CreateSphere('vdome', { diameter: d, segments: 16, slice: 0.5 }, scene); dome.position.set(x, y0 + 0.1 + h, z); add(dome, M.glass, false, false);
+  const get = B.MeshBuilder.CreateSphere('getter', { diameter: d * 0.9, segments: 12, slice: 0.4 }, scene); get.position.set(x, y0 + 0.1 + h - 0.005, z); add(get, M.chrome, false, false);
+  const halo = B.MeshBuilder.CreatePlane('vhalo', { size: h * 0.9 }, scene); halo.billboardMode = B.Mesh.BILLBOARDMODE_ALL; halo.material = haloM; halo.position.set(x, y0 + 0.1 + h * 0.4, z); halo.isPickable = false;
+  valves.push({ f, env, halo });
+});
+
+// ---------- record stack and a desk lamp ----------
+const stackX = -4.75, stackZ = 0.5;
+for (let i = 0; i < 7; i++) {
+  const sl = box('sleeve', 3.1, 0.045, 3.1, stackX + (rnd() - 0.5) * 0.25, 0.025 + i * 0.05, stackZ + (rnd() - 0.5) * 0.25, pbr('slM' + i, new C3(1, 1, 1), 0, 0.55, { tex: sleeveTex(i) }));
+  sl.rotation.y = (rnd() - 0.5) * 0.3;
+}
+{ // a record half out of the top sleeve
+  const r = B.MeshBuilder.CreateCylinder('outRec', { diameter: 2.95, height: 0.02, tessellation: 96 }, scene); r.position.set(stackX + 1.05, 0.39, stackZ - 0.2); add(r, M.black);
+  const lb = B.MeshBuilder.CreateCylinder('outLab', { diameter: 0.98, height: 0.022, tessellation: 64 }, scene); lb.position.copyFrom(r.position); add(lb, pbr('outLabM', new C3(0.1, 0.42, 0.45), 0, 0.6), false);
+}
+const LAMP = new V3(-3.05, 3.35, 0.7);
+{
+  const baseP = new V3(-4.0, 0, 2.9);
+  cyl('lampBase', 1.0, 0.12, baseP.x, 0.06, baseP.z, M.brass, { t: 48 });
+  const pole = B.MeshBuilder.CreateTube('pole', { path: [new V3(baseP.x, 0.1, baseP.z), new V3(baseP.x, 3.2, baseP.z), new V3(-3.6, 3.95, 1.6), LAMP.add(new V3(-0.15, 0.4, 0.2))], radius: 0.045, tessellation: 16, cap: B.Mesh.CAP_ALL }, scene);
+  add(pole, M.brass);
+  const shade = B.MeshBuilder.CreateCylinder('shade', { diameterTop: 0.35, diameterBottom: 1.25, height: 0.85, tessellation: 64, cap: B.Mesh.NO_CAP, sideOrientation: B.Mesh.DOUBLESIDE }, scene);
+  shade.position.copyFrom(LAMP); add(shade, pbr('shadeM', new C3(0.05, 0.12, 0.09), 0.3, 0.35, { cc: 0.8 }), true, false);
+  const tgt = new V3(PC.x + 0.4, REC_Y, PC.z);
+  shade.lookAt(LAMP.add(LAMP.subtract(tgt))); shade.rotate(B.Axis.X, Math.PI / 2, B.Space.LOCAL);
+  const inner = new B.StandardMaterial('shIn', scene); inner.disableLighting = true; inner.emissiveColor = new C3(1.6, 1.1, 0.6); inner.backFaceCulling = true;
+  const bulb = B.MeshBuilder.CreateSphere('bulbL', { diameter: 0.3, segments: 16 }, scene); bulb.position = LAMP.add(tgt.subtract(LAMP).normalize().scale(0.25)); bulb.material = new B.StandardMaterial('bulbM', scene);
+  bulb.material.disableLighting = true; bulb.material.emissiveColor = new C3(5, 3.6, 2.2);
+}
+
+// ---------- lights ----------
+const lampDir = new V3(PC.x + 0.4, REC_Y, PC.z).subtract(LAMP).normalize();
+const lampColor = new C3(1, 0.7, 0.42), LAMP_I = 150;
+const spot = new B.SpotLight('lamp', LAMP.clone(), lampDir, 1.25, 2, scene); spot.diffuse = lampColor; spot.specular = lampColor; spot.intensity = LAMP_I;
+spot.shadowMinZ = 0.3; spot.shadowMaxZ = 14;
+const rimDir = new V3(-0.5, -0.45, -0.75).normalize(), rimColor = new C3(0.35, 0.5, 1.0);
+const rim = new B.DirectionalLight('rim', rimDir, scene); rim.diffuse = rimColor; rim.specular = rimColor; rim.intensity = 0.28;
+const ampPos = new V3(AX, 2.3, AZ + 0.1), ampColor = new C3(1, 0.42, 0.1);
+const ampLight = new B.PointLight('ampL', ampPos.clone(), scene); ampLight.diffuse = ampColor; ampLight.specular = ampColor; ampLight.intensity = 3.2;
+const hemi = new B.HemisphericLight('fill', new V3(0, 1, -0.3), scene); hemi.diffuse = new C3(0.5, 0.4, 0.35); hemi.groundColor = new C3(0.05, 0.04, 0.05); hemi.intensity = 0.12;
+const sg = new B.ShadowGenerator(small ? 1024 : 2048, spot);
+sg.usePercentageCloserFiltering = true; sg.filteringQuality = B.ShadowGenerator.QUALITY_MEDIUM; sg.bias = 0.0004; sg.normalBias = 0.01;
+casters.forEach(m => sg.addShadowCaster(m)); receivers.forEach(m => m.receiveShadows = true);
+sg.addShadowCaster(recEdge);
+
+// ---------- procedural environment (warm room rendered once into a probe) ----------
+const panels = [];
+function panel(w, h, pos, col) {
+  const p = B.MeshBuilder.CreatePlane('panel', { width: w, height: h, sideOrientation: B.Mesh.DOUBLESIDE }, scene);
+  const mt = new B.StandardMaterial('pm', scene); mt.disableLighting = true; mt.emissiveColor = col; p.material = mt;
+  p.position = pos; p.lookAt(new V3(0, 1, 0)); p.isPickable = false; panels.push(p); return p;
+}
+panel(6, 4, new V3(-6, 9, 3), new C3(1.5, 1.05, 0.6));
+panel(1.4, 10, new V3(-14, 4, -4), new C3(1.0, 0.75, 0.5));
+panel(1.2, 8, new V3(13, 5, -6), new C3(0.35, 0.5, 1.0));
+panel(9, 1.2, new V3(3, 7, -12), new C3(0.5, 0.42, 0.36));
+panel(4, 2, new V3(10, 3, 8), new C3(1.2, 0.45, 0.12));
+panel(30, 30, new V3(0, -8, 0), new C3(0.04, 0.025, 0.018));
+const roomTex = dynTex('room', 256, 256, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, '#3a2c22'); gr.addColorStop(0.45, '#1e1714'); gr.addColorStop(0.55, '#0d0b0c'); gr.addColorStop(1, '#040303');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+});
+const room = B.MeshBuilder.CreateSphere('room', { diameter: 60, segments: 16, sideOrientation: B.Mesh.BACKSIDE }, scene);
+const roomM = new B.StandardMaterial('roomM', scene); roomM.disableLighting = true; roomM.emissiveTexture = roomTex; room.material = roomM; room.isPickable = false; panels.push(room);
+const probe = new B.ReflectionProbe('probe', small ? 128 : 256, scene, true, true);
+probe.position = new V3(0, 1.5, 0); probe.refreshRate = 1;
+panels.forEach(p => { probe.renderList.push(p); p.setEnabled(false); });
+probe.cubeTexture.onBeforeRenderObservable.add(() => panels.forEach(p => p.setEnabled(true)));
+probe.cubeTexture.onAfterRenderObservable.add(() => panels.forEach(p => p.setEnabled(false)));
+scene.environmentTexture = probe.cubeTexture; scene.environmentIntensity = 0.7;
+let envFrames = 0;
+scene.onAfterRenderObservable.add(() => { if (++envFrames === 90) { probe.refreshRate = 1e9; probe.cubeTexture.forceSphericalPolynomialsRecompute?.(); } });
+
+// ---------- record shader: anisotropic groove sheen with diffraction colour ----------
+B.Effect.ShadersStore.recVertexShader = `precision highp float;
+attribute vec3 position; uniform mat4 world; uniform mat4 viewProjection;
+varying vec3 vL; varying vec3 vW;
+void main(){ vL=position; vec4 w=world*vec4(position,1.); vW=w.xyz; gl_Position=viewProjection*w; }`;
+B.Effect.ShadersStore.recFragmentShader = `precision highp float;
+varying vec3 vL; varying vec3 vW;
+uniform mat4 world;
+uniform vec3 camPos, lampPos, lampCol, lampDir, rimDir, rimCol, ampPos, ampCol, ringCol;
+uniform samplerCube env; uniform sampler2D label;
+uniform float mode, time, styR, level;
+float h21(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+float vn(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x),f.y); }
+float fbm(vec2 p){ float s=0.,a=.5; for(int i=0;i<5;i++){ s+=a*vn(p); p=p*2.03+17.1; a*=.5; } return s; }
+vec3 hue(float x){ return clamp(abs(fract(x+vec3(0.,.6667,.3333))*6.-3.)-1.,0.,1.); }
+// grooves reflect only where the half vector's horizontal part points along the radius: a thin radial streak,
+// split into a spectrum by how far it tilts (diffraction from the groove pitch)
+vec3 aniso(vec3 H, vec3 N, vec3 T, vec3 Rd, float r, float k){
+  vec3 Hh=H-N*dot(H,N); float m=length(Hh); float x=dot(T,Hh)/max(m,1e-3);
+  float w=exp(-k*x*x)*smoothstep(.02,.12,m)*smoothstep(.85,.4,m);
+  return w*(vec3(.18)+hue(dot(Hh,Rd)*2.6+r*1.3)*.9);
+}
+float gapD(float r){ float d=abs(r-1.29); d=min(d,abs(r-1.09)); d=min(d,abs(r-.9)); d=min(d,abs(r-.74)); return d; }
+void main(){
+  vec2 p=vL.xy; float r=length(p); float th=atan(p.y,p.x);
+  vec3 N=normalize((world*vec4(0.,0.,-1.,0.)).xyz);
+  vec3 T=normalize((world*vec4(-p.y,p.x,0.,0.)).xyz);
+  vec3 Rd=normalize((world*vec4(p,0.,0.)).xyz);
+  vec3 V=normalize(camPos-vW);
+  vec3 Ld=lampPos-vW; float ld=length(Ld); vec3 L=Ld/ld;
+  float cone=smoothstep(.3,.92,dot(-L,lampDir));
+  vec3 Li=lampCol*cone/(ld*ld);
+  vec3 A=ampPos-vW; float ad=length(A); vec3 La=A/ad; vec3 Ai=ampCol/(ad*ad);
+  vec3 Lr=-rimDir;
+  vec3 col;
+  if(r<.5){
+    vec3 lab=texture2D(label,p+.5).rgb; lab=pow(lab,vec3(2.2));
+    float paper=.92+.08*vn(p*90.);
+    vec3 H=normalize(L+V);
+    col=lab*paper*(Li*max(dot(N,L),0.)*.55+Ai*max(dot(N,La),0.)+rimCol*.05+vec3(.025,.02,.018));
+    col+=Li*pow(max(dot(N,H),0.),60.)*.06;
+  } else {
+    // groove field: tracks separated by smooth gaps, lead-in and dead wax are mirror smooth
+    float gap=smoothstep(.006,.012,gapD(r));
+    float groove=gap*smoothstep(1.49,1.47,r)*smoothstep(.6,.62,r);
+    float loud=.45+.55*h21(vec2(floor(r*16.),3.))+.2*sin(th*3.+r*40.)+.25*level;
+    float fine=sin(r*2300.+sin(th*30.+r*60.)*loud*1.5);
+    float fw=fwidth(r*2300.);
+    float lines=mix(.5,.5+.5*fine,clamp(1.2-fw*.5,0.,1.));
+    // warp + groove walls perturb the normal along the radius
+    vec3 n=normalize(N+Rd*(fine*.06*groove*clamp(1.2-fw*.5,0.,1.))+(world*vec4(.012*cos(th*2.),.012*sin(th*2.),0.,0.)).xyz);
+    vec3 alb=vec3(.006);
+    vec3 trans=vec3(0.);
+    if(mode>.5&&mode<1.5){ alb=vec3(.15,.004,.01); trans=vec3(.55,.012,.03); }
+    else if(mode>1.5&&mode<2.5){
+      vec2 q=p*2.2; q+=vec2(fbm(q*1.7+3.),fbm(q*1.7+9.))*.9;
+      alb=vec3(.01,.05,.06); trans=vec3(.03,.2,.22)*.5;
+      float s1=fbm(q*2.+1.), s2=fbm(q*2.6+21.), s3=fbm(q*3.4+41.);
+      alb=mix(alb,vec3(.9,.55,.03),smoothstep(.66,.68,s1));
+      alb=mix(alb,vec3(.75,.03,.28),smoothstep(.68,.7,s2));
+      alb=mix(alb,vec3(.85,.82,.75),smoothstep(.71,.72,s3));
+    } else if(mode>2.5){
+      float a=th/6.2832;
+      float w=sin(r*9.+sin(th*5.+r*3.)*1.3);
+      vec3 c1=hue(a*2.+r*.35+w*.08);
+      float sun=smoothstep(.95,.9,length(p-vec2(.25,.3)));
+      alb=mix(c1*c1*.6, vec3(1.,.7,.3), sun*.4)*(.45+.55*smoothstep(-.2,.2,w));
+      alb*=.6+.4*smoothstep(.0,.04,abs(fract(r*3.)-.5));
+    }
+    float aniK=mode<.5?1.:(mode<1.5?.75:.55);
+    // Kajiya-Kay highlight across the circumferential grooves, split into a spectrum by the groove pitch
+    vec3 H=normalize(L+V);
+    vec3 an=Li*aniso(H,N,T,Rd,r,70.)*groove*loud*lines*.8*aniK;
+    vec3 Hr=normalize(Lr+V);
+    an+=rimCol*aniso(Hr,N,T,Rd,r+.3,40.)*groove*loud*.6*aniK;
+    vec3 Ha=normalize(La+V); an+=Ai*aniso(Ha,N,T,Rd,r+.6,60.)*groove*.3;
+    // lacquer: sharp specular + fresnel reflection of the room
+    float sm=1.-groove*.6;
+    vec3 sp=Li*pow(max(dot(n,H),0.),500.)*6.*sm + Ai*pow(max(dot(n,Ha),0.),300.)*2.;
+    float F=.04+.96*pow(1.-max(dot(n,V),0.),5.);
+    vec3 e=textureCube(env,reflect(-V,n)).rgb;
+    vec3 diff=alb*((Li*max(dot(n,L),0.)+Ai*max(dot(n,La),0.))*.3+rimCol*.06*max(dot(n,Lr),0.)+vec3(.02,.016,.014));
+    diff+=trans*(Li*.035*(.6+.4*loud)+vec3(.004));
+    col=diff+an+sp+e*F*(.35+.4*sm);
+    // the groove under the stylus glows with the signal
+    float g=exp(-pow((r-styR)/.007,2.));
+    col+=ringCol*g*(.4+1.6*level)*.8;
+    col+=ringCol*exp(-pow((r-styR)/.06,2.))*level*.05;
+  }
+  gl_FragColor=vec4(col,1.);
+}`;
+const recMat = new B.ShaderMaterial('recMat', scene, { vertex: 'rec', fragment: 'rec' }, {
+  attributes: ['position'], uniforms: ['world', 'viewProjection', 'camPos', 'lampPos', 'lampCol', 'lampDir', 'rimDir', 'rimCol', 'ampPos', 'ampCol', 'ringCol', 'mode', 'time', 'styR', 'level'],
+  samplers: ['env', 'label'] });
+recMat.setTexture('env', probe.cubeTexture); recMat.setTexture('label', labelTex);
+recMat.setVector3('lampPos', LAMP); recMat.setVector3('lampDir', lampDir);
+recMat.setColor3('lampCol', lampColor.scale(LAMP_I)); recMat.setVector3('rimDir', rimDir); recMat.setColor3('rimCol', rimColor.scale(0.28));
+recMat.setVector3('ampPos', ampPos); recMat.setColor3('ampCol', ampColor.scale(3.2));
+recDisc.material = recMat; recDisc.isPickable = true;
+
+// ---------- light rings rising off the record ----------
+B.Effect.ShadersStore.ringVertexShader = `precision highp float; attribute vec3 position; uniform mat4 worldViewProjection; varying vec2 vP;
+void main(){ vP=position.xy; gl_Position=worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.ringFragmentShader = `precision highp float; varying vec2 vP; uniform vec3 col; uniform float a; uniform float w;
+void main(){ float r=length(vP); float d=(r-.97)/w; float k=exp(-d*d)+.25*exp(-d*d*.06); gl_FragColor=vec4(col*k*a,1.); }`;
+const RING_COLS = ['#ff3d7f', '#ffb03b', '#38e8ff', '#9b6bff', '#6dff9e', '#ff6a3d'].map(h => C3.FromHexString(h).toLinearSpace());
+const rings = [];
+for (let i = 0; i < (small ? 14 : 22); i++) {
+  const m = B.MeshBuilder.CreateDisc('ring', { radius: 1, tessellation: 128 }, scene);
+  const mt = new B.ShaderMaterial('ringM', scene, { vertex: 'ring', fragment: 'ring' }, { attributes: ['position'], uniforms: ['worldViewProjection', 'col', 'a', 'w'] });
+  mt.backFaceCulling = false; mt.alphaMode = B.Engine.ALPHA_ADD; mt.disableDepthWrite = true; mt.needAlphaBlending = () => true;
+  m.material = mt; m.rotation.x = Math.PI / 2; m.isPickable = false; m.setEnabled(false);
+  rings.push({ m, mt, life: 0, max: 1, r: 1, col: RING_COLS[0], k: 1, vy: 0.5 });
+}
+let ringIdx = 0;
+function spawnRing(r, col, k, vy = 0.55, life = 2.6) {
+  const g = rings[ringIdx++ % rings.length];
+  Object.assign(g, { life: 0, max: life, r, col, k, vy }); g.m.setEnabled(true);
+}
+
+// ---------- dust motes, light shaft, sparks ----------
+const dust = new B.ParticleSystem('dust', small ? 300 : 700, scene);
+dust.particleTexture = glowTex; dust.emitter = LAMP.add(lampDir.scale(2.2));
+dust.minEmitBox = new V3(-1.8, -1.6, -1.8); dust.maxEmitBox = new V3(1.8, 1.6, 1.8);
+dust.color1 = new B.Color4(1, 0.85, 0.6, 0.5); dust.color2 = new B.Color4(1, 0.7, 0.45, 0.3); dust.colorDead = new B.Color4(0, 0, 0, 0);
+dust.minSize = 0.008; dust.maxSize = 0.028; dust.minLifeTime = 8; dust.maxLifeTime = 14;
+dust.emitRate = (small ? 300 : 700) / 11; dust.blendMode = B.ParticleSystem.BLENDMODE_ADD;
+dust.direction1 = new V3(-0.04, -0.02, -0.04); dust.direction2 = new V3(0.04, 0.04, 0.04);
+dust.minEmitPower = 0.3; dust.maxEmitPower = 0.7; dust.updateSpeed = 0.01; dust.gravity = V3.Zero();
+dust.preWarmCycles = 400; dust.preWarmStepOffset = 5; dust.start();
+
+B.Effect.ShadersStore.shaftVertexShader = `precision highp float; attribute vec3 position; attribute vec3 normal; uniform mat4 world; uniform mat4 worldViewProjection;
+varying float vY; varying vec3 vN; varying vec3 vW;
+void main(){ vY=position.y; vN=(world*vec4(normal,0.)).xyz; vW=(world*vec4(position,1.)).xyz; gl_Position=worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.shaftFragmentShader = `precision highp float; varying float vY; varying vec3 vN; varying vec3 vW;
+uniform vec3 camPos; uniform float time; uniform float len;
+void main(){ float t=vY/len+.5; float e=abs(dot(normalize(vN),normalize(camPos-vW))); e=pow(e,2.5);
+  float n=.7+.3*sin(vW.x*2.1+vW.z*1.3+time*.3)*sin(vW.y*1.7-time*.2);
+  float a=.05*e*smoothstep(0.,.35,t)*smoothstep(1.,.85,t)*n;
+  gl_FragColor=vec4(vec3(1.,.74,.45)*a,1.); }`;
+const shaftLen = 3.8;
+const shaft = B.MeshBuilder.CreateCylinder('shaft', { diameterTop: 3.2, diameterBottom: 0.9, height: shaftLen, tessellation: 48, cap: B.Mesh.NO_CAP }, scene);
+const shaftM = new B.ShaderMaterial('shaftM', scene, { vertex: 'shaft', fragment: 'shaft' }, { attributes: ['position', 'normal'], uniforms: ['world', 'worldViewProjection', 'camPos', 'time', 'len'] });
+shaftM.backFaceCulling = false; shaftM.alphaMode = B.Engine.ALPHA_ADD; shaftM.disableDepthWrite = true; shaftM.needAlphaBlending = () => true; shaftM.setFloat('len', shaftLen);
+shaft.material = shaftM; shaft.isPickable = false;
+shaft.rotationQuaternion = new B.Quaternion(); B.Quaternion.FromUnitVectorsToRef(V3.Up(), lampDir.scale(-1), shaft.rotationQuaternion);
+shaft.position = LAMP.add(lampDir.scale(0.4 + shaftLen / 2));
+
+const sparks = new B.ParticleSystem('sparks', 600, scene);
+sparks.particleTexture = glowTex; sparks.emitter = new V3(0, REC_Y, 0);
+sparks.minEmitBox = new V3(-0.03, 0, -0.03); sparks.maxEmitBox = new V3(0.03, 0.02, 0.03);
+sparks.color1 = new B.Color4(1, 0.3, 0.6, 1); sparks.color2 = new B.Color4(0.2, 0.9, 1, 1); sparks.colorDead = new B.Color4(0, 0, 0, 0);
+sparks.minSize = 0.02; sparks.maxSize = 0.06; sparks.minLifeTime = 0.3; sparks.maxLifeTime = 0.8;
+sparks.emitRate = 0; sparks.blendMode = B.ParticleSystem.BLENDMODE_ADD;
+sparks.direction1 = new V3(-0.8, 1.2, -0.8); sparks.direction2 = new V3(0.8, 2.2, 0.8);
+sparks.minEmitPower = 0.4; sparks.maxEmitPower = 1.3; sparks.gravity = new V3(0, -2.5, 0); sparks.updateSpeed = 0.016; sparks.start();
+
+// ---------- post ----------
+const pipe = new B.DefaultRenderingPipeline('pipe', true, scene, [camera]);
+pipe.samples = small ? 1 : 4;
+pipe.imageProcessing.toneMappingEnabled = true;
+pipe.imageProcessing.toneMappingType = B.ImageProcessingConfiguration.TONEMAPPING_ACES;
+pipe.imageProcessing.exposure = 1.15; pipe.imageProcessing.contrast = 1.12;
+pipe.imageProcessing.vignetteEnabled = true; pipe.imageProcessing.vignetteWeight = 2.0; pipe.imageProcessing.vignetteColor = new B.Color4(0, 0, 0, 0);
+pipe.bloomEnabled = true; pipe.bloomThreshold = 0.9; pipe.bloomWeight = 0.4; pipe.bloomKernel = 64; pipe.bloomScale = 0.5;
+pipe.depthOfFieldEnabled = true; pipe.depthOfFieldBlurLevel = small ? B.DepthOfFieldEffectBlurLevel.Low : B.DepthOfFieldEffectBlurLevel.Medium;
+pipe.depthOfField.focalLength = 70; pipe.depthOfField.fStop = 2.0;
+pipe.sharpenEnabled = true; pipe.sharpen.edgeAmount = 0.2;
+pipe.grainEnabled = true; pipe.grain.intensity = 5; pipe.grain.animated = true;
+pipe.fxaaEnabled = small;
+
+// ---------- the signal: an invented lo-fi groove, shared by visuals and audio ----------
+function hash(n) { const s = Math.sin(n * 91.3458) * 47453.5453; return s - Math.floor(s); }
+const CHORDS = [[53, 57, 60, 64], [52, 55, 59, 62], [50, 53, 57, 60], [48, 52, 55, 59]], ROOTS = [41, 40, 38, 36], PENTA = [72, 74, 76, 79, 81, 84];
+function pat(s) {
+  const b = ((s % 16) + 16) % 16, bar = Math.floor(s / 16);
+  return {
+    k: b === 0 || b === 7 || b === 10 || (bar % 4 === 3 && b === 14),
+    sn: b === 4 || b === 12,
+    h: b % 2 === 0 ? 0.6 : (b % 4 === 3 ? 0.3 : 0),
+    ch: b === 0 ? ((bar % 4) + 4) % 4 : -1,
+    mel: (b % 2 === 0 && bar % 2 === 1 && hash(s) < 0.3) ? PENTA[Math.floor(hash(s + 7) * PENTA.length)] : -1,
+  };
+}
+let kickE = 0, snE = 0, hatE = 0, padE = 0, melE = 0, barCol = 0;
+
+// ---------- WebAudio (only after the user asks) ----------
+let ac = null, master, keysBus, noiseBuf, scrG, scrF, soundOn = false, nextStep = 0;
+const sndEl = document.getElementById('snd');
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+function initAudio() {
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  const comp = ac.createDynamicsCompressor(); comp.connect(ac.destination);
+  const tone = ac.createBiquadFilter(); tone.type = 'lowpass'; tone.frequency.value = 5200; tone.connect(comp);
+  master = ac.createGain(); master.gain.value = 0; master.connect(tone);
+  keysBus = ac.createBiquadFilter(); keysBus.type = 'lowpass'; keysBus.frequency.value = 1500; keysBus.connect(master);
+  noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+  const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  // crackle and hiss
+  const cb = ac.createBuffer(1, ac.sampleRate * 4, ac.sampleRate), cd = cb.getChannelData(0);
+  for (let i = 0; i < cd.length; i++) cd[i] = (Math.random() * 2 - 1) * 0.012 + (Math.random() < 0.0004 ? (Math.random() * 2 - 1) * 0.6 : 0);
+  const cs = ac.createBufferSource(); cs.buffer = cb; cs.loop = true; const cg = ac.createGain(); cg.gain.value = 0.5; cs.connect(cg).connect(master); cs.start();
+  // scratch voice: band-passed noise steered by hand speed
+  const ss = ac.createBufferSource(); ss.buffer = noiseBuf; ss.loop = true; scrF = ac.createBiquadFilter(); scrF.type = 'bandpass'; scrF.Q.value = 3; scrF.frequency.value = 800;
+  scrG = ac.createGain(); scrG.gain.value = 0; ss.connect(scrF).connect(scrG).connect(tone); ss.start();
+  setInterval(schedule, 25);
+}
+function env(node, t, a, peak, dec) { node.gain.setValueAtTime(0, t); node.gain.linearRampToValueAtTime(peak, t + a); node.gain.exponentialRampToValueAtTime(0.0001, t + a + dec); }
+function noiseHit(t, type, f, peak, dec, q = 0.8) {
+  const s = ac.createBufferSource(); s.buffer = noiseBuf; const fl = ac.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+  const g = ac.createGain(); env(g, t, 0.002, peak, dec); s.connect(fl).connect(g).connect(master); s.start(t, Math.random()); s.stop(t + dec + 0.05);
+}
+function tone(t, f, type, peak, a, dec, dest = master, f2) {
+  const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(f, t); if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + 0.12);
+  const g = ac.createGain(); env(g, t, a, peak, dec); o.connect(g).connect(dest); o.start(t); o.stop(t + a + dec + 0.05);
+}
+function playStep(s, t) {
+  const p = pat(s), sw = (s % 2) ? STEP * 0.18 : 0; t += sw;
+  if (p.k) tone(t, 130, 'sine', 0.9, 0.003, 0.38, master, 42);
+  if (p.sn) { noiseHit(t, 'bandpass', 1900, 0.32, 0.2, 0.7); tone(t, 190, 'triangle', 0.12, 0.002, 0.08); }
+  if (p.h) noiseHit(t, 'highpass', 7500, p.h * 0.09, 0.045);
+  if (p.ch >= 0) {
+    const dur = STEP * 16 * 0.98;
+    CHORDS[p.ch].forEach((m, i) => { tone(t + i * 0.012, mtof(m), 'sine', 0.07, 0.03, dur, keysBus); tone(t + i * 0.012, mtof(m) * 1.003, 'triangle', 0.03, 0.03, dur * 0.6, keysBus); });
+    tone(t, mtof(ROOTS[p.ch]), 'sine', 0.28, 0.02, dur * 0.5);
+  }
+  if (p.mel > 0) { tone(t, mtof(p.mel), 'sine', 0.06, 0.005, 0.9, keysBus); tone(t, mtof(p.mel) * 2, 'sine', 0.015, 0.003, 0.4, keysBus); }
+}
+let mt = 0, playing = false, scratching = false, scratchVel = 0;
+function schedule() {
+  if (!soundOn) return;
+  const now = ac.currentTime;
+  master.gain.setTargetAtTime(playing ? 0.75 : 0, now, playing ? 0.04 : 0.12);
+  scrG.gain.setTargetAtTime(scratching ? Math.min(0.5, Math.abs(scratchVel) * 0.05) : 0, now, 0.02);
+  scrF.frequency.setTargetAtTime(300 + Math.min(4000, Math.abs(scratchVel) * 160), now, 0.02);
+  if (!playing) { nextStep = Math.ceil(mt / STEP); return; }
+  if (nextStep * STEP < mt - 0.05 || nextStep * STEP > mt + 1) nextStep = Math.ceil(mt / STEP);
+  while (nextStep * STEP < mt + 0.12) { playStep(nextStep, now + Math.max(0, nextStep * STEP - mt)); nextStep++; }
+}
+sndEl.addEventListener('click', e => {
+  e.stopPropagation();
+  if (!ac) initAudio();
+  soundOn = !soundOn;
+  if (soundOn) ac.resume(); else master.gain.setTargetAtTime(0, ac.currentTime, 0.05);
+  sndEl.textContent = soundOn ? '♪ sound on' : '♪ sound off';
+});
+sndEl.addEventListener('pointerdown', e => e.stopPropagation(), true);
+
+// ---------- interaction ----------
+let needleDown = true, lift = 0, swing = 1, spin = 1, mode = 0;
+let platterA = 0, recA = 0, recOmega = OMEGA, lastInteract = -10, idlePhase = 0;
+let down = null, scr = null;
+function recPoint(x, y) {
+  const ray = scene.createPickingRay(x, y, B.Matrix.Identity(), camera);
+  if (Math.abs(ray.direction.y) < 1e-4) return null;
+  const t = (REC_Y - ray.origin.y) / ray.direction.y; if (t < 0) return null;
+  return ray.origin.add(ray.direction.scale(t));
+}
+window.addEventListener('pointerdown', e => {
+  if (e.target !== canvas) return;
+  down = [e.clientX, e.clientY]; lastInteract = performance.now() / 1000;
+  const pk = scene.pick(e.clientX, e.clientY, m => m === recDisc);
+  if (pk && pk.hit) {
+    const p = pk.pickedPoint, r = Math.hypot(p.x - PC.x, p.z - PC.z);
+    if (r > LABEL_R + 0.04) { // grab the vinyl
+      scr = { a: Math.atan2(p.z - PC.z, p.x - PC.x), t: performance.now() / 1000, id: e.pointerId };
+      scratching = true; camera.detachControl();
+    }
+  }
+}, true);
+window.addEventListener('pointermove', e => {
+  if (!scr || e.pointerId !== scr.id) return;
+  const p = recPoint(e.clientX, e.clientY); if (!p) return;
+  const a = Math.atan2(p.z - PC.z, p.x - PC.x), now = performance.now() / 1000;
+  let da = a - scr.a; da = Math.atan2(Math.sin(da), Math.cos(da));
+  const dt = Math.max(now - scr.t, 1 / 240);
+  recA -= da; scratchVel = -da / dt; recOmega = scratchVel; scr.a = a; scr.t = now;
+  mt = Math.max(0, mt + (-da) / OMEGA);
+  sparks.emitter = new V3(p.x, REC_Y + 0.01, p.z);
+  const c = RING_COLS[Math.floor(Math.random() * RING_COLS.length)];
+  sparks.color1 = new B.Color4(c.r * 3, c.g * 3, c.b * 3, 1);
+  sparks.manualEmitCount = Math.min(40, Math.floor(Math.abs(da) * 60));
+  if (Math.abs(da) > 0.15) spawnRing(Math.hypot(p.x - PC.x, p.z - PC.z), c, 0.8, 0.9, 1.2);
+});
+function endPointer(e) {
+  const moved = down ? Math.hypot(e.clientX - down[0], e.clientY - down[1]) : 99;
+  if (scr && e.pointerId === scr.id) { scr = null; scratching = false; camera.attachControl(canvas, true); }
+  if (down && moved < 5 && e.target === canvas) {
+    const pk = scene.pick(e.clientX, e.clientY, m => m === recDisc);
+    const onLabel = pk && pk.hit && Math.hypot(pk.pickedPoint.x - PC.x, pk.pickedPoint.z - PC.z) <= LABEL_R + 0.04;
+    if (onLabel) mode = (mode + 1) % 4; else needleDown = !needleDown;
+  }
+  down = null; lastInteract = performance.now() / 1000;
+}
+window.addEventListener('pointerup', endPointer, true);
+window.addEventListener('pointercancel', endPointer, true);
+canvas.addEventListener('wheel', () => { lastInteract = performance.now() / 1000; }, { passive: true });
+
+// ---------- animation ----------
+let time = 0, styR = 1.42, lastBeatStep = 0;
+const ringCol = new C3(1, 0.4, 0.2);
+scene.onBeforeRenderObservable.add(() => {
+  const dt = Math.min(engine.getDeltaTime() / 1000, 0.05); time += dt;
+  const now = performance.now() / 1000;
+
+  // needle sequencing: lift, swing, lower (and the reverse)
+  if (needleDown) {
+    if (swing < 1) { lift = Math.min(1, lift + dt * 2.2); if (lift >= 1) swing = Math.min(1, swing + dt * 0.75); }
+    else lift = Math.max(0, lift - dt * 1.2);
+  } else {
+    if (swing > 0) { lift = Math.min(1, lift + dt * 2.2); if (lift >= 1) swing = Math.max(0, swing - dt * 0.75); }
+    else lift = Math.max(0, lift - dt * 1.6);
+  }
+  // motor and platter inertia
+  const target = needleDown ? 1 : 0;
+  spin += (target - spin) * dt * (target > spin ? 0.9 : 0.45);
+  if (Math.abs(target - spin) < 0.002) spin = target;
+  platterA -= OMEGA * spin * dt;
+  if (!scratching) { recOmega += (-OMEGA * spin - recOmega) * Math.min(1, dt * 6); recA += recOmega * dt; scratchVel *= 0.8; }
+  else { recOmega *= Math.pow(0.02, dt); }
+  spinNode.rotation.y = recA; platter.rotation.y = platterA;
+  ledM.emissiveColor.set(0.1 + spin * 0.1, 0.3 + spin * 1.2, 0.15 + spin * 0.35);
+
+  playing = needleDown && swing >= 1 && lift < 0.02 && spin > 0.97 && !scratching;
+  const prevMt = mt;
+  if (playing) mt += dt * spin;
+  const s0 = Math.floor(prevMt / STEP), s1 = Math.floor(mt / STEP);
+  if (playing && s1 > s0 && s1 - s0 < 4) for (let s = s0 + 1; s <= s1; s++) {
+    const p = pat(s), ph = Math.floor(s / 16);
+    if (p.ch >= 0) { padE = 1; barCol = ph % RING_COLS.length; spawnRing(Math.min(1.48, styR + 0.08), RING_COLS[(barCol + 3) % RING_COLS.length], 0.7, 0.35, 3.4); }
+    if (p.k) { kickE = 1; spawnRing(styR, RING_COLS[barCol], 1.0, 0.75, 2.4); }
+    if (p.sn) { snE = 1; spawnRing(Math.max(0.62, styR - 0.25 - hash(s) * 0.4), RING_COLS[(barCol + 2) % RING_COLS.length], 0.75, 0.6, 2.2); }
+    if (p.h) hatE = p.h;
+    if (p.mel > 0) { melE = 1; spawnRing(0.6 + hash(s + 3) * 0.85, RING_COLS[(barCol + 1 + (s % 3)) % RING_COLS.length], 0.55, 0.9, 1.8); }
+  }
+  const dec = k => Math.exp(-dt * k);
+  kickE *= dec(7); snE *= dec(9); hatE *= dec(20); padE *= dec(0.6); melE *= dec(4);
+  const level = playing ? Math.min(1, 0.5 * kickE + 0.35 * snE + 0.12 * hatE + 0.25 * padE + 0.2 * melE + 0.08) : 0;
+  styR = 1.44 - ((mt / 420) % 1) * 0.72;
+  C3.LerpToRef(ringCol, RING_COLS[barCol], dt * 2, ringCol);
+
+  // tonearm: track the groove with eccentricity wobble
+  const wob = 0.004 * Math.sin(recA * 1.0) + (scratching ? 0.012 * Math.sin(time * 37) * Math.min(1, Math.abs(scratchVel) * 0.1) : 0) + 0.0012 * Math.sin(time * 23) * level;
+  const playYaw = yawForRadius(styR) + wob;
+  const ease = swing * swing * (3 - 2 * swing);
+  armYaw.rotation.y = PARK_YAW + (playYaw - PARK_YAW) * ease;
+  armPitch.rotation.z = lift * 0.085 + (lift < 0.02 && swing >= 1 ? 0.0015 * Math.sin(time * 31) * level : 0);
+
+  // VU needles
+  needles.forEach((n, i) => {
+    const tgt = playing ? Math.min(1.05, (i ? 0.45 * kickE + 0.5 * snE : 0.6 * kickE + 0.3 * snE) + 0.35 * padE + 0.18 * hatE + 0.15 * melE + 0.12 + 0.05 * Math.sin(time * (7 + i * 3))) : 0;
+    n.v += (tgt - n.v) * Math.min(1, dt * 6);
+    n.node.rotation.z = 0.78 - n.v * 1.45;
+  });
+  // valves breathe with the signal
+  const fl = 1 + 0.04 * Math.sin(time * 13) * Math.sin(time * 7.1) + 0.2 * level;
+  filM.emissiveColor.set(3.6 * fl, 1.15 * fl, 0.22 * fl);
+  haloM.setColor3('col', new C3(0.9 * fl, 0.3 * fl, 0.06 * fl));
+  ampLight.intensity = 3.2 * fl;
+
+  // rings
+  for (const g of rings) {
+    if (!g.m.isEnabled()) continue;
+    g.life += dt; const u = g.life / g.max;
+    if (u >= 1) { g.m.setEnabled(false); continue; }
+    const R = g.r * (1 + u * 0.18);
+    g.m.position.set(PC.x, REC_Y + 0.01 + g.vy * g.life * (1 - u * 0.3), PC.z);
+    g.m.scaling.set(R, R, 1);
+    const a = g.k * Math.min(1, u * 12) * Math.pow(1 - u, 1.6) * 1.5;
+    g.mt.setColor3('col', g.col); g.mt.setFloat('a', a); g.mt.setFloat('w', (0.008 + u * 0.01) / R);
+  }
+
+  // record shader uniforms
+  recMat.setVector3('camPos', camera.position); recMat.setFloat('time', time); recMat.setFloat('mode', mode);
+  recMat.setFloat('styR', styR); recMat.setFloat('level', level); recMat.setColor3('ringCol', ringCol);
+  shaftM.setVector3('camPos', camera.position);
+  glassMats.forEach(m => { m.setVector3('camPos', camera.position); m.setVector3('lampPos', LAMP); }); shaftM.setFloat('time', time);
+
+  // slow idle orbit (ping-pong around the hero angle)
+  const idle = now - lastInteract > 4 && !scr && !down;
+  if (idle) {
+    idlePhase += dt * 0.07;
+    const want = CAM_A + 0.55 * Math.sin(idlePhase);
+    camera.alpha += (want - camera.alpha) * Math.min(1, dt * 0.6);
+  } else {
+    idlePhase = Math.asin(Math.max(-1, Math.min(1, (camera.alpha - CAM_A) / 0.55)));
+  }
+  pipe.depthOfField.focusDistance = V3.Distance(camera.position, new V3(PC.x + 0.5, REC_Y, PC.z)) * 1000;
+});
+
+addEventListener('resize', () => engine.resize());
+engine.runRenderLoop(() => scene.render());
+})();
+</script>
+</body>
+</html>

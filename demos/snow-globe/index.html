@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snow Globe — Three Wonders</title>
+<meta name="demo:title" content="Snow Globe">
+<meta name="demo:description" content="Shake a glass snow globe and watch the blizzard settle over a tiny lit village.">
+<meta name="demo:tags" content="Screen-space refraction, Particle simulation">
+<meta name="demo:engine" content="babylon">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .ui { position: fixed; pointer-events: none; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .back { top: 18px; left: 22px; pointer-events: auto; color: rgba(255,255,255,.75); text-decoration: none; font-size: 14px; letter-spacing: .06em; }
+  .back:hover { color: #fff; }
+  .title { left: 24px; bottom: 22px; }
+  .title h1 { margin: 0; font-weight: 200; font-size: clamp(22px, 3.4vw, 40px); letter-spacing: .32em; text-transform: uppercase; color: rgba(255,255,255,.9); }
+  .title p { margin: 8px 0 0; font-size: 12px; letter-spacing: .05em; color: rgba(255,255,255,.55); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Snow Globe</h1><p>Drag to shake the globe · click to wind the music box</p></div>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@9.39.0/babylon.js"></script>
+<script>
+(() => {
+const B = BABYLON, V3 = B.Vector3, C3 = B.Color3, M4 = B.Matrix, Q = B.Quaternion, VD = B.VertexData;
+const small = innerWidth < 700;
+const canvas = document.getElementById('c');
+const engine = new B.Engine(canvas, true, { antialias: true, stencil: false }, false);
+engine.setHardwareScalingLevel(1 / Math.min(devicePixelRatio || 1, 2));
+const scene = new B.Scene(engine);
+scene.clearColor = new B.Color4(0.01, 0.007, 0.008, 1);
+scene.skipPointerMovePicking = true;
+const INNER = 0x10000000, OUTER = 0x0FFFFFFF;
+
+let seed = 11;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const R = (a, b) => a + (b - a) * rnd();
+const clamp = (x, a, b) => Math.min(Math.max(x, a), b);
+const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const hash2 = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); };
+const vnoise = (x, y) => {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy, ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  const a = hash2(ix, iy), b = hash2(ix + 1, iy), c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+};
+const fbm = (x, y) => vnoise(x, y) * 0.5 + vnoise(x * 2.03, y * 2.03) * 0.25 + vnoise(x * 4.1, y * 4.1) * 0.125 + vnoise(x * 8.3, y * 8.3) * 0.0625;
+
+// ---------- dimensions ----------
+const GR = 1.25, RI = 1.2, BASE_TOP = 0.76, COLLAR = 0.88;
+const CY = BASE_TOP + Math.sqrt(GR * GR - COLLAR * COLLAR);
+const FLOOR = -0.56, VS = 1.12;
+const TRACK = 0.78;
+const HILL = [Math.cos(0.95) * 0.80, Math.sin(0.95) * 0.80];
+const RINK = [0.34, -0.30, 0.165];
+
+// ---------- camera ----------
+const camera = new B.ArcRotateCamera('cam', -Math.PI / 2, 1.42, small ? 7.8 : 6.2, new V3(0, 1.48, 0), scene);
+camera.fov = 0.62; camera.minZ = 0.1; camera.maxZ = 120; camera.layerMask = OUTER;
+
+// ---------- nodes ----------
+const root = new B.TransformNode('root', scene);
+const inner = new B.TransformNode('inner', scene); inner.parent = root; inner.position.y = CY;
+const vil = new B.TransformNode('vil', scene); vil.parent = inner; vil.position.y = FLOOR; vil.scaling.setAll(VS);
+
+// ---------- terrain height (village space, floor = 0) ----------
+function hT(x, z) {
+  const r = Math.hypot(x, z);
+  let h = 0.022 + 0.018 * fbm(x * 5 + 3, z * 5 + 1);
+  h += 0.12 * sstep(0.86, 1.0, r) * (z < 0 ? 0.45 : 1);
+  h += 0.07 * Math.exp(-((x + 0.62) ** 2 + (z + 0.05) ** 2) / 0.012);
+  h += 0.05 * Math.exp(-((x - 0.05) ** 2 + (z + 0.62) ** 2) / 0.01);
+  const ring = Math.exp(-(((r - TRACK) / 0.05) ** 2));
+  h = h + (0.012 - h) * ring;
+  const rk = Math.hypot(x - RINK[0], z - RINK[1]);
+  h = h + (0.012 - h) * sstep(RINK[2] + 0.05, RINK[2], rk);
+  h += 0.36 * Math.exp(-((x - HILL[0]) ** 2 + (z - HILL[1]) ** 2) / 0.034);
+  return h;
+}
+// snow-landing heightmap (terrain + roofs + trees)
+const HN = 128, HM = new Float32Array(HN * HN);
+const hmX = i => (i + 0.5) / HN * 2 - 1;
+for (let j = 0; j < HN; j++) for (let i = 0; i < HN; i++) HM[j * HN + i] = hT(hmX(i), hmX(j));
+function raise(cx, cz, rad, fn) {
+  const i0 = Math.max(0, Math.floor((cx - rad + 1) / 2 * HN)), i1 = Math.min(HN - 1, Math.ceil((cx + rad + 1) / 2 * HN));
+  const j0 = Math.max(0, Math.floor((cz - rad + 1) / 2 * HN)), j1 = Math.min(HN - 1, Math.ceil((cz + rad + 1) / 2 * HN));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { const h = fn(hmX(i), hmX(j)); if (h > HM[j * HN + i]) HM[j * HN + i] = h; }
+}
+const toLocal = (x, z, gx, gz, ry, s) => { const dx = x - gx, dz = z - gz, c = Math.cos(ry), sn = Math.sin(ry); return [(dx * c - dz * sn) / s, (dx * sn + dz * c) / s]; };
+const Hat = (x, z) => { const i = clamp(Math.floor((x + 1) / 2 * HN), 0, HN - 1), j = clamp(Math.floor((z + 1) / 2 * HN), 0, HN - 1); return HM[j * HN + i]; };
+
+// ---------- geometry helpers (everything static is merged into two meshes) ----------
+const lists = { matte: [], glow: [] };
+const mat = (x = 0, y = 0, z = 0, ry = 0, rx = 0, rz = 0, sx = 1, sy = sx, sz = sx) => M4.Compose(new V3(sx, sy, sz), Q.FromEulerAngles(rx, ry, rz), new V3(x, y, z));
+function paint(vd, c, a) {
+  const n = vd.positions.length / 3, arr = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) { arr[i * 4] = c[0]; arr[i * 4 + 1] = c[1]; arr[i * 4 + 2] = c[2]; arr[i * 4 + 3] = a; }
+  vd.colors = arr; return vd;
+}
+function put(vd, c, m, g, kind = 'matte', list) {
+  const t = m && g ? m.multiply(g) : (m || g);
+  if (t) vd.transform(t);
+  paint(vd, c, kind === 'glow' ? rnd() : 1);
+  (list || lists[kind]).push(vd); return vd;
+}
+const box = (w, h, d) => B.CreateBoxVertexData({ width: w, height: h, depth: d });
+const cyl = (h, dt, db, t = 12, o = {}) => B.CreateCylinderVertexData(Object.assign({ height: h, diameterTop: dt, diameterBottom: db, tessellation: t }, o));
+const sph = (d, s = 8) => B.CreateSphereVertexData({ diameter: d, segments: s });
+const tor = (d, t, n = 24) => B.CreateTorusVertexData({ diameter: d, thickness: t, tessellation: n });
+// convex polygon (u,v) extruded along x (u=z) or z (u=x); v = y
+function prism(poly, a0, a1, axis) {
+  let area = 0; for (let i = 0; i < poly.length; i++) { const p = poly[i], q = poly[(i + 1) % poly.length]; area += p[0] * q[1] - q[0] * p[1]; }
+  if (area < 0) poly = poly.slice().reverse();
+  const P = (u, v, w) => axis === 'x' ? [w, v, u] : [u, v, w], N = (nu, nv, nw) => axis === 'x' ? [nw, nv, nu] : [nu, nv, nw];
+  const pos = [], nor = [], uv = [], idx = [];
+  const n = poly.length;
+  for (let i = 0; i < n; i++) {
+    const p = poly[i], q = poly[(i + 1) % n], eu = q[0] - p[0], ev = q[1] - p[1], L = Math.hypot(eu, ev) || 1;
+    const nn = N(ev / L, -eu / L, 0), b = pos.length / 3;
+    pos.push(...P(p[0], p[1], a0), ...P(q[0], q[1], a0), ...P(q[0], q[1], a1), ...P(p[0], p[1], a1));
+    for (let k = 0; k < 4; k++) nor.push(...nn);
+    uv.push(0, 0, 1, 0, 1, 1, 0, 1); idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+  }
+  for (const [w, s] of [[a0, -1], [a1, 1]]) {
+    const b = pos.length / 3;
+    for (const p of poly) { pos.push(...P(p[0], p[1], w)); nor.push(...N(0, 0, s)); uv.push(0, 0); }
+    for (let i = 1; i < n - 1; i++) idx.push(b, b + i, b + i + 1);
+  }
+  const vd = new VD(); vd.positions = pos; vd.normals = nor; vd.uvs = uv; vd.indices = idx; return vd;
+}
+function ragged(vd, h, s, amt = 0.17) {
+  const p = vd.positions;
+  for (let i = 0; i < p.length; i += 3) if (p[i + 1] < -h / 2 + 1e-4) {
+    const a = Math.atan2(p[i + 2], p[i]), k = 1 + amt * Math.sin(a * 9 + s) + amt * 0.5 * Math.sin(a * 17 + s * 2.3);
+    p[i] *= k; p[i + 2] *= k; p[i + 1] -= 0.06 * h * (k - 1) / amt;
+  }
+  return vd;
+}
+const tp = (x, y, z, g) => V3.TransformCoordinates(new V3(x, y, z), g);
+
+// palette
+const SNOW = [0.88, 0.92, 1.0], DARKWOOD = [0.07, 0.04, 0.025], DOOR = [0.22, 0.09, 0.04], WIN = [2.6, 1.35, 0.5];
+const smokeSpots = [];
+
+// ---------- cottage (ridge along x, front faces -z) ----------
+function cottage(x, z, ry, s, o) {
+  const g = mat(x, hT(x, z) - 0.006, z, ry, 0, 0, s);
+  const { w, d, h, p, wall, roof } = o, ov = 0.02, t = 0.012, sl = p / (d / 2);
+  put(box(w, h, d), wall, mat(0, h / 2, 0), g);
+  put(prism([[-d / 2, h], [d / 2, h], [0, h + p]], -w / 2, w / 2, 'x'), wall, null, g);
+  const ez = d / 2 + ov, ey = h - ov * sl;
+  for (const sg of [-1, 1]) {
+    put(prism([[sg * ez, ey], [0, h + p], [0, h + p + t], [sg * ez, ey + t]], -w / 2 - ov, w / 2 + ov, 'x'), roof, null, g);
+    const sz = ez - 0.01, top = h + p + t;
+    put(prism([[sg * sz, top - sz * sl], [0, top], [0, top + 0.016], [sg * sz, top - sz * sl + 0.011]], -w / 2 - ov + 0.004, w / 2 + ov - 0.004, 'x'), SNOW, null, g);
+  }
+  put(cyl(w + 2 * ov - 0.008, 0.024, 0.024, 8), SNOW, mat(0, h + p + t + 0.008, 0, 0, 0, Math.PI / 2), g);
+  // chimney on back slope
+  const cx = w * 0.27, cz = d * 0.2, yb = h + p - cz * sl - 0.01, top = h + p + 0.055;
+  put(box(0.03, top - yb, 0.03), [0.36, 0.13, 0.08], mat(cx, (top + yb) / 2, cz), g);
+  put(box(0.038, 0.012, 0.038), SNOW, mat(cx, top + 0.004, cz), g);
+  put(cyl(0.014, 0.012, 0.014, 8), [0.08, 0.05, 0.04], mat(cx, top + 0.014, cz), g);
+  smokeSpots.push(tp(cx, top + 0.022, cz, g));
+  // timber framing
+  const bt = 0.008, fz = d / 2 + 0.0015, fx = w / 2 + 0.0015;
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) put(box(bt * 1.4, h, bt * 1.4), DARKWOOD, mat(sx * w / 2, h / 2, sz * d / 2), g);
+  for (const yy of [h * 0.5, h - 0.004, 0.006]) {
+    for (const sz of [-1, 1]) put(box(w + 0.004, bt, 0.004), DARKWOOD, mat(0, yy, sz * fz), g);
+    for (const sx of [-1, 1]) put(box(0.004, bt, d + 0.004), DARKWOOD, mat(sx * fx, yy, 0), g);
+  }
+  for (const sz of [-1, 1]) for (const sx of [-1, 1]) {
+    const L = Math.hypot(w * 0.2, h * 0.5), a = Math.atan2(w * 0.2, h * 0.5);
+    put(box(bt * 0.8, L, 0.004), DARKWOOD, mat(sx * w * 0.4, h * 0.75, sz * fz, 0, 0, sx * a), g);
+  }
+  for (const sx of [-1, 1]) {
+    put(box(0.004, p * 0.85, bt), DARKWOOD, mat(sx * fx, h + p * 0.42, 0), g);
+    put(box(0.004, bt, d * 0.7), DARKWOOD, mat(sx * fx, h + p * 0.35, 0), g);
+    put(box(0.004, 0.02, 0.018), WIN, mat(sx * (fx + 0.001), h + p * 0.18 + 0.012, 0.025), g, 'glow');
+  }
+  // door
+  put(box(0.034, 0.062, 0.006), DOOR, mat(-w * 0.08, 0.031, -d / 2 - 0.002), g);
+  put(box(0.042, 0.007, 0.016), SNOW, mat(-w * 0.08, 0.066, -d / 2 - 0.006), g);
+  put(sph(0.009, 6), [3.0, 1.9, 0.8], mat(-w * 0.08 + 0.028, 0.055, -d / 2 - 0.006), g, 'glow');
+  // windows
+  const win = (m) => {
+    put(box(0.03, 0.03, 0.004), WIN, m, null, 'glow');
+    put(box(0.034, 0.004, 0.004), DARKWOOD, mat(0, 0, -0.0025).multiply(m));
+    put(box(0.004, 0.034, 0.004), DARKWOOD, mat(0, 0, -0.0025).multiply(m));
+    put(box(0.04, 0.006, 0.014), SNOW, mat(0, -0.019, -0.004).multiply(m));
+  };
+  for (const xx of [w * 0.28, -w * 0.38]) if (Math.abs(xx + w * 0.08) > 0.04) win(mat(xx, h * 0.6, -d / 2 - 0.002).multiply(g));
+  win(mat(w * 0.25, h * 0.6, d / 2 + 0.002, Math.PI).multiply(g));
+  win(mat(-w * 0.2, h * 0.6, d / 2 + 0.002, Math.PI).multiply(g));
+  for (const sx of [-1, 1]) win(mat(sx * (w / 2 + 0.002), h * 0.6, 0, sx * Math.PI / 2 * -1).multiply(g));
+  const rr = Math.hypot(w, d) / 2 * s + 0.03;
+  raise(x, z, rr, (X, Z) => { const [lx, lz] = toLocal(X, Z, x, z, ry, s); if (Math.abs(lx) > w / 2 + ov || Math.abs(lz) > ez) return -1; return hT(x, z) + (h + p + t + 0.012 - Math.abs(lz) * sl) * s; });
+  return { x, z, r: rr };
+}
+
+// ---------- church (nave ridge along z, tower faces -z) ----------
+const STONE = [0.72, 0.68, 0.62], SLATE = [0.17, 0.2, 0.28];
+let clockAt = null;
+function church(x, z, ry) {
+  const g = mat(x, hT(x, z) - 0.008, z, ry);
+  const w = 0.22, L = 0.4, h = 0.2, p = 0.13, ov = 0.02, t = 0.013, sl = p / (w / 2);
+  put(box(w, h, L), STONE, mat(0, h / 2, 0), g);
+  put(prism([[-w / 2, h], [w / 2, h], [0, h + p]], -L / 2, L / 2, 'z'), STONE, null, g);
+  const ex = w / 2 + ov, ey = h - ov * sl;
+  for (const sg of [-1, 1]) {
+    put(prism([[sg * ex, ey], [0, h + p], [0, h + p + t], [sg * ex, ey + t]], -L / 2 - ov, L / 2 + ov, 'z'), SLATE, null, g);
+    const sx = ex - 0.012, top = h + p + t;
+    put(prism([[sg * sx, top - sx * sl], [0, top], [0, top + 0.016], [sg * sx, top - sx * sl + 0.011]], -L / 2 - ov + 0.006, L / 2 + ov - 0.006, 'z'), SNOW, null, g);
+  }
+  put(cyl(L + 2 * ov - 0.01, 0.026, 0.026, 8), SNOW, mat(0, h + p + t + 0.008, 0, 0, Math.PI / 2), g);
+  // stained-glass windows + buttresses
+  const glass = [[0.4, 0.7, 2.6], [2.6, 0.35, 0.3], [2.6, 1.7, 0.4], [0.4, 2.0, 0.8], [1.8, 0.5, 2.2]];
+  for (const sx of [-1, 1]) {
+    [-0.12, 0, 0.12].forEach((zz, k) => {
+      const c = glass[(k + (sx > 0 ? 2 : 0)) % glass.length];
+      put(box(0.004, 0.075, 0.03), c, mat(sx * (w / 2 + 0.002), 0.1, zz), g, 'glow');
+      put(box(0.004, 0.022, 0.022), c, mat(sx * (w / 2 + 0.002), 0.14, zz, 0, Math.PI / 4), g, 'glow');
+      put(box(0.006, 0.006, 0.036), STONE, mat(sx * (w / 2 + 0.004), 0.06, zz), g);
+    });
+    for (const zz of [-0.18, -0.06, 0.06, 0.18]) put(box(0.026, 0.15, 0.022), STONE, mat(sx * (w / 2 + 0.012), 0.075, zz), g);
+  }
+  // apse
+  put(cyl(h * 0.92, w * 0.84, w * 0.84, 18), STONE, mat(0, h * 0.46, L / 2), g);
+  put(cyl(0.1, 0, w * 0.92, 18), SLATE, mat(0, h * 0.92 + 0.05, L / 2), g);
+  put(cyl(0.05, 0, w * 0.62, 18), SNOW, mat(0, h * 0.92 + 0.078, L / 2), g);
+  // tower
+  const tw = 0.13, th = 0.46, tz = -L / 2 - tw / 2 + 0.02, fz = tz - tw / 2;
+  put(box(tw, th, tw), STONE, mat(0, th / 2, tz), g);
+  for (const yy of [0.2, th - 0.005]) { put(box(tw + 0.014, 0.012, tw + 0.014), [0.6, 0.56, 0.5], mat(0, yy, tz), g); put(box(tw + 0.016, 0.005, tw + 0.016), SNOW, mat(0, yy + 0.008, tz), g); }
+  // belfry openings (lit bell chamber)
+  for (let k = 0; k < 4; k++) {
+    const a = k * Math.PI / 2, ox = Math.sin(a) * (tw / 2 + 0.002), oz = -Math.cos(a) * (tw / 2 + 0.002);
+    put(box(0.036, 0.05, 0.004), [2.4, 1.3, 0.45], mat(ox, th - 0.05, tz + oz, -a), g, 'glow');
+    put(box(0.004, 0.05, 0.005), STONE, mat(ox * 1.02, th - 0.05, tz + oz * 1.02, -a), g);
+    if (k !== 0) { put(cyl(0.003, 0.074, 0.074, 32), [2.8, 2.3, 1.4], mat(ox * 1.01, 0.32, tz + oz * 1.01, -a, Math.PI / 2), g, 'glow'); put(tor(0.08, 0.008, 32), [0.8, 0.58, 0.22], mat(ox * 1.04, 0.32, tz + oz * 1.04, -a, Math.PI / 2), g); }
+  }
+  // front clock (hands animated separately)
+  put(cyl(0.003, 0.082, 0.082, 40), [3.0, 2.4, 1.45], mat(0, 0.32, fz - 0.002, 0, Math.PI / 2), g, 'glow');
+  put(tor(0.088, 0.009, 40), [0.85, 0.62, 0.25], mat(0, 0.32, fz - 0.003, 0, Math.PI / 2), g);
+  for (let k = 0; k < 12; k++) { const a = k / 12 * Math.PI * 2; put(box(0.003, 0.009, 0.002), [0.05, 0.03, 0.02], mat(Math.sin(a) * 0.033, 0.32 + Math.cos(a) * 0.033, fz - 0.0045, 0, 0, -a), g); }
+  clockAt = { p: tp(0, 0.32, fz - 0.006, g), ry };
+  // rose window + door
+  put(cyl(0.003, 0.034, 0.034, 20), [2.4, 0.4, 0.8], mat(0, 0.15, fz - 0.002, 0, Math.PI / 2), g, 'glow');
+  put(tor(0.038, 0.006, 20), STONE, mat(0, 0.15, fz - 0.003, 0, Math.PI / 2), g);
+  put(box(0.04, 0.075, 0.006), DOOR, mat(0, 0.037, fz - 0.002), g);
+  put(cyl(0.006, 0.04, 0.04, 16, { arc: 0.5 }), DOOR, mat(0, 0.075, fz - 0.002, 0, Math.PI / 2, Math.PI / 2), g);
+  put(sph(0.01, 6), [3.0, 1.9, 0.8], mat(0.032, 0.07, fz - 0.008), g, 'glow');
+  put(sph(0.01, 6), [3.0, 1.9, 0.8], mat(-0.032, 0.07, fz - 0.008), g, 'glow');
+  // pinnacles + spire
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+    put(cyl(0.06, 0, 0.018, 4), [0.6, 0.56, 0.5], mat(sx * tw * 0.44, th + 0.03, tz + sz * tw * 0.44, Math.PI / 4), g);
+    put(sph(0.01, 4), [3, 2.2, 1], mat(sx * tw * 0.44, th + 0.064, tz + sz * tw * 0.44), g, 'glow');
+  }
+  put(cyl(0.34, 0, tw * 1.22, 4), [0.2, 0.42, 0.36], mat(0, th + 0.17, tz, Math.PI / 4), g);
+  put(cyl(0.12, 0, tw * 0.62, 4, {}), SNOW, mat(0, th + 0.04, tz, Math.PI / 4, 0, 0, 1.75, 0.6, 1.75), g);
+  put(box(0.004, 0.05, 0.004), [3, 2.2, 0.8], mat(0, th + 0.36, tz), g, 'glow');
+  put(box(0.026, 0.004, 0.004), [3, 2.2, 0.8], mat(0, th + 0.37, tz), g, 'glow');
+  raise(x, z, 0.36, (X, Z) => {
+    const [lx, lz] = toLocal(X, Z, x, z, ry, 1);
+    let hh = -1;
+    if (Math.abs(lx) < ex && Math.abs(lz) < L / 2 + ov) hh = h + p + t + 0.012 - Math.abs(lx) * sl;
+    if (Math.abs(lx) < tw / 2 + 0.01 && Math.abs(lz - tz) < tw / 2 + 0.01) hh = Math.max(hh, th + 0.34 * (1 - Math.max(Math.abs(lx), Math.abs(lz - tz)) / (tw * 0.61)));
+    return hh < 0 ? -1 : hT(x, z) + hh;
+  });
+  return { x: x + Math.sin(ry) * -0.1, z: z - 0.05, r: 0.32 };
+}
+
+// ---------- pine ----------
+const BULBS = [[2.6, 0.25, 0.15], [0.3, 2.2, 0.5], [2.8, 1.8, 0.4], [0.35, 0.7, 2.8], [2.4, 0.4, 1.6]];
+function pine(x, z, H, lit) {
+  const ry = R(0, 6.28), g = mat(x, hT(x, z) - 0.01, z, ry);
+  const gc = [0.03 + R(0, 0.03), 0.12 + R(0, 0.06), 0.07 + R(0, 0.03)];
+  put(cyl(H * 0.2, H * 0.045, H * 0.07, 6), [0.16, 0.08, 0.04], mat(0, H * 0.1, 0), g);
+  const N = H > 0.16 ? 4 : 3;
+  for (let i = 0; i < N; i++) {
+    const f = i / N, ty = H * (0.13 + 0.82 * f * 0.92), th = H * (0.44 - 0.2 * f), dm = H * (0.66 - 0.42 * f), s = R(0, 9);
+    put(ragged(cyl(th, 0, dm, 16), th, s), gc, mat(0, ty + th / 2, 0), g);
+    const sh = th * 0.52;
+    put(ragged(cyl(sh, 0, dm * 0.6, 16), sh, s, 0.2), SNOW, mat(0, ty + th * 0.52 + sh / 2, 0), g);
+  }
+  if (lit) {
+    for (let k = 0; k < 46; k++) {
+      const f = R(0.08, 0.86), yy = H * (0.13 + 0.82 * f), rr = H * (0.66 - 0.42 * f) * 0.5 * (1 - ((f * N) % 1) * 0.85) * 0.98 + 0.004, a = R(0, 6.28);
+      put(sph(0.011, 4), BULBS[k % 5], mat(Math.cos(a) * rr, yy, Math.sin(a) * rr), g, 'glow');
+    }
+    put(sph(0.03, 6), [3.2, 2.4, 0.9], mat(0, H * 1.0 + 0.012, 0), g, 'glow');
+  }
+  const top = H * 1.02, br = H * 0.33;
+  raise(x, z, br, (X, Z) => { const d = Math.hypot(X - x, Z - z); return d > br ? -1 : hT(x, z) + top * (1 - d / br) * 0.9; });
+}
+
+// ---------- lamp, snowman ----------
+function lamp(x, z) {
+  const g = mat(x, hT(x, z) - 0.004, z);
+  put(cyl(0.012, 0.016, 0.02, 8), [0.03, 0.03, 0.035], mat(0, 0.006, 0), g);
+  put(cyl(0.13, 0.006, 0.008, 6), [0.03, 0.03, 0.035], mat(0, 0.07, 0), g);
+  put(box(0.02, 0.026, 0.02), [3.2, 1.9, 0.75], mat(0, 0.146, 0), g, 'glow');
+  put(cyl(0.016, 0, 0.032, 4), [0.03, 0.03, 0.035], mat(0, 0.166, 0, Math.PI / 4), g);
+  put(cyl(0.008, 0, 0.022, 4), SNOW, mat(0, 0.172, 0, Math.PI / 4), g);
+}
+function snowman(x, z) {
+  const g = mat(x, hT(x, z) - 0.01, z, 0.3);
+  put(sph(0.1, 12), SNOW, mat(0, 0.045, 0), g);
+  put(sph(0.074, 12), SNOW, mat(0, 0.122, 0), g);
+  put(sph(0.054, 12), SNOW, mat(0, 0.18, 0), g);
+  for (const sx of [-1, 1]) put(sph(0.008, 4), [0.02, 0.02, 0.02], mat(sx * 0.011, 0.188, -0.024), g);
+  for (const yy of [0.14, 0.12, 0.1]) put(sph(0.008, 4), [0.02, 0.02, 0.02], mat(0, yy, -0.036), g);
+  put(cyl(0.03, 0, 0.011, 8), [1.0, 0.35, 0.05], mat(0, 0.18, -0.038, 0, -Math.PI / 2), g);
+  put(tor(0.056, 0.013, 16), [0.65, 0.04, 0.05], mat(0, 0.155, 0), g);
+  put(box(0.012, 0.04, 0.005), [0.65, 0.04, 0.05], mat(0.02, 0.14, -0.028, 0, 0.2, 0.2), g);
+  put(cyl(0.004, 0.06, 0.06, 16), [0.02, 0.02, 0.025], mat(0, 0.203, 0), g);
+  put(cyl(0.036, 0.036, 0.038, 16), [0.02, 0.02, 0.025], mat(0, 0.222, 0), g);
+  put(cyl(0.006, 0.039, 0.039, 16), [0.6, 0.05, 0.06], mat(0, 0.21, 0), g);
+  for (const sx of [-1, 1]) put(cyl(0.07, 0.003, 0.005, 4), [0.16, 0.08, 0.04], mat(sx * 0.06, 0.135, 0, 0, 0, sx * 1.0), g);
+  raise(x, z, 0.06, (X, Z) => { const d = Math.hypot(X - x, Z - z); return d > 0.05 ? -1 : hT(x, z) + 0.24; });
+}
+
+// ---------- terrain ----------
+{
+  const RN = small ? 40 : 64, SN = small ? 110 : 180, pos = [], col = [], uv = [], idx = [];
+  pos.push(0, hT(0, 0), 0); col.push(...SNOW, 1); uv.push(0.5, 0.5);
+  for (let i = 1; i <= RN; i++) {
+    const r = (i / RN) ** 0.85 * 1.0;
+    for (let j = 0; j < SN; j++) {
+      const a = j / SN * Math.PI * 2, x = Math.cos(a) * r, z = Math.sin(a) * r, y = hT(x, z);
+      pos.push(x, y, z);
+      const n = fbm(x * 30, z * 30);
+      let c = [0.84 + n * 0.12, 0.88 + n * 0.1, 0.97];
+      const path = Math.max(Math.exp(-(((Math.hypot(x - 0.05, z + 0.05) - 0.36) / 0.035) ** 2)), Math.exp(-((x + z * 0.3 - 0.05) ** 2) / 0.0012) * (z < 0 ? 1 : 0));
+      const bed = Math.exp(-(((r - TRACK) / 0.03) ** 2)) * (y < 0.05 ? 1 : 0);
+      const m = Math.max(path * 0.5, bed * 0.85);
+      c = c.map((v, k) => v + ([0.42, 0.44, 0.52][k] - v) * m);
+      col.push(...c, 1); uv.push(x, z);
+    }
+  }
+  for (let j = 0; j < SN; j++) idx.push(0, 1 + j, 1 + (j + 1) % SN);
+  for (let i = 1; i < RN; i++) for (let j = 0; j < SN; j++) {
+    const a = 1 + (i - 1) * SN + j, b = 1 + (i - 1) * SN + (j + 1) % SN, c = a + SN, d = b + SN;
+    idx.push(a, c, b, b, c, d);
+  }
+  const nor = []; VD.ComputeNormals(pos, idx, nor);
+  if (nor[1] < 0) for (let i = 0; i < nor.length; i++) nor[i] = -nor[i];
+  const vd = new VD(); vd.positions = pos; vd.indices = idx; vd.normals = nor; vd.uvs = uv; vd.colors = col;
+  lists.matte.push(vd);
+}
+
+// ---------- village layout ----------
+const blockers = [];
+blockers.push(church(-0.3, 0.3, 0.32));
+blockers.push(cottage(0.53, 0.06, 0.45, 1, { w: 0.2, d: 0.15, h: 0.11, p: 0.08, wall: [0.86, 0.78, 0.6], roof: [0.42, 0.07, 0.05] }));
+blockers.push(cottage(0.02, 0.52, 0.05, 0.95, { w: 0.21, d: 0.14, h: 0.12, p: 0.085, wall: [0.62, 0.7, 0.78], roof: [0.08, 0.2, 0.12] }));
+blockers.push(cottage(-0.6, -0.02, -1.1, 0.9, { w: 0.19, d: 0.15, h: 0.11, p: 0.08, wall: [0.9, 0.7, 0.55], roof: [0.25, 0.12, 0.06] }));
+blockers.push(cottage(-0.42, -0.38, -0.55, 0.82, { w: 0.18, d: 0.14, h: 0.1, p: 0.075, wall: [0.92, 0.85, 0.55], roof: [0.4, 0.06, 0.08] }));
+blockers.push(cottage(0.36, 0.42, 0.75, 0.8, { w: 0.17, d: 0.13, h: 0.1, p: 0.07, wall: [0.8, 0.62, 0.62], roof: [0.15, 0.17, 0.27] }));
+pine(0.08, 0.1, 0.42, true); blockers.push({ x: 0.08, z: 0.1, r: 0.15 });
+snowman(-0.1, -0.5); blockers.push({ x: -0.1, z: -0.5, r: 0.07 });
+blockers.push({ x: RINK[0], z: RINK[1], r: RINK[2] + 0.04 });
+for (const a of [-2.3, -1.65, -0.35, 0.5, 2.0, 3.0]) { const x = 0.05 + Math.cos(a) * 0.27, z = -0.05 + Math.sin(a) * 0.27; lamp(x, z); blockers.push({ x, z, r: 0.03 }); }
+lamp(RINK[0] + 0.2, RINK[1] - 0.06); lamp(-0.25, -0.62);
+{
+  let placed = 0, tries = 0;
+  const want = small ? 34 : 52;
+  while (placed < want && tries++ < 3000) {
+    const a = R(0, 6.28), r = Math.sqrt(R(0.04, 1)) * 0.95, x = Math.cos(a) * r, z = Math.sin(a) * r;
+    if (Math.abs(r - TRACK) < 0.06) continue;
+    if (z < -0.25 && Math.abs(x) < 0.5 && r < 0.72) continue;
+    if (z < -0.4 && Math.abs(x) < 0.75 && r > 0.72) continue;
+    if (blockers.some(b => Math.hypot(x - b.x, z - b.z) < b.r + 0.04)) continue;
+    const onHill = Math.hypot(x - HILL[0], z - HILL[1]) < 0.3, back = z > 0.2;
+    const H = onHill ? R(0.16, 0.26) : r > 0.82 ? R(0.12, 0.24) * (back ? 1.2 : 0.8) : R(0.11, 0.2);
+    pine(x, z, H, false); blockers.push({ x, z, r: H * 0.25 }); placed++;
+  }
+}
+// rink
+{
+  const g = mat(RINK[0], 0.012, RINK[1]);
+  put(tor(RINK[2] * 2 + 0.02, 0.03, 40), SNOW, mat(0, 0.002, 0, 0, 0, 0, 1, 0.6, 1), g);
+  for (let k = 0; k < 16; k++) { const a = k / 16 * Math.PI * 2; put(cyl(0.03, 0.005, 0.005, 5), DARKWOOD, mat(Math.cos(a) * (RINK[2] + 0.012), 0.02, Math.sin(a) * (RINK[2] + 0.012)), g); }
+  for (let k = 0; k < 16; k++) { const a = (k + 0.5) / 16 * Math.PI * 2, L = 2 * Math.PI * (RINK[2] + 0.012) / 16; put(box(0.003, 0.004, L), [0.5, 0.06, 0.05], mat(Math.cos(a) * (RINK[2] + 0.012), 0.03, Math.sin(a) * (RINK[2] + 0.012), -a + Math.PI), g); }
+  for (let k = 0; k < 16; k++) { const a = (k + 0.5) / 16 * Math.PI * 2, L = 2 * Math.PI * (RINK[2] + 0.012) / 16; put(box(0.003, 0.004, L), BULBS[k % 5].map(v => v * 0.8), mat(Math.cos(a) * (RINK[2] + 0.012), 0.036, Math.sin(a) * (RINK[2] + 0.012), -a + Math.PI), g, 'glow'); }
+}
+// railway: rails, ties, tunnel portals
+const hillH = (x, z) => 0.36 * Math.exp(-((x - HILL[0]) ** 2 + (z - HILL[1]) ** 2) / 0.034);
+for (const dr of [-0.017, 0.017]) put(tor(2 * (TRACK + dr), 0.005, small ? 120 : 200), [0.4, 0.4, 0.44], mat(0, 0.02, 0), null);
+for (let k = 0; k < 110; k++) {
+  const a = k / 110 * Math.PI * 2, x = Math.cos(a) * TRACK, z = Math.sin(a) * TRACK;
+  if (hillH(x, z) > 0.07) continue;
+  put(box(0.056, 0.006, 0.012), [0.2, 0.11, 0.06], mat(x, 0.015, z, -a), null);
+}
+{
+  const hA = Math.atan2(HILL[1], HILL[0]);
+  for (const sg of [-1, 1]) {
+    let a = hA; while (hillH(Math.cos(a) * TRACK, Math.sin(a) * TRACK) > 0.085) a += sg * 0.004;
+    const x = Math.cos(a) * TRACK, z = Math.sin(a) * TRACK, tx = -Math.sin(a) * sg, tz = Math.cos(a) * sg;
+    const ry = Math.atan2(tx, tz), g = mat(x, 0.012, z, ry);
+    put(cyl(0.004, 0.11, 0.11, 24), [0.004, 0.004, 0.005], mat(0, 0.02, 0.004, 0, Math.PI / 2), g);
+    put(box(0.11, 0.024, 0.004), [0.004, 0.004, 0.005], mat(0, 0.008, 0.004), g);
+    for (let k = 0; k <= 8; k++) {
+      const t = k / 8 * Math.PI, rr = 0.064;
+      put(box(0.024, 0.02, 0.026), [0.42 + R(0, 0.1), 0.4 + R(0, 0.08), 0.38 + R(0, 0.06)], mat(Math.cos(t) * rr, 0.02 + Math.sin(t) * rr, 0, 0, 0, t - Math.PI / 2), g);
+    }
+    for (const sx of [-1, 1]) put(box(0.022, 0.03, 0.026), [0.45, 0.42, 0.4], mat(sx * 0.064, 0.005, 0), g);
+    put(box(0.17, 0.012, 0.03), SNOW, mat(0, 0.094, -0.004), g);
+  }
+}
+
+// ---------- materials ----------
+function pbr(name, col, metal, rough, o = {}) {
+  const m = new B.PBRMaterial(name, scene);
+  m.albedoColor = col; m.metallic = metal; m.roughness = rough; m.maxSimultaneousLights = 4;
+  if (o.cc) { m.clearCoat.isEnabled = true; m.clearCoat.intensity = o.cc; m.clearCoat.roughness = o.ccr ?? 0.06; }
+  return m;
+}
+const matteM = pbr('matte', new C3(1, 1, 1), 0, 0.78); matteM.backFaceCulling = false;
+B.Effect.ShadersStore.glowVertexShader = `precision highp float; attribute vec3 position; attribute vec4 color;
+uniform mat4 world; uniform mat4 viewProjection; uniform float time; uniform float tw; varying vec3 vC;
+void main(){ float ph = color.a*6.2831; float f = 1. + tw*(0.55*sin(time*(2.5+color.a*5.)+ph*7.) + 0.35*sin(time*7.3+ph*13.)) + 0.04*sin(time*11.+ph*31.);
+  vC = color.rgb*max(f, 0.12); gl_Position = viewProjection*(world*vec4(position,1.)); }`;
+B.Effect.ShadersStore.glowFragmentShader = `precision highp float; varying vec3 vC; void main(){ gl_FragColor = vec4(vC,1.); }`;
+const glowM = new B.ShaderMaterial('glowM', scene, { vertex: 'glow', fragment: 'glow' }, { attributes: ['position', 'color'], uniforms: ['world', 'viewProjection', 'time', 'tw'] });
+glowM.backFaceCulling = false;
+const interior = [];
+function meshFrom(vds, name, material, parent) {
+  const base = vds[0]; if (vds.length > 1) base.merge(vds.slice(1), true);
+  const m = new B.Mesh(name, scene); base.applyToMesh(m); m.material = material; m.parent = parent; m.layerMask = INNER; m.hasVertexAlpha = false;
+  interior.push(m); return m;
+}
+const vMatte = meshFrom(lists.matte, 'village', matteM, vil);
+const vGlow = meshFrom(lists.glow, 'villageGlow', glowM, vil);
+const iceM = pbr('ice', new C3(0.5, 0.66, 0.82), 0, 0.05, { cc: 1, ccr: 0.02 });
+const ice = B.MeshBuilder.CreateDisc('ice', { radius: RINK[2], tessellation: 48 }, scene);
+ice.rotation.x = Math.PI / 2; ice.position.set(RINK[0], 0.014, RINK[1]); ice.parent = vil; ice.material = iceM; ice.layerMask = INNER; interior.push(ice);
+raise(RINK[0], RINK[1], RINK[2], (X, Z) => Math.hypot(X - RINK[0], Z - RINK[1]) < RINK[2] ? 0.016 : -1);
+
+// clock hands
+const clockN = new B.TransformNode('clock', scene); clockN.parent = vil; clockN.position = clockAt.p; clockN.rotation.y = clockAt.ry;
+const hands = [];
+for (const [len, wd] of [[0.026, 0.0045], [0.034, 0.003]]) {
+  const v = box(wd, len, 0.002); v.transform(mat(0, len / 2 - 0.004, 0)); paint(v, [0.03, 0.02, 0.015], 1);
+  const hm = new B.Mesh('hand', scene); v.applyToMesh(hm); hm.parent = clockN; hm.material = matteM; hm.layerMask = INNER; interior.push(hm); hands.push(hm);
+}
+
+// ---------- train ----------
+function vehicle(build) {
+  const l = { matte: [], glow: [] };
+  const P = (vd, c, m, kind = 'matte') => put(vd, c, m, null, kind, l[kind]);
+  build(P);
+  const node = new B.TransformNode('car', scene); node.parent = vil;
+  meshFrom(l.matte, 'carM', matteM, node);
+  if (l.glow.length) meshFrom(l.glow, 'carG', glowM, node);
+  return node;
+}
+const wheels = (P, zs, c) => { for (const zz of zs) for (const sx of [-1, 1]) P(cyl(0.004, 0.022, 0.022, 12), c, mat(sx * 0.021, 0.014, zz, 0, 0, Math.PI / 2)); };
+const cars = [];
+cars.push(vehicle(P => {
+  const RED = [0.55, 0.04, 0.03], BLK = [0.03, 0.03, 0.035], GOLD = [0.9, 0.65, 0.25];
+  P(box(0.034, 0.008, 0.11), BLK, mat(0, 0.014, 0));
+  P(cyl(0.07, 0.032, 0.032, 16), RED, mat(0, 0.04, 0.018, 0, Math.PI / 2));
+  P(cyl(0.012, 0.034, 0.034, 16), BLK, mat(0, 0.04, 0.056, 0, Math.PI / 2));
+  for (const zz of [0.0, 0.03]) P(tor(0.033, 0.003, 16), GOLD, mat(0, 0.04, zz, 0, Math.PI / 2));
+  P(cyl(0.022, 0.014, 0.009, 10), BLK, mat(0, 0.066, 0.042));
+  P(sph(0.012, 6), GOLD, mat(0, 0.058, 0.02));
+  P(box(0.04, 0.04, 0.036), [0.1, 0.3, 0.16], mat(0, 0.046, -0.03));
+  P(box(0.046, 0.005, 0.044), BLK, mat(0, 0.068, -0.03));
+  P(box(0.042, 0.012, 0.012), [2.6, 1.5, 0.5], mat(0, 0.052, -0.03), 'glow');
+  P(cyl(0.008, 0.012, 0.012, 10), [3.2, 2.6, 1.6], mat(0, 0.05, 0.064, 0, Math.PI / 2), 'glow');
+  P(prism([[0.05, 0.004], [0.072, 0.004], [0.05, 0.022]], -0.016, 0.016, 'x'), RED, null);
+  wheels(P, [-0.03, 0.0, 0.028], RED);
+}));
+cars.push(vehicle(P => {
+  P(box(0.04, 0.032, 0.06), [0.08, 0.08, 0.09], mat(0, 0.03, 0));
+  P(box(0.034, 0.01, 0.05), [0.02, 0.02, 0.02], mat(0, 0.05, 0));
+  P(box(0.03, 0.006, 0.044), SNOW, mat(0, 0.057, 0));
+  wheels(P, [-0.018, 0.018], [0.55, 0.04, 0.03]);
+}));
+for (const cc of [[0.08, 0.24, 0.14], [0.45, 0.06, 0.06], [0.1, 0.16, 0.38]]) cars.push(vehicle(P => {
+  P(box(0.042, 0.04, 0.09), cc, mat(0, 0.036, 0));
+  P(cyl(0.094, 0.05, 0.05, 16, { arc: 0.5 }), [0.06, 0.05, 0.05], mat(0, 0.056, 0, 0, Math.PI / 2, Math.PI / 2), 'matte');
+  P(box(0.04, 0.006, 0.07), SNOW, mat(0, 0.072, 0));
+  P(box(0.0446, 0.004, 0.092), [0.9, 0.65, 0.25], mat(0, 0.024, 0));
+  for (const sx of [-1, 1]) for (let k = 0; k < 4; k++) P(box(0.003, 0.013, 0.014), [2.4, 1.4, 0.55], mat(sx * 0.0215, 0.041, -0.03 + k * 0.02), 'glow');
+  wheels(P, [-0.03, 0.03], [0.05, 0.05, 0.05]);
+}));
+const carGap = [0, 0.1, 0.18, 0.285, 0.39];
+
+// ---------- skaters ----------
+const skaters = [];
+for (const [coat, hat] of [[[0.6, 0.05, 0.08], [0.9, 0.9, 0.9]], [[0.1, 0.25, 0.6], [0.8, 0.15, 0.1]], [[0.45, 0.1, 0.5], [0.95, 0.8, 0.2]], [[0.05, 0.4, 0.3], [0.9, 0.9, 0.9]]]) {
+  skaters.push(vehicle(P => {
+    for (const sx of [-1, 1]) P(cyl(0.024, 0.004, 0.005, 5), [0.04, 0.04, 0.06], mat(sx * 0.004, 0.012, 0, 0, 0, sx * 0.12));
+    P(cyl(0.032, 0.012, 0.024, 10), coat, mat(0, 0.038, 0));
+    P(sph(0.016, 8), [0.92, 0.72, 0.58], mat(0, 0.062, 0));
+    P(cyl(0.014, 0, 0.016, 8), hat, mat(0, 0.074, 0));
+    P(tor(0.016, 0.005, 10), hat, mat(0, 0.053, 0));
+    for (const sx of [-1, 1]) P(cyl(0.022, 0.004, 0.005, 5), coat, mat(sx * 0.014, 0.04, 0, 0, 0, sx * 0.9));
+  }));
+}
+
+// ---------- room: backdrop, table ----------
+B.Effect.ShadersStore.bgVertexShader = `precision highp float; attribute vec3 position; uniform mat4 worldViewProjection; varying vec3 vP;
+void main(){ vP = position; gl_Position = worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.bgFragmentShader = `precision highp float; varying vec3 vP; uniform float time;
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
+float fbm(vec2 p){ float s=0., a=.5; for(int i=0;i<5;i++){ s+=a*noise(p); p*=2.03; a*=.5; } return s; }
+vec3 dirOf(float az, float el){ return vec3(sin(az)*cos(el), sin(el), cos(az)*cos(el)); }
+vec3 pal(float i){ float k = mod(i,5.);
+  return k<1.? vec3(2.2,.22,.12) : k<2.? vec3(.25,1.7,.45) : k<3.? vec3(2.3,1.45,.35) : k<4.? vec3(.3,.6,2.4) : vec3(2.,.3,1.3); }
+float bok(vec3 d, vec3 c, float r){ float a = sqrt(max(2.-2.*dot(d,c),0.)); float disc = smoothstep(r, r*.8, a); return disc*(.55 + .45*smoothstep(r*.45, r*.95, a)); }
+void main(){
+  vec3 d = normalize(vP);
+  float az = atan(d.x, d.z), el = asin(clamp(d.y,-1.,1.));
+  vec3 col = mix(vec3(.024,.011,.012), vec3(.05,.022,.02), smoothstep(-.3,.4,el)) * (.85+.3*fbm(vec2(az,el)*6.));
+  float WC = .02, WH = .34, WW = .64;
+  float wx = abs(az)/WW, wy = (el-WC)/WH, wm = max(wx, abs(wy));
+  if (wm < 1.) {
+    vec3 sky = mix(vec3(.02,.04,.1), vec3(.004,.008,.03), clamp((el+.1)/.45,0.,1.));
+    vec3 md = dirOf(.42,.13); float mdot = dot(d, md);
+    sky += vec3(1.5,1.45,1.3)*smoothstep(.99955,.9997,mdot) + vec3(.12,.14,.24)*pow(max(mdot,0.),500.) + vec3(.03,.045,.09)*pow(max(mdot,0.),25.);
+    float hz = -.11 + .05*noise(vec2(az*5.,1.)) + .02*noise(vec2(az*19.,3.));
+    float tr = hz + .06*smoothstep(.55,.0,abs(fract(az*26.)-.5))*step(.45,noise(vec2(floor(az*26.),7.)))*(.5+.5*hash(vec2(floor(az*26.),2.)));
+    if (el < tr) {
+      sky = (el < hz ? vec3(.05,.07,.13) : vec3(.012,.02,.03))*(.75+.3*noise(vec2(az*60.,el*60.)));
+      vec2 g = vec2(az*120., el*120.); vec2 gi = floor(g);
+      if (hash(gi) > .965 && el < hz-.01) sky += pal(floor(hash(gi+3.)*5.))*.7*smoothstep(.4,.1,length(fract(g)-.5));
+      if (hash(gi+9.) > .975 && el < hz-.01) sky += vec3(2.2,1.2,.45)*smoothstep(.35,.1,length(fract(g)-.5));
+    }
+    for (int k=0;k<3;k++){ float fk=float(k), sc=50.+fk*35.;
+      vec2 sp = vec2(az*sc + sin(time*.4+el*9.+fk)*.5, el*sc + time*(1.2+fk*.7));
+      vec2 si = floor(sp);
+      if (hash(si+fk*17.) > .78) { vec2 f = fract(sp)-.5-(vec2(hash(si+3.),hash(si+7.))-.5)*.6; sky += vec3(.45,.5,.6)*smoothstep(.16,0.,length(f))*(.35+fk*.25); } }
+    float edge = 1. - wm;
+    float fr = fbm(vec2(az,el)*24.)*.6 + fbm(vec2(az,el)*80.)*.4;
+    float mull = min(abs(az), abs(el-WC-.06));
+    float frost = max(smoothstep(.22,.0,edge - fr*.2), smoothstep(.06,.0,mull - fr*.05)*.6);
+    vec3 fc = vec3(.07,.09,.16) + vec3(.12,.15,.22)*fbm(vec2(az,el)*40.);
+    sky = mix(sky, fc, clamp(frost,0.,1.)*.9);
+    col = sky;
+    if (mull < .011) col = vec3(.03,.017,.011);
+  } else if (wm < 1.07) col = vec3(.045,.025,.016)*(1.+.4*fbm(vec2(az*40.,el*3.)));
+  // garland festoon
+  for (int i=0;i<34;i++){ float fi=float(i), u=fi/33.;
+    float a = mix(-1.15,1.15,u), e = WC+WH+.05 - .075*abs(sin(u*3.14159*4.)) + .012*sin(fi*2.7);
+    float tw = .7+.3*sin(time*(.6+hash(vec2(fi,5.)))+fi*2.1);
+    col += pal(fi)*.55*tw*bok(d, dirOf(a,e), .034+.012*hash(vec2(fi,2.)));
+  }
+  for (int i=0;i<24;i++){ float fi=float(i), sd = i<12 ? -1. : 1., k = mod(fi,12.);
+    float a = sd*(WW+.07+.015*sin(fi*1.7)), e = WC+WH+.02 - k*.06;
+    float tw = .7+.3*sin(time*(.5+hash(vec2(fi,8.)))+fi*1.3);
+    col += pal(fi+2.)*.5*tw*bok(d, dirOf(a,e), .03+.01*hash(vec2(fi,4.)));
+  }
+  for (int i=0;i<10;i++){ float fi=float(i); float a = (hash(vec2(fi,11.))-.5)*2.6, e = WC - WH*.6 + hash(vec2(fi,13.))*WH*.5;
+    if (abs(a) > WW*.8) col += vec3(1.6,.95,.4)*.3*bok(d, dirOf(a,e), .06+.03*hash(vec2(fi,17.))); }
+  vec3 ld = dirOf(3.14159+.6,.38); float l = dot(d,ld);
+  col += vec3(3.4,2.3,1.3)*smoothstep(.986,.993,l) + vec3(.35,.2,.1)*pow(max(l,0.),6.) + vec3(.12,.07,.035)*max(l,0.);
+  vec3 ld2 = dirOf(3.14159-.9,.2); col += vec3(.5,.6,1.)*.7*smoothstep(.994,.997,dot(d,ld2));
+  if (el < -.2) col = mix(col, vec3(.05,.028,.016), smoothstep(-.2,-.35,el));
+  gl_FragColor = vec4(col,1.);
+}`;
+const bgMat = new B.ShaderMaterial('bgM', scene, { vertex: 'bg', fragment: 'bg' }, { attributes: ['position'], uniforms: ['worldViewProjection', 'time'] });
+bgMat.backFaceCulling = false;
+const bg = B.MeshBuilder.CreateSphere('bg', { diameter: 70, segments: 32 }, scene); bg.material = bgMat; bg.position.y = CY; bg.isPickable = false;
+
+function dynTex(name, w, h, draw) {
+  const t = new B.DynamicTexture(name, { width: w, height: h }, scene, true);
+  const g = t.getContext(); draw(g, w, h); t.update(); t.wrapU = t.wrapV = B.Texture.WRAP_ADDRESSMODE; t.anisotropicFilteringLevel = 8; return t;
+}
+function woodRGB(x, y, dark) {
+  const n = fbm(x * 0.012, y * 0.0018) * 6 + x * 0.03;
+  const ring = 0.5 + 0.5 * Math.sin(n * 6.2831 + fbm(x * 0.05, y * 0.01) * 4);
+  const fine = vnoise(x * 0.9, y * 0.02);
+  const k = 0.55 + 0.3 * ring * ring + 0.15 * fine;
+  return dark ? [165 * k, 82 * k, 40 * k] : [120 * k, 66 * k, 34 * k];
+}
+const tableTex = dynTex('table', 512, 512, (g, w, h) => {
+  const id = g.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const plank = Math.floor(x / 128), c = woodRGB(x + plank * 300, y + plank * 777, false), seam = (x % 128) < 2 ? 0.45 : 1;
+    const i = (y * w + x) * 4; id.data[i] = c[0] * seam; id.data[i + 1] = c[1] * seam; id.data[i + 2] = c[2] * seam; id.data[i + 3] = 255;
+  }
+  g.putImageData(id, 0, 0);
+});
+tableTex.uScale = 3; tableTex.vScale = 3;
+const tableM = pbr('tableM', new C3(0.75, 0.75, 0.75), 0, 0.42, { cc: 0.25, ccr: 0.25 }); tableM.albedoTexture = tableTex;
+const table = B.MeshBuilder.CreateBox('table', { width: 11, height: 0.2, depth: 8.6 }, scene);
+table.position.set(0, -0.1, -1.7); table.material = tableM; table.receiveShadows = true;
+
+// contact shadow + caustic on the table
+B.Effect.ShadersStore.decalVertexShader = `precision highp float; attribute vec3 position; attribute vec2 uv; uniform mat4 worldViewProjection; varying vec2 vUV;
+void main(){ vUV = uv; gl_Position = worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.shadowFragmentShader = `precision highp float; varying vec2 vUV; uniform float amt;
+void main(){ float r = length(vUV-.5)*2.; gl_FragColor = vec4(0.,0.,0., amt*smoothstep(1.,.62,r)); }`;
+B.Effect.ShadersStore.causticFragmentShader = `precision highp float; varying vec2 vUV; uniform float time; uniform float amt;
+void main(){ vec2 p = (vUV-.5)*2.; float r = length(p*vec2(1.,1.25));
+  float core = exp(-r*r*9.), ring = exp(-pow((r-.42)*7.,2.))*.35;
+  float wob = .85+.15*sin(atan(p.y,p.x)*7.+time*.6);
+  vec3 c = vec3(.75,.85,1.)*core*1.1 + vec3(1.,.62,.3)*ring*wob + vec3(.5,.3,.7)*exp(-pow((r-.62)*6.,2.))*.12;
+  gl_FragColor = vec4(c*amt, 1.); }`;
+const shadowM = new B.ShaderMaterial('shadowM', scene, { vertex: 'decal', fragment: 'shadow' }, { attributes: ['position', 'uv'], uniforms: ['worldViewProjection', 'amt'], needAlphaBlending: true });
+shadowM.disableDepthWrite = true; shadowM.setFloat('amt', 0.85);
+const shadowD = B.MeshBuilder.CreateGround('cshadow', { width: 3.3, height: 3.3 }, scene); shadowD.position.y = 0.003; shadowD.material = shadowM;
+const causticM = new B.ShaderMaterial('causticM', scene, { vertex: 'decal', fragment: 'caustic' }, { attributes: ['position', 'uv'], uniforms: ['worldViewProjection', 'time', 'amt'], needAlphaBlending: true });
+causticM.alphaMode = B.Engine.ALPHA_ADD; causticM.disableDepthWrite = true; causticM.setFloat('amt', 0.35);
+const caustic = B.MeshBuilder.CreateGround('caustic', { width: 1.5, height: 0.9 }, scene); caustic.position.set(0.32, 0.004, -1.9); caustic.material = causticM;
+
+// ---------- carved wooden base ----------
+const K = 16;
+function carveH(u, v) { // u around (0..1), v up (0..1)
+  if (v > 0.86) return 0.5 + 0.5 * Math.sin(6.2831 * (u * K * 5 + v * 6));
+  if (v < 0.13) { const dx = ((u * K * 3) % 1) - 0.5, dy = (v - 0.065) / 0.13; const d = Math.hypot(dx, dy * 1.6); return Math.sqrt(Math.max(0, 1 - (d / 0.45) ** 2)); }
+  const uu = (u * K) % 1, x = uu - 0.5, y0 = 0.2, y1 = 0.62;
+  const cy = clamp(v, y0, y1), dcap = Math.hypot(x, (v - cy) * 1.1);
+  let h = 0.85;
+  if (dcap < 0.3) h = 0.85 - 0.75 * Math.sqrt(1 - (dcap / 0.3) ** 2);
+  const lx = Math.abs(uu < 0.5 ? uu : uu - 1), ly = (v - 0.74) / 0.1; // acanthus leaf between flutes, near top
+  const leaf = 1 - Math.hypot(lx / (0.16 * (1 - Math.abs(ly) * 0.6) + 1e-3), ly);
+  if (leaf > 0) h = Math.max(h, 0.85 + 0.15 * Math.sqrt(leaf));
+  if (v > 0.66 && v < 0.84 && dcap > 0.3 && leaf <= 0) h = 0.55 + 0.3 * Math.abs(Math.sin(6.2831 * (u * K * 2 + 0.25)));
+  return h;
+}
+const CW = 256, CH = 1024;
+const carveA = dynTex('carveA', CW, CH, (g, w, h) => {
+  const id = g.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const u = y / h, v = x / w, hh = carveH(u, v), c = woodRGB(y * 0.5, x * 6, true), ao = 0.22 + 0.78 * Math.pow(hh, 1.6);
+    const i = (y * w + x) * 4; id.data[i] = c[0] * ao; id.data[i + 1] = c[1] * ao; id.data[i + 2] = c[2] * ao; id.data[i + 3] = 255;
+  }
+  g.putImageData(id, 0, 0);
+});
+const carveN = dynTex('carveN', CW, CH, (g, w, h) => {
+  const id = g.createImageData(w, h), e = 1 / h, ev = 1 / w, s = 7;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const u = y / h, v = x / w;
+    const dy = (carveH((u + e) % 1, v) - carveH((u - e + 1) % 1, v)) * s, dx = (carveH(u, Math.min(v + ev, 1)) - carveH(u, Math.max(v - ev, 0))) * s * 0.25;
+    const L = Math.hypot(dx, dy, 1), i = (y * w + x) * 4;
+    id.data[i] = (-dx / L * 0.5 + 0.5) * 255; id.data[i + 1] = (-dy / L * 0.5 + 0.5) * 255; id.data[i + 2] = (1 / L * 0.5 + 0.5) * 255; id.data[i + 3] = 255;
+  }
+  g.putImageData(id, 0, 0);
+});
+const woodPlainTex = dynTex('woodPlain', 512, 256, (g, w, h) => {
+  const id = g.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const c = woodRGB(x * 2, y * 3, true), i = (y * w + x) * 4; id.data[i] = c[0]; id.data[i + 1] = c[1]; id.data[i + 2] = c[2]; id.data[i + 3] = 255; }
+  g.putImageData(id, 0, 0);
+});
+const woodM = pbr('wood', new C3(1, 1, 1), 0, 0.42, { cc: 1, ccr: 0.07 }); woodM.albedoTexture = woodPlainTex;
+const carvedM = pbr('carved', new C3(1.15, 1.15, 1.15), 0, 0.5, { cc: 0.55, ccr: 0.12 }); carvedM.albedoTexture = carveA; carvedM.bumpTexture = carveN; carvedM.bumpTexture.level = 1.0;
+const brassM = pbr('brass', new C3(0.95, 0.72, 0.4), 1, 0.24);
+const baseMeshes = [];
+function lathe(name, pts, material) {
+  const m = B.MeshBuilder.CreateLathe(name, { shape: pts.map(p => new V3(p[0], p[1], 0)), tessellation: 128, sideOrientation: B.Mesh.DOUBLESIDE }, scene);
+  m.material = material; m.parent = root; baseMeshes.push(m); return m;
+}
+lathe('foot', [[0, 0], [1.36, 0], [1.39, 0.015], [1.4, 0.05], [1.385, 0.08], [1.33, 0.1], [1.29, 0.125], [1.3, 0.16], [1.28, 0.19], [1.235, 0.215]], woodM);
+const body = lathe('body', [[1.235, 0.215], [1.243, 0.25], [1.25, 0.3], [1.252, 0.36], [1.25, 0.44], [1.24, 0.5], [1.22, 0.55], [1.185, 0.585]], carvedM);
+lathe('neck', [[1.185, 0.585], [1.2, 0.6], [1.2, 0.635], [1.13, 0.655], [1.05, 0.68], [1.0, 0.71], [1.005, 0.735], [0.96, 0.76], [0.87, 0.76], [0.86, 0.7], [0, 0.7]], woodM);
+for (const [d, t, y] of [[2 * 0.968, 0.026, 0.752], [2 * 1.232, 0.016, 0.215], [2 * 1.19, 0.018, 0.588], [2 * 1.395, 0.012, 0.05]]) {
+  const r = B.MeshBuilder.CreateTorus('ring', { diameter: d, thickness: t, tessellation: 128 }, scene); r.position.y = y; r.parent = root; r.material = brassM; baseMeshes.push(r);
+}
+// brass plaque (curved, facing the camera)
+{
+  const tex = dynTex('plaque', 1024, 256, (g, w, h) => {
+    const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, '#f2cf8a'); gr.addColorStop(0.5, '#c99a52'); gr.addColorStop(1, '#a87a3c');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+    g.strokeStyle = 'rgba(70,40,10,.8)'; g.lineWidth = 6; g.strokeRect(18, 18, w - 36, h - 36);
+    g.lineWidth = 2; g.strokeRect(32, 32, w - 64, h - 64);
+    g.fillStyle = 'rgba(60,34,10,.92)'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = '600 92px Georgia, "Times New Roman", serif'; g.fillText('WINTER  VILLAGE', w / 2, h / 2 - 10);
+    g.font = 'italic 34px Georgia, serif'; g.fillText('~ a music box ~', w / 2, h / 2 + 62);
+    for (const x of [60, w - 60]) { g.beginPath(); g.arc(x, h / 2, 12, 0, 7); g.fill(); }
+  });
+  const pos = [], nor = [], uv = [], idx = [], NU = 40, NV = 2, W = 0.21, r = 1.258, y0 = 0.32, y1 = 0.46;
+  for (let j = 0; j <= NV; j++) for (let i = 0; i <= NU; i++) {
+    const u = i / NU, v = j / NV, ph = -W + 2 * W * u;
+    pos.push(r * Math.sin(ph), y0 + (y1 - y0) * v, -r * Math.cos(ph)); nor.push(Math.sin(ph), 0, -Math.cos(ph)); uv.push(u, v);
+  }
+  for (let j = 0; j < NV; j++) for (let i = 0; i < NU; i++) { const a = j * (NU + 1) + i, b = a + 1, c = a + NU + 1, d = c + 1; idx.push(a, b, c, b, d, c); }
+  const vd = new VD(); vd.positions = pos; vd.normals = nor; vd.uvs = uv; vd.indices = idx;
+  const pm = new B.Mesh('plaque', scene); vd.applyToMesh(pm); pm.parent = root; pm.rotation.y = 0;
+  const m = pbr('plaqueM', new C3(1, 1, 1), 0.75, 0.32); m.albedoTexture = tex; m.backFaceCulling = false; pm.material = m; baseMeshes.push(pm);
+}
+// wind-up key
+const keyN = new B.TransformNode('key', scene); keyN.parent = root;
+const KPHI = 1.05; keyN.position.set(1.25 * Math.sin(KPHI), 0.4, -1.25 * Math.cos(KPHI)); keyN.rotation.y = Math.PI / 2 - KPHI;
+const keySpin = new B.TransformNode('keySpin', scene); keySpin.parent = keyN;
+{
+  const add = (m) => { m.parent = keySpin; m.material = brassM; baseMeshes.push(m); return m; };
+  const esc = add(B.MeshBuilder.CreateCylinder('kesc', { height: 0.014, diameter: 0.09, tessellation: 32 }, scene)); esc.rotation.z = Math.PI / 2; esc.position.x = 0.004;
+  const sh = add(B.MeshBuilder.CreateCylinder('kshaft', { height: 0.14, diameter: 0.024, tessellation: 16 }, scene)); sh.rotation.z = Math.PI / 2; sh.position.x = 0.075;
+  const col = add(B.MeshBuilder.CreateTorus('kcol', { diameter: 0.034, thickness: 0.012, tessellation: 24 }, scene)); col.rotation.z = Math.PI / 2; col.position.x = 0.1;
+  const boss = add(B.MeshBuilder.CreateSphere('kboss', { diameter: 0.045, segments: 12 }, scene)); boss.position.x = 0.15;
+  for (const sy of [-1, 1]) {
+    const loop = add(B.MeshBuilder.CreateTorus('kloop', { diameter: 0.09, thickness: 0.02, tessellation: 32 }, scene));
+    loop.rotation.x = Math.PI / 2; loop.scaling.set(1.15, 1, 0.9); loop.position.set(0.16, sy * 0.055, 0);
+  }
+}
+baseMeshes.forEach(m => m.receiveShadows = true);
+
+// ---------- glass ----------
+B.Effect.ShadersStore.glassVertexShader = `precision highp float; attribute vec3 position; attribute vec3 normal; uniform mat4 world; uniform mat4 viewProjection; varying vec3 vW; varying vec3 vN;
+void main(){ vec4 w = world*vec4(position,1.); vW = w.xyz; vN = normalize(mat3(world)*normal); gl_Position = viewProjection*w; }`;
+B.Effect.ShadersStore.glassFragmentShader = `precision highp float; varying vec3 vW; varying vec3 vN;
+uniform sampler2D sceneTex; uniform samplerCube envTex; uniform mat4 viewProjection; uniform vec3 camPos; uniform vec3 center; uniform vec3 L1; uniform vec3 L2; uniform float envBoost;
+vec2 refrUV(vec3 I, vec3 N, float eta, vec3 fwd){ vec3 d = refract(I, N, eta); if (dot(d,d) < 1e-4) d = I;
+  float t = dot(center - vW, fwd) / max(dot(d, fwd), .2); vec4 c = viewProjection*vec4(vW + d*t*1.25, 1.); return c.xy/c.w*.5+.5; }
+void main(){
+  vec3 N = normalize(vN), V = normalize(camPos - vW), I = -V; float ndv = clamp(dot(N,V),0.,1.);
+  vec3 fwd = normalize(center - camPos);
+  vec3 col = vec3(texture2D(sceneTex, refrUV(I,N,1./1.322,fwd)).r, texture2D(sceneTex, refrUV(I,N,1./1.33,fwd)).g, texture2D(sceneTex, refrUV(I,N,1./1.338,fwd)).b);
+  float rim = 1. - ndv;
+  col *= mix(vec3(1.), vec3(.55,.74,.74), smoothstep(.5,1.,rim));
+  vec3 Rf = reflect(I, N);
+  vec3 env = textureCube(envTex, Rf).rgb*envBoost;
+  float F = .035 + .965*pow(rim, 4.5);
+  float s1 = max(dot(Rf, L1), 0.), s2 = max(dot(Rf, L2), 0.);
+  float sp = pow(s1, 3000.)*22. + pow(s1, 300.)*.12 + pow(s2, 2000.)*8.;
+  gl_FragColor = vec4(col*(1.-F) + env*F + vec3(1.,.92,.82)*sp, 1.);
+}`;
+const glassM = new B.ShaderMaterial('glassM', scene, { vertex: 'glass', fragment: 'glass' }, { attributes: ['position', 'normal'], uniforms: ['world', 'viewProjection', 'camPos', 'center', 'L1', 'L2', 'envBoost'], samplers: ['sceneTex', 'envTex'] });
+const glass = B.MeshBuilder.CreateSphere('glass', { diameter: 2 * GR, segments: 64 }, scene); glass.parent = inner; glass.material = glassM;
+
+// ---------- snow / glitter flakes ----------
+const NF = small ? 3000 : 6500;
+const fp = new Float32Array(NF * 3), fv = new Float32Array(NF * 3), fset = new Uint8Array(NF), fsink = new Float32Array(NF), fdat = new Float32Array(NF * 2);
+for (let i = 0; i < NF; i++) {
+  let x, y, z; do { x = R(-1, 1); y = R(-1, 1); z = R(-1, 1); } while (x * x + y * y + z * z > 1 || y * (RI - 0.05) < FLOOR + 0.15);
+  fp[i * 3] = x * (RI - 0.05); fp[i * 3 + 1] = y * (RI - 0.05); fp[i * 3 + 2] = z * (RI - 0.05);
+  const gl = rnd() < 0.24;
+  fdat[i * 2] = gl ? R(0.009, 0.014) : R(0.007, 0.019) * (rnd() < 0.1 ? 1.5 : 1);
+  fdat[i * 2 + 1] = gl ? 1 + rnd() * 0.999 : rnd() * 0.999;
+  fsink[i] = gl ? R(0.06, 0.1) : R(0.028, 0.06);
+}
+B.Effect.ShadersStore.flakeVertexShader = `precision highp float; attribute vec3 position; attribute vec2 aData;
+uniform mat4 world; uniform mat4 viewProjection; uniform vec3 camPos; uniform float pxs; uniform float time; varying vec4 vC;
+void main(){ vec4 wp = world*vec4(position,1.); gl_Position = viewProjection*wp; float d = length(wp.xyz-camPos);
+  float ph = fract(aData.y); bool gl = aData.y >= 1.;
+  gl_PointSize = max(1.6, aData.x*pxs/d);
+  vec3 c = vec3(.86,.9,1.)*(.75+.25*ph);
+  float warm = clamp(1.-length(position.xz)*1.2,0.,1.)*clamp(-position.y*1.5,0.,1.);
+  c = mix(c, vec3(1.,.82,.6), warm*.35);
+  float a = .85;
+  if (gl) { float k = floor(ph*4.); vec3 gc = k<1.? vec3(1.,.8,.4) : k<2.? vec3(.85,.9,1.) : k<3.? vec3(1.,.55,.75) : vec3(.55,.9,1.);
+    float sp = pow(.5+.5*sin(time*(3.+ph*7.)+ph*80.+position.y*20.), 24.);
+    c = gc*(.55 + sp*3.2); a = .9; gl_PointSize *= .85 + sp*.5; }
+  vC = vec4(c, a); }`;
+B.Effect.ShadersStore.flakeFragmentShader = `precision highp float; varying vec4 vC;
+void main(){ vec2 p = gl_PointCoord-.5; float r = length(p); float a = smoothstep(.5,.15,r); if (a < .01) discard; gl_FragColor = vec4(vC.rgb, vC.a*a); }`;
+const flakeM = new B.ShaderMaterial('flakeM', scene, { vertex: 'flake', fragment: 'flake' }, { attributes: ['position', 'aData'], uniforms: ['world', 'viewProjection', 'camPos', 'pxs', 'time'], needAlphaBlending: true });
+flakeM.pointsCloud = true; flakeM.disableDepthWrite = true; flakeM.backFaceCulling = false;
+const flakes = new B.Mesh('flakes', scene);
+{ const vd = new VD(); vd.positions = fp; vd.indices = Array.from({ length: NF }, (_, i) => i); vd.applyToMesh(flakes, true); }
+flakes.setVerticesData('aData', fdat, false, 2);
+flakes.parent = inner; flakes.material = flakeM; flakes.alwaysSelectAsActiveMesh = true; flakes.layerMask = INNER; flakes.isPickable = false; interior.push(flakes);
+
+// ---------- chimney smoke & steam ----------
+const puffTex = dynTex('puff', 64, 64, (g, w) => { const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32); gr.addColorStop(0, 'rgba(255,255,255,.9)'); gr.addColorStop(0.5, 'rgba(255,255,255,.3)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, w, w); });
+puffTex.hasAlpha = true;
+const emitters = [];
+function smoke(pos, parent, rate, local) {
+  const e = new B.Mesh('em', scene); e.parent = parent; e.position = pos; e.isVisible = false; e.layerMask = INNER; emitters.push(e);
+  const ps = new B.ParticleSystem('smoke', small ? 30 : 60, scene);
+  ps.particleTexture = puffTex; ps.emitter = e; ps.isLocal = local;
+  ps.minEmitBox = new V3(-0.003, 0, -0.003); ps.maxEmitBox = new V3(0.003, 0, 0.003);
+  ps.color1 = new B.Color4(0.6, 0.6, 0.66, 0.16); ps.color2 = new B.Color4(0.5, 0.5, 0.56, 0.1); ps.colorDead = new B.Color4(0.3, 0.3, 0.35, 0);
+  ps.minSize = 0.01; ps.maxSize = 0.018; ps.minLifeTime = 1.4; ps.maxLifeTime = 2.4; ps.emitRate = rate;
+  ps.addSizeGradient(0, 0.6); ps.addSizeGradient(1, 1.8);
+  ps.direction1 = new V3(-0.012, 0.05, -0.012); ps.direction2 = new V3(0.02, 0.07, 0.012); ps.minEmitPower = 0.5; ps.maxEmitPower = 0.9;
+  ps.gravity = new V3(0.006, 0.006, 0); ps.updateSpeed = 0.016; ps.blendMode = B.ParticleSystem.BLENDMODE_STANDARD;
+  ps.preWarmCycles = 200; ps.start(); return ps;
+}
+smokeSpots.forEach(p => smoke(p, vil, 6, true));
+smoke(new V3(0, 0.08, 0.042), cars[0], 14, false);
+
+// ---------- lights, environment, shadows ----------
+const moonDir = new V3(0.42, -0.6, -0.68).normalize();
+const moon = new B.DirectionalLight('moon', moonDir, scene);
+moon.position = new V3(0, CY, 0).subtract(moonDir.scale(8)); moon.diffuse = new C3(0.55, 0.68, 1.0); moon.intensity = 2.2; moon.specular = new C3(0.6, 0.7, 1);
+const lamp1 = new B.PointLight('lamp', new V3(-2.6, 3.6, -4.6), scene); lamp1.diffuse = new C3(1, 0.7, 0.42); lamp1.intensity = 48;
+const vLight = new B.PointLight('vlight', new V3(0.1, CY - 0.38, -0.2), scene); vLight.diffuse = new C3(1, 0.58, 0.28); vLight.intensity = 0.3; vLight.range = 1.4;
+vLight.parent = root; vLight.position.set(0.1, CY - 0.4, -0.2);
+vLight.includedOnlyMeshes = interior.slice();
+
+const probe = new B.ReflectionProbe('probe', small ? 128 : 256, scene, true, true);
+probe.position = new V3(0, CY, 0); probe.renderList.push(bg); probe.refreshRate = 1;
+scene.environmentTexture = probe.cubeTexture; scene.environmentIntensity = 0.75;
+
+const sg = new B.ShadowGenerator(small ? 1024 : 2048, moon);
+sg.usePercentageCloserFiltering = true; sg.filteringQuality = B.ShadowGenerator.QUALITY_MEDIUM; sg.bias = 0.002; sg.normalBias = 0.01;
+moon.shadowMinZ = 1; moon.shadowMaxZ = 20; moon.autoCalcShadowZBounds = true;
+[vMatte, ...baseMeshes, ...cars.flatMap(c => c.getChildMeshes()), ...skaters.flatMap(c => c.getChildMeshes())].forEach(m => sg.addShadowCaster(m, false));
+vMatte.receiveShadows = true; ice.receiveShadows = true;
+
+// ---------- interior render target (everything but the glass) ----------
+const rtt = new B.RenderTargetTexture('interior', { width: engine.getRenderWidth(), height: engine.getRenderHeight() }, scene, false, true, B.Constants.TEXTURETYPE_HALF_FLOAT);
+rtt.activeCamera = camera; rtt.samples = small ? 1 : 2; rtt.clearColor = scene.clearColor;
+rtt.renderList = scene.meshes.filter(m => m !== glass);
+rtt.wrapU = rtt.wrapV = B.Texture.CLAMP_ADDRESSMODE;
+scene.customRenderTargets.push(rtt);
+glassM.setTexture('sceneTex', rtt); glassM.setTexture('envTex', probe.cubeTexture);
+glassM.setVector3('L1', new V3(-0.55, 0.62, -0.56).normalize()); glassM.setVector3('L2', new V3(0.5, 0.35, -0.8).normalize()); glassM.setFloat('envBoost', 1.25);
+let envFrames = 0;
+scene.onAfterRenderObservable.add(() => { if (++envFrames === 90) probe.refreshRate = 1e9; });
+
+// ---------- post ----------
+const pipe = new B.DefaultRenderingPipeline('pipe', true, scene, [camera]);
+pipe.samples = small ? 1 : 4;
+pipe.imageProcessing.toneMappingEnabled = true;
+pipe.imageProcessing.toneMappingType = B.ImageProcessingConfiguration.TONEMAPPING_ACES;
+pipe.imageProcessing.exposure = 1.05; pipe.imageProcessing.contrast = 1.18;
+pipe.imageProcessing.vignetteEnabled = true; pipe.imageProcessing.vignetteWeight = 2.0; pipe.imageProcessing.vignetteColor = new B.Color4(0, 0, 0, 0);
+pipe.bloomEnabled = true; pipe.bloomThreshold = 0.85; pipe.bloomWeight = 0.32; pipe.bloomKernel = 64; pipe.bloomScale = 0.5;
+pipe.depthOfFieldEnabled = true; pipe.depthOfFieldBlurLevel = small ? B.DepthOfFieldEffectBlurLevel.Low : B.DepthOfFieldEffectBlurLevel.Medium;
+pipe.depthOfField.focalLength = 55; pipe.depthOfField.fStop = 1.6;
+pipe.sharpenEnabled = true; pipe.sharpen.edgeAmount = 0.2;
+pipe.grainEnabled = true; pipe.grain.intensity = 5; pipe.grain.animated = true;
+
+// ---------- interaction ----------
+let down = null, dragStart = null, lastInput = performance.now(), dragging = false;
+const tgt = { x: 0, y: 0 }, off = { x: 0, y: 0 }, ov = { x: 0, y: 0 };
+canvas.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; dragging = true; lastInput = performance.now(); canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const s = 3.2 / innerHeight;
+  tgt.x = clamp((e.clientX - down[0]) * s, -0.5, 0.5); tgt.y = clamp(-(e.clientY - down[1]) * s, -0.04, 0.45); lastInput = performance.now();
+});
+const endDrag = e => {
+  if (!dragging) return; dragging = false; tgt.x = tgt.y = 0; lastInput = performance.now();
+  if (Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 5) wind();
+};
+canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);
+
+let windAmt = 0, boost = 0, keyTarget = 0, keyAngle = 0, ac = null;
+function wind() {
+  keyTarget += Math.PI * 3; boost = Math.min(boost + 1.1, 1.8); windAmt = 1;
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const notes = [79, 84, 88, 91, 88, 84, 86, 83, 79, 81, 84], t0 = ac.currentTime + 0.05;
+    notes.forEach((n, i) => {
+      const f = 440 * 2 ** ((n - 69) / 12), at = t0 + i * 0.21 + (i % 3 === 2 ? 0.05 : 0);
+      for (const [mul, gv] of [[1, 0.09], [3.01, 0.018], [5.4, 0.008]]) {
+        const o = ac.createOscillator(), gn = ac.createGain(); o.type = 'sine'; o.frequency.value = f * mul;
+        gn.gain.setValueAtTime(0, at); gn.gain.linearRampToValueAtTime(gv, at + 0.004); gn.gain.exponentialRampToValueAtTime(0.0001, at + 1.8 / mul ** 0.3);
+        o.connect(gn).connect(ac.destination); o.start(at); o.stop(at + 2);
+      }
+    });
+  } catch (err) { /* audio unavailable: visuals still respond */ }
+}
+
+// ---------- simulation ----------
+let S = 1.5, T = 0, trainA = 3.5, autoT = -1;
+const skA = skaters.map((_, k) => k * 1.57);
+function simulate(dt, ax, ay, az, amag) {
+  S *= Math.exp(-dt / 6.5);
+  if (amag > 1.5) S = clamp(S + Math.sign(S || 1) * amag * dt * 0.05, -2.4, 2.4);
+  const turb = 0.035 + 0.3 * Math.min(1, Math.abs(S)), k = Math.min(1, dt * 1.7), aS = Math.abs(S), rl = RI - 0.025;
+  const kick = Math.min(amag, 60) * dt, unsettle = amag > 5 ? Math.min(1, (amag - 5) * dt * 0.8) : 0;
+  for (let i = 0; i < NF; i++) {
+    const i3 = i * 3;
+    let x = fp[i3], y = fp[i3 + 1], z = fp[i3 + 2], vx = fv[i3], vy = fv[i3 + 1], vz = fv[i3 + 2];
+    if (fset[i]) {
+      if (unsettle > 0 && rnd() < unsettle) { fset[i] = 0; vx = R(-0.3, 0.3) * kick * 6; vy = R(0.2, 0.9) * kick * 8; vz = R(-0.3, 0.3) * kick * 6; }
+      else continue;
+    }
+    const rxz = Math.hypot(x, z) + 1e-4, tang = S * Math.min(rxz, 0.85) * 1.05;
+    const fx = -z / rxz * tang + turb * Math.sin(y * 5.1 + T * 0.9 + z * 3.3);
+    const fy = aS * 0.55 * (0.4 - (rxz * rxz) / (RI * RI)) + turb * 0.6 * Math.sin(z * 4.7 - T * 0.7 + x * 2.9);
+    const fz = x / rxz * tang + turb * Math.sin(x * 5.3 + T * 1.1 + y * 3.7);
+    vx += (fx - vx) * k - ax * dt * 0.7; vy += (fy - vy) * k - ay * dt * 0.7; vz += (fz - vz) * k - az * dt * 0.7;
+    x += vx * dt; y += (vy - fsink[i]) * dt; z += vz * dt;
+    const r2 = x * x + y * y + z * z;
+    if (r2 > rl * rl) { const r = Math.sqrt(r2), nx = x / r, ny = y / r, nz = z / r; x = nx * rl; y = ny * rl; z = nz * rl; const vn = vx * nx + vy * ny + vz * nz; if (vn > 0) { vx -= nx * vn * 1.6; vy -= ny * vn * 1.6; vz -= nz * vn * 1.6; } }
+    const gh = FLOOR + Hat(x / VS, z / VS) * VS + 0.003;
+    if (y < gh) {
+      if (aS < 0.7 || rnd() < 0.25) { y = gh + rnd() * 0.004; fset[i] = 1; vx = vy = vz = 0; }
+      else { y = gh; vy = Math.abs(vy) * 0.6 + 0.05; }
+    }
+    fp[i3] = x; fp[i3 + 1] = y; fp[i3 + 2] = z; fv[i3] = vx; fv[i3 + 1] = vy; fv[i3 + 2] = vz;
+  }
+  flakes.updateVerticesData(B.VertexBuffer.PositionKind, fp);
+}
+
+const camRight = new V3(), camUp = new V3();
+scene.onBeforeRenderObservable.add(() => {
+  const dt = Math.min(engine.getDeltaTime() / 1000, 0.05); T += dt;
+  const now = performance.now();
+  // camera: slow idle orbit
+  camera.alpha = -Math.PI / 2 + 0.34 * Math.sin(T * 0.075);
+  camera.beta = 1.42 + 0.035 * Math.sin(T * 0.05 + 1);
+  // auto shake after a long idle spell
+  if (!dragging && autoT < 0 && now - lastInput > 17000) autoT = 0;
+  if (autoT >= 0) {
+    autoT += dt; const env = Math.max(0, 1 - autoT / 1.5);
+    tgt.x = 0.3 * Math.sin(autoT * 15) * env; tgt.y = 0.12 * Math.abs(Math.sin(autoT * 7.5)) * env;
+    if (autoT > 1.6) { autoT = -1; tgt.x = tgt.y = 0; lastInput = now; }
+  }
+  // globe spring
+  camera.getDirectionToRef(B.Axis.X, camRight); camRight.y = 0; camRight.normalize();
+  let ax = 0, ay = 0;
+  const steps = 3, h = dt / steps;
+  for (let s = 0; s < steps; s++) {
+    const axs = (tgt.x - off.x) * 170 - ov.x * 12, ays = (tgt.y - off.y) * 170 - ov.y * 12;
+    ov.x += axs * h; ov.y += ays * h; off.x += ov.x * h; off.y += ov.y * h; ax += axs / steps; ay += ays / steps;
+  }
+  root.position.set(camRight.x * off.x, Math.max(0, off.y), camRight.z * off.x);
+  root.rotation.z = -off.x * 0.35 * Math.abs(camRight.x); root.rotation.x = off.x * 0.35 * camRight.z;
+  const amag = Math.hypot(ax, ay);
+  simulate(dt, camRight.x * ax, ay, camRight.z * ax, amag);
+  shadowM.setFloat('amt', 0.85 * Math.max(0, 1 - Math.max(0, off.y) * 3));
+  causticM.setFloat('amt', 0.35 * Math.max(0, 1 - Math.max(0, off.y) * 4)); causticM.setFloat('time', T);
+  // music box
+  windAmt *= Math.exp(-dt / 4); boost *= Math.exp(-dt / 6);
+  keyAngle += (keyTarget - keyAngle) * Math.min(1, dt * 1.6); keySpin.rotation.x = keyAngle;
+  trainA += dt * (0.32 + boost * 0.9);
+  cars.forEach((c, i) => {
+    const a = trainA - carGap[i] / TRACK;
+    c.position.set(Math.cos(a) * TRACK, 0.016, Math.sin(a) * TRACK);
+    c.rotation.y = Math.atan2(-Math.sin(a), Math.cos(a));
+  });
+  skaters.forEach((s, k) => {
+    skA[k] += dt * (0.7 + k * 0.12) * (1 + boost * 0.5) * (k % 2 ? -1 : 1);
+    const rr = RINK[2] * (0.45 + 0.13 * k), a = skA[k];
+    s.position.set(RINK[0] + Math.cos(a) * rr, 0.016, RINK[1] + Math.sin(a) * rr * 0.85);
+    s.rotation.y = Math.atan2(-Math.sin(a), Math.cos(a) * 0.85) + (k % 2 ? Math.PI : 0);
+    s.rotation.z = 0.12 * (k % 2 ? -1 : 1);
+  });
+  const d = new Date(), mins = d.getMinutes() + d.getSeconds() / 60;
+  hands[0].rotation.z = -((d.getHours() % 12) + mins / 60) / 12 * Math.PI * 2;
+  hands[1].rotation.z = -mins / 60 * Math.PI * 2;
+  // uniforms
+  const cp = camera.position;
+  glowM.setFloat('time', T); glowM.setFloat('tw', 0.05 + windAmt * 0.9);
+  bgMat.setFloat('time', T);
+  flakeM.setVector3('camPos', cp); flakeM.setFloat('time', T); flakeM.setFloat('pxs', engine.getRenderHeight() / (2 * Math.tan(camera.fov / 2)));
+  const cW = new V3(0, CY, 0).addInPlace(root.position);
+  glassM.setVector3('camPos', cp); glassM.setVector3('center', cW);
+  vLight.intensity = 0.3 * (1 + windAmt * 0.6 * Math.sin(T * 9));
+  pipe.depthOfField.focusDistance = (V3.Distance(cp, cW) - GR * 0.55) * 1000;
+});
+
+engine.runRenderLoop(() => scene.render());
+addEventListener('resize', () => { engine.resize(); rtt.resize({ width: engine.getRenderWidth(), height: engine.getRenderHeight() }); });
+})();
+</script>
+</body>
+</html>

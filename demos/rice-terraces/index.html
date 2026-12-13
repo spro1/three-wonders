@@ -1,0 +1,1062 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rice Terraces — Three Wonders</title>
+<meta name="demo:title" content="Rice Terraces">
+<meta name="demo:description" content="Flooded rice terraces step down a misty mountainside, mirroring the sunrise.">
+<meta name="demo:tags" content="Procedural terrain, Custom shaders">
+<meta name="demo:engine" content="playcanvas">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .ui { position: fixed; pointer-events: none; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; text-shadow: 0 1px 10px rgba(0,0,0,.35); }
+  #back { top: 18px; left: 22px; pointer-events: auto; color: rgba(255,255,255,.8); text-decoration: none; font-size: 14px; letter-spacing: .06em; }
+  #back:hover { color: #fff; }
+  #title { left: 24px; bottom: 22px; }
+  #title h1 { margin: 0; font-weight: 200; font-size: clamp(26px, 4.4vw, 52px); letter-spacing: .32em; text-transform: uppercase; color: rgba(255,255,255,.9); }
+  #title p { margin: 8px 0 0 3px; font-size: 13px; letter-spacing: .05em; color: rgba(255,255,255,.55); }
+  #modes { right: 20px; bottom: 24px; display: flex; gap: 8px; }
+  #modes button { pointer-events: auto; font: inherit; font-size: 11px; letter-spacing: .16em; text-transform: uppercase; color: rgba(255,255,255,.88); background: rgba(10,10,20,.28); border: 1px solid rgba(255,255,255,.28); border-radius: 18px; padding: 8px 14px; cursor: pointer; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+  #modes button:hover { background: rgba(255,255,255,.12); }
+  @media (max-width: 700px) { #modes { top: 14px; right: 12px; bottom: auto; } #modes button { padding: 7px 10px; } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="title" class="ui"><h1>Rice Terraces</h1><p>Drag to orbit · scroll or pinch to zoom · tap for the next season · labels change season and time</p></div>
+<div id="modes" class="ui"><button id="bSeason" type="button">Flooded</button><button id="bTime" type="button">Sunrise</button></div>
+<script type="module">
+import * as pc from 'https://cdn.jsdelivr.net/npm/playcanvas@2.24.4/build/playcanvas.mjs';
+
+const SMALL = innerWidth < 700;
+const canvas = document.getElementById('c');
+const app = new pc.Application(canvas, { graphicsDeviceOptions: { antialias: false, alpha: false } });
+const device = app.graphicsDevice;
+device.maxPixelRatio = Math.min(window.devicePixelRatio || 1, SMALL ? 1.25 : 1.5);
+app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
+app.setCanvasResolution(pc.RESOLUTION_AUTO);
+window.addEventListener('resize', () => app.resizeCanvas());
+
+// ------------------------------------------------------------------ CPU noise + height field
+const hash2 = (x, z) => {
+  let h = Math.imul(x, 374761393) + Math.imul(z, 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+};
+function vnoise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z), fx = x - ix, fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx), uz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz), b = hash2(ix + 1, iz), c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+  return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+function fbm(x, z, oct) {
+  let s = 0, a = 0.5, n = 0;
+  for (let i = 0; i < oct; i++) { s += a * vnoise(x, z); n += a; x = x * 2.03 + 17.1; z = z * 2.03 - 9.7; a *= 0.5; }
+  return s / n;
+}
+const smooth = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+const lerp = (a, b, t) => a + (b - a) * t;
+let seed = 1234567;
+const R0 = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+
+const S = 2.4;                                   // terrace step height (m)
+const cxv = (z) => 70 * Math.sin(z * 0.0035) + 35 * Math.sin(z * 0.0081 + 1.3);
+const baseH = (z) => 0.03 * z;                   // the valley floor drains towards the sunrise (-z)
+const VZ = -175, VX = cxv(VZ) + 80, VR = 46;     // stilted village on a low shoulder
+function hRelRaw(x, z) {
+  const d = x - cxv(z), ad = Math.abs(d);
+  const n1 = fbm(x * 0.0042 + 3.1, z * 0.0042 - 7.3, 4);
+  const n2 = fbm(x * 0.0013 + 5.0, z * 0.0013 + 11.0, 3);
+  const W = 290 + 160 * (n2 - 0.5) + (d > 0 ? 25 : -25);
+  let h = 175 * (1 - Math.exp(-((ad / W) ** 2))) + 0.05 * ad;
+  h += (n1 - 0.5) * 2 * 40 * smooth(18, 150, ad);           // spurs and gullies bend the contours
+  h += (fbm(x * 0.013 + 9.0, z * 0.013 - 4.0, 2) - 0.5) * 16 * smooth(30, 200, ad);
+  h += 260 * smooth(560, 1150, ad) * (0.5 + fbm(x * 0.0024 + 1.0, z * 0.0024 + 3.0, 3));
+  h = Math.max(h, 0.25 + 0.01 * ad);
+  return h;
+}
+const VH = hRelRaw(VX, VZ);
+function hRel(x, z) {
+  let h = hRelRaw(x, z);
+  const vd = Math.hypot(x - VX, z - VZ);
+  if (vd < 80) h = lerp(h, VH, smooth(80, 42, vd));
+  const ad = Math.abs(x - cxv(z));
+  h -= 2.4 * Math.exp(-((ad / 5.5) ** 2));                   // stream
+  return h;
+}
+const HX0 = -1200, HZ0 = -1900, HS = SMALL ? 3.2 : 2.5;
+const HNX = Math.floor(2400 / HS) + 1, HNZ = Math.floor(2600 / HS) + 1;
+const HM = new Float32Array(HNX * HNZ);
+for (let j = 0; j < HNZ; j++) for (let i = 0; i < HNX; i++) HM[j * HNX + i] = hRel(HX0 + i * HS, HZ0 + j * HS);
+function hAt(x, z) {
+  const fx = Math.min(Math.max((x - HX0) / HS, 0), HNX - 1.001), fz = Math.min(Math.max((z - HZ0) / HS, 0), HNZ - 1.001);
+  const i = Math.floor(fx), j = Math.floor(fz), tx = fx - i, tz = fz - j, k = j * HNX + i;
+  const a = HM[k], b = HM[k + 1], c = HM[k + HNX], d = HM[k + HNX + 1];
+  return a + (b - a) * tx + (c - a) * tz + (a - b - c + d) * tx * tz + baseH(z);
+}
+const waterLevel = (h) => S * Math.floor(h / S) + 0.12;
+function isPaddy(x, z) {
+  const h = hAt(x, z), hr = h - baseH(z);
+  const sl = Math.hypot(hAt(x + 2, z) - hAt(x - 2, z), hAt(x, z + 2) - hAt(x, z - 2)) / 4;
+  const t = h / S - Math.floor(h / S);
+  return hr > 3 && hr < 115 && sl < 0.45 && t > 0.18 && t < 0.68 && Math.hypot(x - VX, z - VZ) > VR + 14;
+}
+// half-float height texture (stores height above the valley floor for precision)
+const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
+function toHalf(v) {
+  f32[0] = v; const x = u32[0]; const s = (x >>> 16) & 0x8000; const e = ((x >>> 23) & 0xff) - 112; const m = x & 0x7fffff;
+  if (e <= 0) return s; if (e >= 31) return s | 0x7bff;
+  return (s | (e << 10) | (m >>> 13)) + ((m >>> 12) & 1);
+}
+const htex = new pc.Texture(device, { width: HNX, height: HNZ, format: pc.PIXELFORMAT_R16F, mipmaps: false,
+  minFilter: pc.FILTER_LINEAR, magFilter: pc.FILTER_LINEAR, addressU: pc.ADDRESS_CLAMP_TO_EDGE, addressV: pc.ADDRESS_CLAMP_TO_EDGE });
+{ const d = htex.lock(); for (let k = 0; k < HM.length; k++) d[k] = toHalf(HM[k]); htex.unlock(); }
+
+// ------------------------------------------------------------------ shared GLSL
+const RSTEPS = SMALL ? 12 : 16, RGROW = SMALL ? '1.6' : '1.45';
+const CORE = `
+#define S_T 2.4
+uniform vec3 view_position;
+uniform vec3 uSunDir, uSunCol, uZen, uHor, uGlow, uAmb, uGnd, uCloudLit, uCloudDark, uMistCol, uRidgeCol, uSeason;
+uniform vec4 uHDom, uVil;
+uniform float uTime, uMist, uFogK, uRays, uStars, uLamp, uFire;
+uniform sampler2D uHeight;
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec2 hash22(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+  return mix(mix(hash12(i), hash12(i+vec2(1,0)), f.x), mix(hash12(i+vec2(0,1)), hash12(i+vec2(1,1)), f.x), f.y); }
+float fbm3(vec2 p){ float s = 0.0, a = 0.5; for (int i = 0; i < 3; i++){ s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; } return s / 0.875; }
+float fbm4(vec2 p){ float s = 0.0, a = 0.5; for (int i = 0; i < 4; i++){ s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; } return s / 0.9375; }
+float baseH(float z){ return 0.03 * z; }
+float cxv(float z){ return 70.0 * sin(z * 0.0035) + 35.0 * sin(z * 0.0081 + 1.3); }
+float Hrel(vec2 p){ return textureLod(uHeight, (p - uHDom.xy) * uHDom.zw, 0.0).r; }
+float Hraw(vec2 p){ return Hrel(p) + baseH(p.y); }
+float terraceW(float hr, float slope, vec2 p){
+  float w = smoothstep(1.0, 2.2, hr) * (1.0 - smoothstep(88.0, 104.0, hr + 34.0 * vnoise(p * 0.01)));
+  w *= 1.0 - smoothstep(0.5, 0.66, slope);
+  w *= smoothstep(uVil.z, uVil.z + 10.0, length(p - uVil.xy));
+  return w;
+}
+vec3 terr(float h){ // terraced height, d/dh, band fraction
+  float f = h / S_T; float i = floor(f); float t = f - i;
+  float u = clamp((t - 0.8) / 0.2, 0.0, 1.0); float r = u*u*(3.0-2.0*u); float dr = 6.0*u*(1.0-u) / 0.2;
+  float e = min(t, 1.0 - t); float v = clamp(e / 0.055, 0.0, 1.0); float b = 1.0 - v*v*(3.0-2.0*v);
+  float db = -6.0*v*(1.0-v) / 0.055 * (t < 0.5 ? 1.0 : -1.0);
+  return vec3(S_T * (i + r) + 0.12 + 0.28 * b, dr + 0.28 * db / S_T, t);
+}
+float crossC(vec2 p){ return (p.y + 40.0 * vnoise(p * 0.009 + 3.0) + 8.0 * vnoise(p * 0.05)) / 38.0; }
+vec3 cropOf(vec2 id){ // growth, gold, rnd
+  float r = 0.5 * hash12(id * vec2(1.73, 0.37) + 0.17) + 0.5 * vnoise(id * vec2(0.23, 0.55) + 5.0);
+  float r2 = hash12(id + 7.7);
+  float gF = step(r, 0.3) * (0.18 + 0.2 * r2);
+  float gG = step(r, 0.8) * (0.6 + 0.4 * r2) + step(0.8, r) * 0.15 * step(r2, 0.5);
+  float gH = mix(0.85, 1.0, r2) * step(r, 0.9);
+  float g = dot(uSeason, vec3(gF, gG, gH));
+  float gold = uSeason.z * mix(0.3, 1.0, step(r, 0.72)) * step(r, 0.9);
+  return vec3(g, gold, r);
+}
+`;
+const FSLIB = `
+float rays(vec3 d){
+  vec3 s = uSunDir; vec3 r = normalize(cross(s, vec3(0.0, 1.0, 0.0))); vec3 u = cross(r, s);
+  vec2 q = vec2(dot(d, r), dot(d, u)); float l = length(q) + 1e-5; vec2 cs = q / l;
+  float n = vnoise(cs * 5.0 + vec2(uTime * 0.02, 0.0)) * vnoise(cs * 13.0 + vec2(4.0, uTime * 0.035));
+  float mu = max(dot(d, s), 0.0);
+  return smoothstep(0.12, 0.5, n) * pow(mu, 10.0);
+}
+vec3 skyBase(vec3 d){
+  float up = max(d.y, 0.0);
+  float mu = max(dot(d, uSunDir), 0.0);
+  float az = max(dot(normalize(d.xz + 1e-5), normalize(uSunDir.xz + 1e-5)), 0.0);
+  vec3 hor = mix(uHor * vec3(0.7, 0.55, 0.95), uHor, az * az);
+  vec3 c = mix(hor, uZen, pow(up, 0.38));
+  c += uGlow * (pow(az, 5.0) * exp(-up * 12.0) * 0.5 + pow(mu, 14.0) * 0.22 + pow(mu, 200.0) * 0.8);
+  return c;
+}
+float ridgeEl(float a, float k){
+  float n = vnoise(vec2(a * (2.4 + k * 1.6) + k * 17.0, k * 3.1)) * 0.6 + vnoise(vec2(a * (7.0 + k * 3.0) + k * 5.0, k * 7.7)) * 0.28 + vnoise(vec2(a * 22.0 + k, k)) * 0.12;
+  return 0.006 + (0.058 - 0.011 * k) * n * n * 1.4;
+}
+vec3 skyFull(vec3 d, float aaY){
+  vec3 c = skyBase(d);
+  float mu = dot(d, uSunDir);
+  float sd = acos(clamp(mu, -1.0, 1.0));
+  c += uSunCol * vec3(1.0, 0.8, 0.6) * (1.0 - smoothstep(0.009, 0.0115, sd)) * 5.0;
+  c += uSunCol * exp(-sd * 28.0) * 0.35;
+  c += uSunCol * rays(d) * uRays * 0.35;
+  if (uStars > 0.001 && d.y > 0.0) {
+    vec3 p = d * 260.0; vec2 cell = floor(p.xz / (abs(p.y) * 0.01 + 1.0)); vec3 h = vec3(hash22(cell), hash12(cell + 4.0));
+    float st = step(0.985, h.z) * smoothstep(0.5, 0.0, length(fract(p.xz / (abs(p.y) * 0.01 + 1.0)) - h.xy));
+    c += vec3(0.8, 0.85, 1.0) * st * uStars * smoothstep(0.05, 0.3, d.y) * (0.6 + 0.4 * sin(uTime * 3.0 + h.x * 40.0));
+  }
+  if (d.y > 0.004) {
+    vec2 uv = d.xz / (d.y + 0.12) * 0.55 + vec2(uTime * 0.006, uTime * 0.002);
+    float n = fbm4(uv * vec2(0.7, 1.9) + 3.0);
+    float n2 = vnoise(uv * 4.0);
+    float dens = smoothstep(0.42, 0.72, n + 0.1 * n2) * smoothstep(0.0, 0.05, d.y) * (1.0 - smoothstep(0.35, 0.8, d.y) * 0.7);
+    float lit = pow(max(mu, 0.0), 3.0) * 0.85 + 0.15 + (n - 0.62) * 1.2;
+    vec3 cc = mix(uCloudDark, uCloudLit, clamp(lit, 0.0, 1.3));
+    cc += uSunCol * pow(max(mu, 0.0), 40.0) * 0.6 * (1.0 - dens);
+    c = mix(c, cc, dens * 0.9);
+  }
+  float a = atan(d.x, -d.z);
+  if (d.y < 0.075) for (int k = 0; k < 4; k++) {
+    float fk = float(k);
+    float el = ridgeEl(a, fk);
+    float m = 1.0 - smoothstep(el - aaY, el + aaY, d.y);
+    vec3 rc = mix(uHor, uRidgeCol, 0.32 + 0.2 * fk);
+    rc += uSunCol * 0.05 * pow(max(dot(normalize(vec3(d.x, 0.0, d.z)), normalize(vec3(uSunDir.x, 0.0, uSunDir.z))), 0.0), 8.0) * (4.0 - fk);
+    rc = mix(mix(uMistCol, uHor, 0.5), rc, smoothstep(el - 0.035, el - 0.004, d.y));
+    c = mix(c, rc, m);
+  }
+  return c;
+}
+vec3 applyFog(vec3 col, vec3 wp, float dist){
+  vec3 dir = (wp - view_position) / max(dist, 1e-3);
+  float fa = 1.0 - exp(-dist * uFogK);
+  float b = baseH(0.5 * (wp.z + view_position.z));
+  float oy = view_position.y - b;
+  float ry = dir.y;
+  float k = uMist * 0.0007 * (0.45 + 1.1 * vnoise(wp.xz * 0.004 + vec2(uTime * 0.012, -uTime * 0.008)));
+  const float HM = 14.0;
+  float m = abs(ry) < 1e-3 ? k * dist * exp(-oy / HM) : k * HM * exp(-oy / HM) * (1.0 - exp(-ry * dist / HM)) / ry;
+  float fm = 1.0 - exp(-max(m, 0.0));
+  float mu = max(dot(dir, uSunDir), 0.0);
+  vec3 mc = uMistCol + uSunCol * (0.22 * pow(mu, 16.0) + 0.03);
+  vec3 fc = skyBase(normalize(vec3(dir.x, max(dir.y, 0.0) * 0.35 + 0.02, dir.z)));
+  col = mix(col, fc, fa);
+  col = mix(col, mc, fm * 0.92);
+  col += uSunCol * rays(dir) * (fm * 0.5 + fa * 0.12) * uRays;
+  return col;
+}
+vec3 litN(vec3 N, vec3 alb){
+  float ndl = dot(N, uSunDir);
+  return alb * (uSunCol * max(ndl, 0.0) + uAmb * (0.6 + 0.4 * N.y) + uGnd * (0.4 - 0.4 * N.y));
+}
+`;
+const splitU = (src) => src.replace(/uniform\s+(\w+)\s+([^;]+);/g, (m, t, names) => names.split(',').map((n) => `uniform ${t} ${n.trim()};`).join('\n'));
+const shaderMat = (name, vs, fs, attributes) => {
+  const m = new pc.ShaderMaterial({ uniqueName: name, vertexGLSL: splitU(vs), fragmentGLSL: splitU(fs), attributes });
+  m.setParameter('uHeight', htex);
+  return m;
+};
+
+// ------------------------------------------------------------------ sky dome
+const skyMat = shaderMat('RTSky', `
+attribute vec3 aPosition;
+uniform mat4 matrix_viewProjection;
+uniform vec3 view_position;
+varying vec3 vDir;
+void main(){ vDir = aPosition; gl_Position = matrix_viewProjection * vec4(view_position + aPosition * 9000.0, 1.0); }
+`, CORE + FSLIB + `
+varying vec3 vDir;
+void main(){
+  vec3 d = normalize(vDir);
+  vec3 c = skyFull(d, fwidth(d.y) * 0.8 + 1e-5);
+  if (d.y < 0.0) c = mix(c, uMistCol * 0.9, clamp(-d.y * 8.0, 0.0, 1.0));
+  gl_FragColor = vec4(c, 1.0);
+}
+`, { aPosition: pc.SEMANTIC_POSITION });
+skyMat.cull = pc.CULLFACE_NONE; skyMat.depthWrite = false; skyMat.update();
+{
+  const sky = new pc.Entity('sky');
+  const mi = new pc.MeshInstance(pc.Mesh.fromGeometry(device, new pc.SphereGeometry({ radius: 1, latitudeBands: 48, longitudeBands: 64 })), skyMat);
+  mi.cull = false;
+  sky.addComponent('render', { meshInstances: [mi], layers: [pc.LAYERID_SKYBOX] });
+  app.root.addChild(sky);
+}
+
+// ------------------------------------------------------------------ terrain (vertex-displaced grid, per-pixel terraces)
+function axis(min, max, step, gLo, gHi, outer) {
+  const a = [];
+  for (let v = min; v <= max + 1e-6; v += step) a.push(v);
+  let s = step, v = min; const lo = [];
+  while (v > min - outer) { s *= gLo; v -= s; lo.push(v); }
+  s = step; v = a[a.length - 1]; const hi = [];
+  while (v < max + outer) { s *= gHi; v += s; hi.push(v); }
+  return lo.reverse().concat(a, hi);
+}
+const TSTEP = SMALL ? 3.2 : 1.8;
+const XS = axis(-560, 560, TSTEP, 1.07, 1.07, 4500), ZS = axis(-760, 430, TSTEP, 1.035, 1.08, 4500);
+const terrainMat = shaderMat('RTTerrain', CORE + `
+attribute vec3 aPosition;
+uniform mat4 matrix_viewProjection;
+varying vec3 vW;
+void main(){
+  vec2 p = aPosition.xz;
+  float hr = Hrel(p); float h = hr + baseH(p.y);
+  float e = 2.5;
+  vec2 gr = vec2(Hrel(p + vec2(e, 0.0)) - Hrel(p - vec2(e, 0.0)), Hrel(p + vec2(0.0, e)) - Hrel(p - vec2(0.0, e))) / (2.0 * e) + vec2(0.0, 0.03);
+  float tw = terraceW(hr, length(gr), p);
+  float f = h / S_T, ib = floor(f), u = clamp((f - ib - 0.45) / 0.55, 0.0, 1.0);
+  vW = vec3(p.x, mix(h, S_T * (ib + u * u * (3.0 - 2.0 * u)) + 0.12, tw * 0.85), p.y);
+  gl_Position = matrix_viewProjection * vec4(vW, 1.0);
+}
+`, CORE + FSLIB + `
+varying vec3 vW;
+vec3 waterN(vec2 p, float k){
+  float t = uTime;
+  float gust = 0.3 + 0.7 * smoothstep(0.3, 0.8, vnoise(p * 0.02 + vec2(t * 0.06, t * 0.035)));
+  vec2 g = vec2(0.0);
+  g += vec2(0.8, 0.6) * cos(dot(p, vec2(0.8, 0.6)) * 3.1 + t * 2.1) * 0.5;
+  g += vec2(-0.5, 0.86) * cos(dot(p, vec2(-0.5, 0.86)) * 4.7 - t * 2.6) * 0.35;
+  g += vec2(0.95, -0.3) * cos(dot(p, vec2(0.95, -0.3)) * 7.3 + t * 3.3 + vnoise(p * 0.5) * 4.0) * 0.25;
+  g += vec2(vnoise(p * 1.3 + t * 0.4) - 0.5, vnoise(p * 1.3 + 9.0 - t * 0.35) - 0.5) * 0.9;
+  g *= 0.032 * gust;
+  vec2 cp = p * 0.8; vec2 ci = floor(cp); vec2 h = hash22(ci);
+  float age = fract(t / 2.5 + h.x * 7.0);
+  vec2 dv = cp - (ci + 0.3 + 0.4 * hash22(ci + 3.0 + floor(t / 2.5 + h.x * 7.0)));
+  float rr = length(dv), rad = age * 0.32;
+  float ring = sin((rr - rad) * 55.0) * exp(-age * 3.0) * (1.0 - smoothstep(0.0, 0.05, abs(rr - rad))) * step(h.y, 0.3);
+  g += dv / (rr + 1e-3) * ring * 0.25;
+  g *= k;
+  return normalize(vec3(-g.x, 1.0, -g.y));
+}
+vec3 reflection(vec3 P, vec3 R){
+  float t = 0.35;
+  for (int k = 0; k < ${RSTEPS}; k++) {
+    vec3 q = P + R * t;
+    float hr = Hrel(q.xz), hh = hr + baseH(q.z);
+    hh = mix(hh, terr(hh).x, smoothstep(1.0, 2.2, hr) * (1.0 - smoothstep(88.0, 104.0, hr)));
+    if (q.y - baseH(q.z) > 330.0) break;
+    if (hh > q.y) {
+      float lo = t / ${RGROW} - 0.2, hi = t;
+      for (int j = 0; j < 4; j++) {
+        float mid = 0.5 * (lo + hi); vec3 qm = P + R * mid; float hm = Hraw(qm.xz);
+        hm = mix(hm, terr(hm).x, smoothstep(1.0, 2.2, hm - baseH(qm.z)) * (1.0 - smoothstep(88.0, 104.0, hm - baseH(qm.z))));
+        if (hm > qm.y) hi = mid; else lo = mid;
+      }
+      t = hi; q = P + R * t; hr = Hrel(q.xz);
+      vec3 alb = hr < 125.0 ? mix(vec3(0.05, 0.085, 0.035), vec3(0.09, 0.12, 0.05), vnoise(q.xz * 0.05)) : vec3(0.025, 0.055, 0.03);
+      vec3 col = alb * (uAmb * 1.3 + uSunCol * 0.3);
+      col = mix(col, skyBase(vec3(R.x, 0.05, R.z)) * 0.55, (hr < 125.0 ? 0.35 : 0.0) * uSeason.x);
+      float f = 1.0 - exp(-t * 0.004 * (0.4 + uMist));
+      return mix(col, uMistCol + uSunCol * 0.05, f);
+    }
+    t = t * ${RGROW} + 0.3;
+  }
+  return skyFull(R, 0.002);
+}
+void main(){
+  vec2 p = vW.xz;
+  float hr = Hrel(p); float h = hr + baseH(p.y);
+  float e = 1.25;
+  vec2 gr = vec2(Hrel(p + vec2(e, 0.0)) - Hrel(p - vec2(e, 0.0)), Hrel(p + vec2(0.0, e)) - Hrel(p - vec2(0.0, e))) / (2.0 * e) + vec2(0.0, 0.03);
+  float slope = length(gr);
+  float tw = terraceW(hr, slope, p);
+  vec3 tg = terr(h);
+  float t = tg.z, bi = floor(h / S_T);
+  vec2 gT = gr * mix(1.0, tg.y, tw);
+  vec3 N = normalize(vec3(-gT.x, 1.0, -gT.y));
+  vec3 toV = view_position - vW; float dist = length(toV); vec3 V = toV / dist;
+  float fp = length(fwidth(p));
+  // ---- classification
+  float ft = fwidth(t) * 1.5 + 1e-4;
+  float cc = crossC(p); float cf = fract(cc); float ce = min(cf, 1.0 - cf) * 38.0;
+  float crossB = 1.0 - smoothstep(0.28, 0.28 + fp * 1.5, ce);
+  float twm = smoothstep(0.45, 0.6, tw);
+  float paddyM = smoothstep(0.055, 0.055 + ft, t) * (1.0 - smoothstep(0.8 - ft, 0.8, t)) * (1.0 - crossB) * twm;
+  float riserM = smoothstep(0.8, 0.8 + ft, t) * (1.0 - smoothstep(0.945 - ft, 0.945, t)) * twm;
+  vec2 id = vec2(bi, floor(cc));
+  vec3 cr = cropOf(id);
+  // ---- forest / meadow base
+  vec2 cp = p / 3.4; vec2 ci = floor(cp); vec2 o = hash22(ci);
+  vec2 cd = fract(cp) - 0.25 - o * 0.5;
+  vec2 cp2 = (p + 1.7) / 4.6; vec2 o2 = hash22(floor(cp2) + 13.0); vec2 cd2 = fract(cp2) - 0.25 - o2 * 0.5;
+  if (length(cd2) * 0.75 < length(cd)) { cd = cd2 * 0.75; ci = floor(cp2) + 13.0; }
+  float crown = clamp(1.0 - length(cd) * 1.7, 0.0, 1.0);
+  float n3 = vnoise(p * 0.02), n1 = vnoise(p * 0.11), n4 = hash12(ci);
+  float crownF = 1.0 - smoothstep(0.4, 2.0, fp);
+  vec3 Nf = normalize(N + vec3(cd.x, 0.0, cd.y) * 1.6 * crownF);
+  vec3 albF = mix(vec3(0.012, 0.04, 0.02), vec3(0.04, 0.09, 0.02), n3);
+  albF = mix(albF, vec3(0.07, 0.11, 0.025), step(0.86, n4) * crownF);
+  albF *= mix(0.55 + 0.9 * n1 * vnoise(p * 0.045 + 7.0), (0.35 + 0.9 * crown) * (0.8 + 0.4 * n1), crownF);
+  albF = mix(albF, vec3(0.09, 0.08, 0.06), smoothstep(0.85, 1.2, slope) * 0.6);
+  vec3 col = litN(Nf, albF);
+  // meadow on the valley floor + winding bank path + stream
+  float ad = abs(p.x - cxv(p.y));
+  float floorM = 1.0 - smoothstep(1.2, 2.4, hr);
+  vec3 albM = mix(vec3(0.06, 0.1, 0.03), vec3(0.1, 0.12, 0.04), vnoise(p * 0.15));
+  float pathD = abs(p.x - cxv(p.y) - (14.0 + 5.0 * sin(p.y * 0.031)));
+  float pathM = 1.0 - smoothstep(0.9, 1.3 + fp, pathD);
+  albM = mix(albM, vec3(0.2, 0.15, 0.09), pathM);
+  col = mix(col, litN(N, albM), floorM);
+  // village yard
+  float vil = 1.0 - smoothstep(uVil.z - 6.0, uVil.z + 8.0, length(p - uVil.xy));
+  float pathV = 1.0 - smoothstep(1.0, 1.5 + fp, abs(p.y - uVil.y - (p.x - uVil.x) * 0.25 - 4.0 * sin(p.x * 0.08)));
+  col = mix(col, litN(N, mix(vec3(0.13, 0.11, 0.06), vec3(0.2, 0.15, 0.09), max(pathV * vil, vnoise(p * 0.2) * 0.4))), vil);
+  // ---- terraces: bunds + earthen risers
+  vec3 albB = mix(vec3(0.08, 0.11, 0.035), vec3(0.15, 0.12, 0.07), vnoise(p * 0.7) * 0.7 + 0.3 * uSeason.z);
+  vec3 bundCol = litN(N, albB);
+  vec3 albR = mix(vec3(0.1, 0.075, 0.045), vec3(0.06, 0.1, 0.03), smoothstep(0.35, 0.7, vnoise(p * vec2(0.9, 2.5) + bi)));
+  vec3 riserCol = litN(N, albR * (0.75 + 0.5 * vnoise(p * 3.0)));
+  // irrigation trickles spilling down the risers
+  float tc = p.y / 3.0; float th = hash12(vec2(bi, floor(tc)));
+  float tri = step(th, 0.025) * (1.0 - smoothstep(0.08, 0.22, abs(fract(tc) - 0.5) * 3.0));
+  float flow = 0.55 + 0.45 * sin(t * 90.0 + uTime * 9.0 + th * 50.0);
+  vec3 trick = (skyBase(vec3(0.0, 0.4, -1.0)) * 0.35 + uSunCol * 0.05) * flow;
+  riserCol = mix(riserCol, trick, tri * (1.0 - cr.x * 0.5) * (1.0 - smoothstep(0.4, 1.5, fp)));
+  vec3 terCol = mix(bundCol, riserCol, riserM / max(1.0 - paddyM, 1e-3) * (1.0 - paddyM));
+  // ---- paddy: water mirror + rice
+  float streamM = (1.0 - smoothstep(3.2, 3.8 + fp, ad)) * floorM;
+  float wetM = max(paddyM, streamM);
+  if (wetM > 0.001) {
+    float lvl = streamM > 0.5 ? baseH(p.y) - 1.6 : S_T * bi + 0.12;
+    vec3 Pw = vec3(p.x, lvl, p.y);
+    vec3 Vw = normalize(view_position - Pw);
+    float kf = 1.0 - smoothstep(0.08, 0.5, fp);
+    vec3 Nw = waterN(p, kf * mix(1.0, 0.2, cr.x));
+    vec3 Rw = reflect(-Vw, Nw); Rw.y = max(Rw.y, 0.004);
+    vec3 rc = reflection(Pw + vec3(0.0, 0.05, 0.0), Rw);
+    float fr = 0.02 + 0.98 * pow(1.0 - max(dot(Nw, Vw), 0.0), 5.0);
+    fr = mix(0.55, 1.0, fr);
+    vec3 mud = vec3(0.022, 0.02, 0.016) * (uAmb + uSunCol * max(uSunDir.y, 0.0) * 0.6);
+    vec3 water = mix(mud, rc, fr);
+    water += uSunCol * pow(max(dot(Rw, uSunDir), 0.0), 90.0) * 0.5 * kf;
+    // rice
+    float g = streamM > 0.5 ? 0.0 : cr.x, gold = cr.y;
+    vec2 rp = p / 0.42; vec2 rf = fract(rp) - 0.5;
+    float rad = mix(0.1, 0.55, smoothstep(0.0, 0.9, g));
+    float aa = fwidth(rp.x) + 1e-4;
+    float cov = 1.0 - smoothstep(rad - aa, rad + aa, length(rf));
+    cov = mix(cov, min(1.0, 3.14 * rad * rad * 1.15), smoothstep(0.08, 0.35, aa));
+    cov = max(cov, smoothstep(0.7, 0.95, g)) * step(0.02, g);
+    vec3 albC = mix(vec3(0.12, 0.32, 0.04), vec3(0.06, 0.18, 0.025), smoothstep(0.35, 0.9, g));
+    albC = mix(albC, vec3(0.3, 0.2, 0.045), gold);
+    float wv = vnoise(p * 0.035 + vec2(-uTime * 0.22, uTime * 0.08)) * 0.6 + vnoise(p * 0.11 + vec2(-uTime * 0.5, 0.0)) * 0.4;
+    albC *= (0.78 + 0.44 * wv) * (0.88 + 0.24 * hash12(floor(rp)) * (1.0 - smoothstep(0.08, 0.35, aa)));
+    vec3 Nc = normalize(vec3((wv - 0.5) * 0.7, 1.0, 0.25));
+    vec3 cropCol = litN(Nc, albC) + albC * uSunCol * pow(max(dot(-V, uSunDir), 0.0), 3.0) * 0.5 * g;
+    vec3 padCol = mix(water, cropCol, cov);
+    terCol = mix(terCol, padCol, paddyM);
+    col = mix(col, water, streamM);
+  }
+  col = mix(col, terCol, twm);
+  col = applyFog(col, vW, dist);
+  gl_FragColor = vec4(col, 1.0);
+}
+`, { aPosition: pc.SEMANTIC_POSITION });
+terrainMat.update();
+{
+  const NX = XS.length, NZ = ZS.length;
+  const pos = new Float32Array(NX * NZ * 3);
+  for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) { const k = (j * NX + i) * 3; pos[k] = XS[i]; pos[k + 2] = ZS[j]; }
+  const idx = new Uint32Array((NX - 1) * (NZ - 1) * 6);
+  let n = 0;
+  for (let j = 0; j < NZ - 1; j++) for (let i = 0; i < NX - 1; i++) {
+    const a = j * NX + i, b = a + 1, c = a + NX, d = c + 1;
+    idx[n++] = a; idx[n++] = c; idx[n++] = b; idx[n++] = b; idx[n++] = c; idx[n++] = d;
+  }
+  const m = new pc.Mesh(device); m.setPositions(pos); m.setIndices(idx); m.update();
+  const mi = new pc.MeshInstance(m, terrainMat); mi.cull = false;
+  const e = new pc.Entity('terrain'); e.addComponent('render', { meshInstances: [mi] }); app.root.addChild(e);
+}
+
+// ------------------------------------------------------------------ instanced rice tufts around the camera focus
+const TN = SMALL ? 84 : 110, TSP = 0.42;
+const tuftMat = shaderMat('RTTuft', CORE + `
+attribute vec3 aPosition; attribute vec4 aData;
+uniform mat4 matrix_viewProjection;
+uniform vec3 uTC;
+varying vec3 vW; varying float vY; varying vec2 vG;
+void main(){
+  float id = float(gl_InstanceID);
+  float n = ${TN.toFixed(1)}, sp = ${TSP};
+  vec2 cell = floor(uTC.xz / sp) + vec2(mod(id, n), floor(id / n)) - floor(n * 0.5);
+  vec2 p = (cell + 0.5) * sp + (hash22(cell) - 0.5) * sp * 0.2;
+  float hr = Hrel(p); float h = hr + baseH(p.y);
+  vec2 gr = vec2(Hrel(p + vec2(2.0, 0.0)) - hr, Hrel(p + vec2(0.0, 2.0)) - hr) * 0.5 + vec2(0.0, 0.03);
+  float tw = terraceW(hr, length(gr), p);
+  float f = h / S_T; float bi = floor(f); float t = f - bi;
+  float cc = crossC(p); float ce = min(fract(cc), 1.0 - fract(cc)) * 38.0;
+  float ok = step(0.85, tw) * step(0.085, t) * step(t, 0.77) * step(0.45, ce);
+  vec3 cr = cropOf(vec2(bi, floor(cc)));
+  float g = cr.x;
+  float rr = length(p - uTC.xz) / (n * sp * 0.5);
+  float sc = ok * smoothstep(0.03, 0.12, g) * (1.0 - smoothstep(0.7, 1.0, rr));
+  vG = vec2(g, cr.y);
+  if (sc <= 0.001) { vW = vec3(0.0); vY = 0.0; gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  float H = mix(0.28, 1.05, smoothstep(0.1, 0.95, g)) * sc * (0.85 + 0.3 * hash12(cell + 3.1));
+  float a = hash12(cell + 9.0) * 6.2832; float ca = cos(a), sa = sin(a);
+  vec3 lp = aPosition; float y = lp.y;
+  vec2 xz = vec2(ca * lp.x - sa * lp.z, sa * lp.x + ca * lp.z) * (0.5 + 0.5 * H);
+  float gust = vnoise(p * 0.05 + vec2(-uTime * 0.6, 0.0));
+  xz += vec2(0.8, 0.6) * y * y * (0.06 + 0.16 * gust) * (0.7 + 0.3 * sin(uTime * 2.3 + p.x * 0.7 + p.y * 0.4));
+  float gold = cr.y;
+  xz += normalize(xz + 1e-4) * y * y * 0.3 * gold; y -= y * y * 0.28 * gold;
+  vW = vec3(p.x + xz.x, S_T * bi + 0.12 + y * H, p.y + xz.y);
+  vY = aData.z;
+  gl_Position = matrix_viewProjection * vec4(vW, 1.0);
+}
+`, CORE + FSLIB + `
+varying vec3 vW; varying float vY; varying vec2 vG;
+void main(){
+  vec3 V = normalize(view_position - vW);
+  vec3 alb = mix(vec3(0.12, 0.32, 0.04), vec3(0.06, 0.18, 0.025), smoothstep(0.35, 0.9, vG.x));
+  alb = mix(alb, mix(vec3(0.24, 0.15, 0.03), vec3(0.42, 0.28, 0.06), vY), vG.y);
+  alb *= 0.45 + 0.75 * vY;
+  vec3 col = litN(normalize(vec3(0.0, 1.0, 0.0) + V * 0.3), alb) + alb * uSunCol * pow(max(dot(-V, uSunDir), 0.0), 3.0) * 0.7;
+  col = applyFog(col, vW, length(view_position - vW));
+  gl_FragColor = vec4(col, 1.0);
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aData: pc.SEMANTIC_ATTR10 });
+tuftMat.cull = pc.CULLFACE_NONE; tuftMat.update();
+{
+  const P = [], D = [], I = [];
+  const blades = 5, segs = 3;
+  for (let b = 0; b < blades; b++) {
+    const az = b / blades * Math.PI * 2 + 0.4 * Math.sin(b * 7.1), lean = 0.18 + 0.12 * ((b * 37) % 5) / 5;
+    const dx = Math.cos(az), dz = Math.sin(az), wx = -dz, wz = dx, base = P.length / 3;
+    for (let s = 0; s <= segs; s++) {
+      const f = s / segs, w = 0.022 * (1 - f * 0.85);
+      const cx = dx * lean * f * f * 0.6 + dx * 0.02, cz = dz * lean * f * f * 0.6 + dz * 0.02;
+      P.push(cx - wx * w, f, cz - wz * w, cx + wx * w, f, cz + wz * w);
+      D.push(0, 0, f, 0, 0, 0, f, 0);
+      if (s) { const a = base + (s - 1) * 2; I.push(a, a + 1, a + 3, a, a + 3, a + 2); }
+    }
+  }
+  const m = new pc.Mesh(device);
+  m.setPositions(P); m.setVertexStream(pc.SEMANTIC_ATTR10, D, 4); m.setIndices(I); m.update();
+  const mi = new pc.MeshInstance(m, tuftMat);
+  mi.setInstancing(true); mi.instancingCount = TN * TN; mi.cull = false;
+  const e = new pc.Entity('tufts'); e.addComponent('render', { meshInstances: [mi] }); app.root.addChild(e);
+}
+
+// ------------------------------------------------------------------ props: generic lit vertex-colour material
+const objMat = shaderMat('RTObj', CORE + `
+attribute vec3 aPosition; attribute vec3 aNormal; attribute vec4 aColor;
+uniform mat4 matrix_model, matrix_viewProjection;
+varying vec3 vW, vN; varying vec4 vC;
+void main(){
+  vec4 w = matrix_model * vec4(aPosition, 1.0);
+  vec3 sw = vec3(0.0);
+  if (aColor.a < -0.5) { float hgt = max(aPosition.y - 2.0, 0.0); sw.xz = vec2(0.8, 0.6) * hgt * hgt * 0.0025 * (0.6 + 0.4 * sin(uTime * 1.3 + w.x * 0.2 + w.z * 0.13)); }
+  vW = w.xyz + sw; vN = normalize(mat3(matrix_model) * aNormal); vC = aColor;
+  gl_Position = matrix_viewProjection * vec4(vW, 1.0);
+}
+`, CORE + FSLIB + `
+varying vec3 vW, vN; varying vec4 vC;
+void main(){
+  vec3 toV = view_position - vW; float dist = length(toV); vec3 V = toV / dist;
+  vec3 N = normalize(vN); if (dot(N, V) < 0.0) N = -N;
+  vec3 col = litN(N, vC.rgb);
+  float rim = pow(1.0 - abs(dot(N, V)), 3.0) * pow(max(dot(-V, uSunDir), 0.0), 2.0);
+  col += vC.rgb * uSunCol * rim * 1.2;
+  if (vC.a > 0.5) col += vec3(1.0, 0.55, 0.2) * uLamp * 2.2;
+  gl_FragColor = vec4(applyFog(col, vW, dist), 1.0);
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aNormal: pc.SEMANTIC_NORMAL, aColor: pc.SEMANTIC_COLOR });
+objMat.cull = pc.CULLFACE_NONE; objMat.update();
+
+class MB {
+  constructor() { this.P = []; this.N = []; this.C = []; this.I = []; this.T = { x: 0, y: 0, z: 0, c: 1, s: 0, k: 1 }; }
+  at(x, y, z, yaw = 0, k = 1) { this.T = { x, y, z, c: Math.cos(yaw), s: Math.sin(yaw), k }; return this; }
+  v(p, n, col) {
+    const T = this.T;
+    this.P.push(T.x + (p[0] * T.c - p[2] * T.s) * T.k, T.y + p[1] * T.k, T.z + (p[0] * T.s + p[2] * T.c) * T.k);
+    this.N.push(n[0] * T.c - n[2] * T.s, n[1], n[0] * T.s + n[2] * T.c);
+    this.C.push(col[0], col[1], col[2], col[3] ?? 0);
+    return this.P.length / 3 - 1;
+  }
+  face(pts, col) {
+    const [a, b, c] = pts;
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]; const l = Math.hypot(...n) || 1; n = n.map((x) => x / l);
+    const ids = pts.map((p) => this.v(p, n, col));
+    for (let i = 1; i < ids.length - 1; i++) this.I.push(ids[0], ids[i], ids[i + 1]);
+  }
+  box(cx, cy, cz, hx, hy, hz, col, ry = 0) {
+    const c = Math.cos(ry), s = Math.sin(ry);
+    const P = (x, y, z) => [cx + x * c - z * s, cy + y, cz + x * s + z * c];
+    const q = [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]].map(([x, y, z]) => P(x * hx, y * hy, z * hz));
+    for (const f of [[0, 3, 2, 1], [4, 5, 6, 7], [0, 4, 7, 3], [1, 2, 6, 5], [3, 7, 6, 2], [0, 1, 5, 4]]) this.face(f.map((i) => q[i]), col);
+  }
+  tube(pts, rad, seg, col) {
+    const base = this.P.length / 3;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i], a = pts[Math.max(i - 1, 0)], b = pts[Math.min(i + 1, pts.length - 1)];
+      let t = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]; const tl = Math.hypot(...t) || 1; t = t.map((x) => x / tl);
+      const ref = Math.abs(t[1]) < 0.95 ? [0, 1, 0] : [1, 0, 0];
+      let n1 = [t[1] * ref[2] - t[2] * ref[1], t[2] * ref[0] - t[0] * ref[2], t[0] * ref[1] - t[1] * ref[0]]; const nl = Math.hypot(...n1); n1 = n1.map((x) => x / nl);
+      const n2 = [t[1] * n1[2] - t[2] * n1[1], t[2] * n1[0] - t[0] * n1[2], t[0] * n1[1] - t[1] * n1[0]];
+      const r = typeof rad === 'function' ? rad(i / (pts.length - 1)) : rad[i];
+      for (let k = 0; k < seg; k++) {
+        const an = k / seg * Math.PI * 2, ca = Math.cos(an), sa = Math.sin(an);
+        const n = [n1[0] * ca + n2[0] * sa, n1[1] * ca + n2[1] * sa, n1[2] * ca + n2[2] * sa];
+        this.v([p[0] + n[0] * r, p[1] + n[1] * r, p[2] + n[2] * r], n, typeof col === 'function' ? col(i / (pts.length - 1)) : col);
+      }
+    }
+    for (let i = 0; i < pts.length - 1; i++) for (let k = 0; k < seg; k++) {
+      const a = base + i * seg + k, b = base + i * seg + (k + 1) % seg;
+      this.I.push(a, b, b + seg, a, b + seg, a + seg);
+    }
+  }
+  ellip(cx, cy, cz, rx, ry, rz, col, lat = 8, lon = 12) {
+    const base = this.P.length / 3;
+    for (let i = 0; i <= lat; i++) {
+      const th = i / lat * Math.PI, st = Math.sin(th), ct = Math.cos(th);
+      for (let j = 0; j <= lon; j++) {
+        const ph = j / lon * Math.PI * 2, x = st * Math.cos(ph), y = ct, z = st * Math.sin(ph);
+        const n = [x / rx, y / ry, z / rz], l = Math.hypot(...n);
+        this.v([cx + x * rx, cy + y * ry, cz + z * rz], n.map((q) => q / l), col);
+      }
+    }
+    for (let i = 0; i < lat; i++) for (let j = 0; j < lon; j++) {
+      const a = base + i * (lon + 1) + j, b = a + lon + 1;
+      this.I.push(a, b, a + 1, a + 1, b, b + 1);
+    }
+  }
+  mesh() {
+    const m = new pc.Mesh(device);
+    m.setPositions(this.P); m.setNormals(this.N); m.setVertexStream(pc.SEMANTIC_COLOR, this.C, 4); m.setIndices(this.I); m.update();
+    return m;
+  }
+}
+function addObj(mesh, nocull = true) {
+  const e = new pc.Entity(); const mi = new pc.MeshInstance(mesh, objMat); if (nocull) mi.cull = false;
+  e.addComponent('render', { meshInstances: [mi] }); app.root.addChild(e); return e;
+}
+
+const statics = new MB();
+// stilted houses with steep hipped thatch roofs
+function house(x, z, yaw, k) {
+  const y = hAt(x, z);
+  statics.at(x, y - 0.2, z, yaw, k);
+  const W = 3.4, D = 2.4, post = [0.36, 0.25, 0.17], wood = [0.3, 0.19, 0.1], wall = [0.42, 0.3, 0.17], thatch = [0.36, 0.25, 0.1], thatch2 = [0.28, 0.19, 0.08];
+  for (const px of [-W, 0, W]) for (const pz of [-D, D]) statics.box(px * 0.92, 1.1, pz * 0.9, 0.11, 1.3, 0.11, post);
+  statics.box(0, 2.35, 0, W + 0.35, 0.12, D + 0.45, wood);
+  statics.box(0, 3.55, 0, W * 0.9, 1.1, D * 0.82, wall);
+  for (const sx of [-1, 1]) statics.box(sx * W * 0.45, 3.55, D * 0.83, 0.38, 0.35, 0.03, [0.55, 0.4, 0.2, 1]);
+  statics.box(-W * 0.2, 3.5, -D * 0.83, 0.32, 0.4, 0.03, [0.55, 0.4, 0.2, 1]);
+  const y0 = 4.4, ro = 1.0, rh = 3.7, hw = W + ro, hd = D + ro, hip = 1.0;
+  const A = [-hw, y0, -hd], B = [hw, y0, -hd], C = [hw, y0, hd], Dd = [-hw, y0, hd], R1 = [-hw + hip + 0.8, y0 + rh, 0], R2 = [hw - hip - 0.8, y0 + rh, 0];
+  statics.face([Dd, C, R2, R1], thatch); statics.face([B, A, R1, R2], thatch);
+  statics.face([A, Dd, R1], thatch2); statics.face([C, B, R2], thatch2);
+  statics.box(0, y0 + rh + 0.05, 0, R2[0] + 0.3, 0.1, 0.14, [0.2, 0.13, 0.06]);
+  // ladder
+  for (let s = 0; s < 5; s++) statics.box(W + 0.7 - s * 0.0, 0.3 + s * 0.42, 0, 0.05, 0.03, 0.4, wood);
+  statics.box(W + 0.7, 1.1, 0.42, 0.05, 1.2, 0.04, wood); statics.box(W + 0.7, 1.1, -0.42, 0.05, 1.2, 0.04, wood);
+  return [x, y - 0.2 + (y0 + rh) * k, z];
+}
+function palm(x, z, k) {
+  const y = hAt(x, z); statics.at(x, y - 0.3, z, R0() * 6.28, k);
+  const H = 9 + R0() * 4, lean = 0.6 + R0() * 1.2, pts = [];
+  for (let i = 0; i <= 9; i++) { const f = i / 9; pts.push([lean * f * f * 2.2, f * H, 0]); }
+  statics.tube(pts, (f) => 0.26 - 0.1 * f, 7, [0.24, 0.19, 0.13, -1]);
+  const top = pts[9];
+  const nF = 12;
+  for (let fI = 0; fI < nF; fI++) {
+    const az = fI / nF * Math.PI * 2 + R0() * 0.3, el = 0.55 - (fI % 3) * 0.3 + R0() * 0.2, L = 4.2 + R0() * 1.3;
+    const dx = Math.cos(az), dz = Math.sin(az), sx = -dz, sz = dx;
+    const sp = [];
+    for (let s = 0; s <= 10; s++) { const f = s / 10; sp.push([top[0] + dx * L * f * Math.cos(el), top[1] + Math.sin(el) * L * f - 2.2 * f * f, top[2] + dz * L * f * Math.cos(el)]); }
+    const green = [0.06 + R0() * 0.03, 0.15 + R0() * 0.05, 0.035, -1];
+    for (let s = 0; s < 10; s++) for (const side of [-1, 1]) {
+      const f0 = s / 10, f1 = (s + 1) / 10, w0 = Math.sin(Math.PI * Math.pow(f0, 0.7)) * 0.95 * (s % 2 ? 1 : 0.7), w1 = Math.sin(Math.PI * Math.pow(f1, 0.7)) * 0.95 * (s % 2 ? 0.7 : 1);
+      const a = sp[s], b = sp[s + 1];
+      statics.face([a, b, [b[0] + sx * w1 * side, b[1] - 0.25 * w1, b[2] + sz * w1 * side], [a[0] + sx * w0 * side, a[1] - 0.25 * w0, a[2] + sz * w0 * side]], green);
+    }
+  }
+}
+function bamboo(x, z, k) {
+  const y = hAt(x, z); statics.at(x, y - 0.3, z, 0, k);
+  const n = 16 + Math.floor(R0() * 8);
+  for (let c = 0; c < n; c++) {
+    const a = R0() * 6.28, r = R0() * 1.3, bx = Math.cos(a) * r, bz = Math.sin(a) * r;
+    const H = 9 + R0() * 6, out = 0.12 + R0() * 0.25, pts = [];
+    for (let i = 0; i <= 6; i++) { const f = i / 6; pts.push([bx + Math.cos(a) * out * H * f * f, f * H - 1.1 * f * f * f, bz + Math.sin(a) * out * H * f * f]); }
+    const culm = [0.11 + R0() * 0.05, 0.17 + R0() * 0.05, 0.05, -1];
+    statics.tube(pts, () => 0.07, 5, culm);
+    for (let l = 0; l < 64; l++) {
+      const f = 0.3 + 0.7 * Math.sqrt(R0()), i = Math.min(Math.floor(f * 6), 5), tt = f * 6 - i, p = pts[i], q = pts[i + 1];
+      const c0 = [lerp(p[0], q[0], tt), lerp(p[1], q[1], tt), lerp(p[2], q[2], tt)];
+      const la = R0() * 6.28, L = 0.8 + R0() * 0.6, dx = Math.cos(la), dz = Math.sin(la);
+      const g = [0.08 + R0() * 0.06, 0.2 + R0() * 0.08, 0.03, -1];
+      statics.face([c0, [c0[0] + dx * L * 0.5 - dz * 0.13, c0[1] - 0.12, c0[2] + dz * L * 0.5 + dx * 0.13], [c0[0] + dx * L, c0[1] - 0.35, c0[2] + dz * L]], g);
+      statics.face([c0, [c0[0] + dx * L, c0[1] - 0.35, c0[2] + dz * L], [c0[0] + dx * L * 0.5 + dz * 0.13, c0[1] - 0.12, c0[2] + dz * L * 0.5 - dx * 0.13]], g);
+    }
+  }
+}
+const chimneys = [];
+{
+  const spots = [];
+  for (let tries = 0; spots.length < (SMALL ? 8 : 12) && tries < 400; tries++) {
+    const a = R0() * 6.28, r = Math.sqrt(R0()) * (VR - 8), x = VX + Math.cos(a) * r, z = VZ + Math.sin(a) * r;
+    if (spots.every(([sx, sz]) => Math.hypot(sx - x, sz - z) > 11)) spots.push([x, z]);
+  }
+  spots.forEach(([x, z], i) => { const top = house(x, z, R0() * 0.6 - 0.3 + (R0() < 0.5 ? 0 : Math.PI / 2), 0.95 + R0() * 0.2); if (i % 3 === 0) chimneys.push(top); });
+  for (let i = 0; i < 9; i++) { const a = R0() * 6.28, r = VR - 4 + R0() * 10; palm(VX + Math.cos(a) * r, VZ + Math.sin(a) * r, 1); }
+  for (let i = 0; i < 5; i++) { const a = R0() * 6.28, r = VR + R0() * 6; bamboo(VX + Math.cos(a) * r, VZ + Math.sin(a) * r, 1); }
+  // along the stream and the path
+  for (let i = 0; i < (SMALL ? 14 : 26); i++) {
+    const z = 260 - R0() * 900, side = R0() < 0.5 ? -1 : 1, x = cxv(z) + side * (6 + R0() * 14);
+    if (Math.abs(z - VZ) < 60) continue;
+    if (R0() < 0.55) palm(x, z, 0.9 + R0() * 0.3); else bamboo(x, z, 0.9 + R0() * 0.2);
+  }
+  // bamboo stands in the forested gullies above the terraces
+  addObj(statics.mesh());
+}
+
+// farmers with conical hats and water buffalo
+function farmerMesh(bend) {
+  const m = new MB();
+  const shirt = [[0.12, 0.15, 0.32], [0.3, 0.1, 0.08], [0.32, 0.3, 0.26]][Math.floor(R0() * 3)], skin = [0.32, 0.18, 0.1], hat = [0.6, 0.5, 0.3], pants = [0.06, 0.06, 0.07];
+  m.tube([[0.1, 0, 0], [0.08, 0.75, 0]], [0.07, 0.08], 6, pants);
+  m.tube([[-0.1, 0, 0], [-0.08, 0.75, 0]], [0.07, 0.08], 6, pants);
+  const hip = [0, 0.8, 0], sh = [bend * 0.45, 1.3 - bend * 0.25, 0];
+  m.tube([hip, sh], [0.17, 0.2], 7, shirt);
+  m.tube([[sh[0], sh[1], 0.2], [sh[0] + bend * 0.25 + 0.05, sh[1] - 0.5, 0.25]], [0.05, 0.045], 5, shirt);
+  m.tube([[sh[0], sh[1], -0.2], [sh[0] + bend * 0.25 + 0.05, sh[1] - 0.5, -0.25]], [0.05, 0.045], 5, shirt);
+  const hd = [sh[0] + 0.08 + bend * 0.15, sh[1] + 0.2, 0];
+  m.ellip(hd[0], hd[1], hd[2], 0.1, 0.12, 0.1, skin, 6, 8);
+  m.tube([[hd[0], hd[1] + 0.03, 0], [hd[0], hd[1] + 0.08, 0], [hd[0], hd[1] + 0.27, 0]], [0.38, 0.33, 0.01], 14, hat);
+  return m.mesh();
+}
+function buffaloMesh() {
+  const m = new MB(); const hide = [0.06, 0.055, 0.06], horn = [0.32, 0.29, 0.24];
+  m.ellip(0, 1.05, 0, 1.2, 0.55, 0.52, hide, 10, 14);
+  m.ellip(0.55, 1.22, 0, 0.6, 0.48, 0.48, hide, 8, 12);
+  m.tube([[0.95, 1.25, 0], [1.35, 1.05, 0], [1.6, 0.85, 0]], [0.32, 0.26, 0.2], 9, hide);
+  m.ellip(1.68, 0.8, 0, 0.26, 0.2, 0.2, [0.1, 0.09, 0.09], 6, 8);
+  for (const s of [-1, 1]) {
+    const pts = []; for (let i = 0; i <= 8; i++) { const f = i / 8, a = f * 2.2; pts.push([1.38 - 0.5 * Math.sin(a) * 0.6 - f * 0.25, 1.15 + 0.35 * Math.sin(a * 0.8), s * (0.15 + 0.62 * Math.sin(Math.min(a, 1.6)) - 0.25 * f * f)]); }
+    m.tube(pts, (f) => 0.07 * (1 - f) + 0.012, 6, horn);
+    m.ellip(1.32, 1.08, s * 0.24, 0.1, 0.05, 0.12, hide, 4, 6);
+  }
+  for (const [x, z] of [[0.75, 0.3], [0.75, -0.3], [-0.85, 0.28], [-0.85, -0.28]]) m.tube([[x, 0.95, z], [x, 0.45, z], [x + 0.03, 0, z]], [0.15, 0.1, 0.08], 6, hide);
+  m.tube([[-1.15, 1.25, 0], [-1.35, 0.8, 0], [-1.35, 0.4, 0.05]], [0.05, 0.03, 0.03], 4, hide);
+  return m.mesh();
+}
+const actors = [];
+{
+  const near = (x0, z0, r) => { for (let i = 0; i < 300; i++) { const x = x0 + (R0() - 0.5) * r, z = z0 + (R0() - 0.5) * r; if (isPaddy(x, z)) return [x, z]; } return null; };
+  const groups = [[VX - 30, VZ + 40], [VX - 140, VZ - 60], [VX + 20, VZ + 120], [cxv(-40) - 70, -40], [cxv(-290) + 60, -290], [cxv(-120) - 120, -120]];
+  for (const [gx, gz] of groups) {
+    const s = near(gx, gz, 60); if (!s) continue;
+    const buff = addObj(buffaloMesh()); const far = addObj(farmerMesh(0.35));
+    actors.push({ kind: 'plough', buff, far, x: s[0], z: s[1], y: waterLevel(hAt(s[0], s[1])), ph: R0() * 6.28, dir: R0() * 6.28 });
+    for (let k = 0; k < 3; k++) {
+      const q = near(s[0] + 10, s[1], 24); if (!q) continue;
+      const f = addObj(farmerMesh(1.0)); const yw = R0() * 6.28;
+      f.setPosition(q[0], waterLevel(hAt(q[0], q[1])) - 0.15, q[1]); f.setEulerAngles(0, yw * 57.3, 0);
+      actors.push({ kind: 'plant', e: f, ph: R0() * 6.28, x: q[0], z: q[1], yaw: yw * 57.3 });
+    }
+  }
+  // farmers walking the bank path
+  for (let i = 0; i < 4; i++) { const f = addObj(farmerMesh(0.08)); actors.push({ kind: 'walk', e: f, off: R0() * 300, sp: 0.8 + R0() * 0.4, dir: i % 2 ? 1 : -1 }); }
+}
+
+// ------------------------------------------------------------------ egrets (flight animated in the vertex shader)
+const NB = SMALL ? 14 : 22;
+const egretMat = shaderMat('RTEgret', CORE + `
+attribute vec3 aPosition; attribute vec3 aNormal; attribute vec4 aData;
+uniform mat4 matrix_viewProjection;
+varying vec3 vW, vN; varying float vK;
+vec3 spot(float id, float k){
+  vec2 h = hash22(vec2(id * 3.7 + 1.0, k * 1.31 + 2.0));
+  float z = mix(-400.0, 140.0, hash12(vec2(id, 1.7))) + (h.y - 0.5) * 70.0;
+  float side = hash12(vec2(id, 9.1)) < 0.5 ? -1.0 : 1.0;
+  float x = cxv(z) + side * (45.0 + 120.0 * h.x);
+  float hh = Hraw(vec2(x, z));
+  return vec3(x, S_T * floor(hh / S_T) + 0.12, z);
+}
+void main(){
+  float id = aData.x;
+  float per = 24.0 + 12.0 * hash12(vec2(id, 3.3));
+  float tt = uTime + hash12(vec2(id, 5.5)) * per * 3.0;
+  float k = floor(tt / per), ph = fract(tt / per);
+  vec3 A = spot(id, k), B = spot(id, k + 1.0);
+  float u = smoothstep(0.5, 0.95, ph);
+  float fly = smoothstep(0.47, 0.52, ph) * (1.0 - smoothstep(0.93, 0.97, ph));
+  vec3 pos = mix(A, B, u); pos.y += sin(3.14159 * u) * (14.0 + 16.0 * hash12(vec2(id, 7.0)));
+  vec2 fw = normalize(B.xz - A.xz + vec2(1e-3, 0.0));
+  if (fly < 0.5) fw = normalize(vec2(cos(id * 2.1 + floor(uTime * 0.1 + id) * 1.7), sin(id * 2.1 + floor(uTime * 0.1 + id) * 1.7)));
+  vec3 lp = aPosition;
+  if (abs(aData.y) > 0.5) {
+    float ang = fly * (sin(uTime * 10.0 + id * 3.0) * 0.85 + 0.2);
+    float fold = mix(0.15, 1.0, fly);
+    lp.z *= fold; lp.y += abs(lp.z) * sin(ang); lp.z *= cos(ang);
+  }
+  lp.y -= fly * 0.45 * step(lp.y, 0.45); // legs trail behind in flight
+  vec3 r = vec3(-fw.y, 0.0, fw.x);
+  vec3 f3 = vec3(fw.x, 0.0, fw.y);
+  vW = pos + f3 * lp.x + vec3(0.0, lp.y, 0.0) + r * lp.z;
+  vN = f3 * aNormal.x + vec3(0.0, aNormal.y, 0.0) + r * aNormal.z;
+  vK = aData.z;
+  gl_Position = matrix_viewProjection * vec4(vW, 1.0);
+}
+`, CORE + FSLIB + `
+varying vec3 vW, vN; varying float vK;
+void main(){
+  vec3 toV = view_position - vW; float dist = length(toV); vec3 V = toV / dist;
+  vec3 N = normalize(vN); if (dot(N, V) < 0.0) N = -N;
+  vec3 alb = vK < 0.5 ? vec3(0.8) : (vK < 1.5 ? vec3(0.7, 0.5, 0.05) : vec3(0.05));
+  vec3 col = litN(N, alb) + alb * uSunCol * pow(1.0 - abs(dot(N, V)), 2.0) * 0.5;
+  gl_FragColor = vec4(applyFog(col, vW, dist), 1.0);
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aNormal: pc.SEMANTIC_NORMAL, aData: pc.SEMANTIC_ATTR10 });
+egretMat.cull = pc.CULLFACE_NONE; egretMat.update();
+{
+  const P = [], Nn = [], D = [], I = [];
+  const one = new MB();
+  one.ellip(0, 0.62, 0, 0.3, 0.11, 0.11, [0, 0, 0, 0], 5, 8);
+  const nb = one.P.length / 3;
+  one.tube([[0.2, 0.66, 0], [0.32, 0.82, 0], [0.3, 0.95, 0], [0.42, 1.0, 0]], [0.05, 0.04, 0.04, 0.045], 5, [0, 0, 0, 0]);
+  const nNeck = one.P.length / 3;
+  one.tube([[0.45, 1.0, 0], [0.66, 0.97, 0]], [0.022, 0.004], 4, [1, 0, 0, 0]);
+  const nBeak = one.P.length / 3;
+  one.tube([[-0.02, 0.55, 0.04], [0.0, 0.0, 0.05]], [0.012, 0.01], 3, [2, 0, 0, 0]);
+  one.tube([[-0.02, 0.55, -0.04], [0.0, 0.0, -0.05]], [0.012, 0.01], 3, [2, 0, 0, 0]);
+  const nLegs = one.P.length / 3;
+  for (const s of [-1, 1]) {
+    one.face([[0.14, 0.66, 0.06 * s], [-0.2, 0.66, 0.06 * s], [-0.3, 0.67, 0.45 * s], [0.04, 0.67, 0.42 * s]], [0, 0, 0, s]);
+    one.face([[0.04, 0.67, 0.42 * s], [-0.3, 0.67, 0.45 * s], [-0.26, 0.68, 0.85 * s]], [0, 0, 0, s]);
+  }
+  const nv = one.P.length / 3;
+  for (let b = 0; b < NB; b++) {
+    for (let v = 0; v < nv; v++) {
+      P.push(one.P[v * 3], one.P[v * 3 + 1], one.P[v * 3 + 2]); Nn.push(one.N[v * 3], one.N[v * 3 + 1], one.N[v * 3 + 2]);
+      const kind = v < nNeck ? 0 : v < nBeak ? 1 : v < nLegs ? 2 : 0;
+      D.push(b, one.C[v * 4 + 3], kind, 0);
+    }
+    for (const i of one.I) I.push(i + b * nv);
+  }
+  const m = new pc.Mesh(device); m.setPositions(P); m.setNormals(Nn); m.setVertexStream(pc.SEMANTIC_ATTR10, D, 4); m.setIndices(I); m.update();
+  const mi = new pc.MeshInstance(m, egretMat); mi.cull = false;
+  const e = new pc.Entity('egrets'); e.addComponent('render', { meshInstances: [mi] }); app.root.addChild(e);
+}
+
+// ------------------------------------------------------------------ billboards: chimney smoke + fireflies
+function quadCloud(n, fill) {
+  const P = new Float32Array(n * 12), D = new Float32Array(n * 16), I = new Uint32Array(n * 6), C = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  for (let q = 0; q < n; q++) {
+    const [p, s0, s1] = fill(q);
+    for (let v = 0; v < 4; v++) { P.set(p, (q * 4 + v) * 3); D.set([C[v][0], C[v][1], s0, s1], (q * 4 + v) * 4); }
+    I.set([q * 4, q * 4 + 1, q * 4 + 2, q * 4, q * 4 + 2, q * 4 + 3], q * 6);
+  }
+  const m = new pc.Mesh(device); m.setPositions(P); m.setVertexStream(pc.SEMANTIC_ATTR10, D, 4); m.setIndices(I); m.update();
+  return m;
+}
+const BBVS = CORE + `
+attribute vec3 aPosition; attribute vec4 aData;
+uniform mat4 matrix_viewProjection, matrix_view;
+varying vec2 vUv; varying float vA; varying vec3 vW;
+`;
+const smokeMat = shaderMat('RTSmoke', BBVS + `
+void main(){
+  float age = fract(uTime / 9.0 + aData.z);
+  vec3 p = aPosition + vec3(0.8, 0.0, 0.5) * age * age * 14.0 + vec3(sin(aData.w * 40.0 + uTime * 0.5), 0.0, cos(aData.w * 30.0)) * age * 2.0;
+  p.y += age * 16.0;
+  float size = 0.6 + age * 4.5;
+  vec3 right = vec3(matrix_view[0][0], matrix_view[1][0], matrix_view[2][0]);
+  vec3 up = vec3(matrix_view[0][1], matrix_view[1][1], matrix_view[2][1]);
+  vW = p + (right * aData.x + up * aData.y) * size;
+  vUv = aData.xy; vA = smoothstep(0.0, 0.08, age) * (1.0 - age);
+  gl_Position = matrix_viewProjection * vec4(vW, 1.0);
+}
+`, CORE + FSLIB + `
+varying vec2 vUv; varying float vA; varying vec3 vW;
+void main(){
+  float r = length(vUv);
+  float a = smoothstep(1.0, 0.2, r) * vA * 0.32 * (0.7 + 0.3 * vnoise(vUv * 3.0 + vW.xz));
+  vec3 dir = normalize(vW - view_position);
+  vec3 col = vec3(0.55, 0.55, 0.6) * (uAmb * 1.5 + uSunCol * (0.25 + 0.8 * pow(max(dot(dir, uSunDir), 0.0), 4.0)));
+  col = applyFog(col, vW, length(vW - view_position));
+  gl_FragColor = vec4(col * a, a);
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aData: pc.SEMANTIC_ATTR10 });
+smokeMat.blendType = pc.BLEND_PREMULTIPLIED; smokeMat.depthWrite = false; smokeMat.cull = pc.CULLFACE_NONE; smokeMat.update();
+{
+  const per = 26;
+  const m = quadCloud(chimneys.length * per, (q) => [chimneys[Math.floor(q / per)], (q % per) / per, R0()]);
+  const mi = new pc.MeshInstance(m, smokeMat); mi.cull = false;
+  const e = new pc.Entity(); e.addComponent('render', { meshInstances: [mi] }); app.root.addChild(e);
+}
+const fireMat = shaderMat('RTFire', BBVS + `
+uniform vec3 uTC;
+void main(){
+  vec2 s = vec2(aData.z, aData.w);
+  vec2 off = (fract(s + vec2(uTime * 0.003, uTime * 0.002) + 0.03 * vec2(sin(uTime * 0.7 + s.x * 40.0), cos(uTime * 0.6 + s.y * 33.0))) - 0.5) * 150.0;
+  vec2 c = floor(uTC.xz / 150.0) * 150.0 + 75.0;
+  vec2 p = c + off;
+  p += (step(75.0, uTC.xz - p) - step(75.0, p - uTC.xz)) * 150.0;
+  float hh = Hraw(p);
+  vec3 wp = vec3(p.x, hh + 0.8 + 2.5 * fract(s.x * 7.3) + 0.5 * sin(uTime * 1.3 + s.y * 20.0), p.y);
+  vec3 right = vec3(matrix_view[0][0], matrix_view[1][0], matrix_view[2][0]);
+  vec3 up = vec3(matrix_view[0][1], matrix_view[1][1], matrix_view[2][1]);
+  vW = wp + (right * aData.x + up * aData.y) * 0.28;
+  vUv = aData.xy;
+  vA = uFire * smoothstep(0.2, 0.8, sin(uTime * (1.2 + s.x * 2.0) + s.y * 60.0) * 0.5 + 0.5);
+  gl_Position = matrix_viewProjection * vec4(vW, 1.0);
+}
+`, CORE + `
+varying vec2 vUv; varying float vA; varying vec3 vW;
+void main(){
+  float r = length(vUv);
+  float a = (exp(-r * r * 9.0) + 0.25 * exp(-r * r * 2.5)) * vA;
+  if (a < 0.003) discard;
+  gl_FragColor = vec4(vec3(0.8, 1.0, 0.3) * a * 3.0, a);
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aData: pc.SEMANTIC_ATTR10 });
+fireMat.blendType = pc.BLEND_ADDITIVE; fireMat.depthWrite = false; fireMat.cull = pc.CULLFACE_NONE; fireMat.update();
+{
+  const m = quadCloud(SMALL ? 200 : 420, () => [[0, 0, 0], R0(), R0()]);
+  const mi = new pc.MeshInstance(m, fireMat); mi.cull = false;
+  const e = new pc.Entity(); e.addComponent('render', { meshInstances: [mi] }); app.root.addChild(e);
+}
+
+// ------------------------------------------------------------------ flowing mist layers
+const mistMat = shaderMat('RTMist', CORE + `
+attribute vec3 aPosition;
+uniform mat4 matrix_model, matrix_viewProjection;
+varying vec3 vW;
+void main(){ vW = (matrix_model * vec4(aPosition, 1.0)).xyz; vW.y += baseH(vW.z); gl_Position = matrix_viewProjection * vec4(vW, 1.0); }
+`, CORE + FSLIB + `
+uniform float uLayer;
+varying vec3 vW;
+void main(){
+  vec2 p = vW.xz;
+  vec2 fl = vec2(uTime * 0.9, -uTime * 1.5) * (0.7 + uLayer * 0.25);
+  float n = fbm4((p + fl) * 0.0055 + uLayer * 7.0);
+  float n2 = vnoise((p + fl * 1.6) * 0.022 + uLayer);
+  float d = smoothstep(0.42, 0.78, n + 0.18 * n2);
+  float below = vW.y - Hraw(p);
+  float soft = smoothstep(0.0, 9.0, below);
+  float dist = length(vW - view_position);
+  float camFade = smoothstep(3.0, 25.0, abs(view_position.y - vW.y)) * smoothstep(20.0, 120.0, dist) * (1.0 - smoothstep(1500.0, 2400.0, dist));
+  float a = d * soft * camFade * uMist * (0.13 - uLayer * 0.03) * mix(0.5, 1.8, smoothstep(250.0, 1000.0, dist));
+  vec3 dir = (vW - view_position) / dist;
+  float mu = max(dot(dir, uSunDir), 0.0);
+  vec3 col = uMistCol * (0.8 + 0.25 * n2) + uSunCol * (0.03 + 0.3 * pow(mu, 12.0)) * (0.6 + 0.4 * d);
+  col += uSunCol * rays(dir) * uRays * 0.6;
+  col = mix(col, skyBase(normalize(vec3(dir.x, 0.03, dir.z))), 1.0 - exp(-dist * uFogK));
+  gl_FragColor = vec4(col * a, a);
+}
+`, { aPosition: pc.SEMANTIC_POSITION });
+mistMat.blendType = pc.BLEND_PREMULTIPLIED; mistMat.depthWrite = false; mistMat.cull = pc.CULLFACE_NONE; mistMat.update();
+[[7, 0], [17, 1], [33, 2]].forEach(([hgt, k]) => {
+  const m = new pc.Mesh(device);
+  m.setPositions([-1300, hgt, -2000, 1300, hgt, -2000, 1300, hgt, 800, -1300, hgt, 800]); m.setIndices([0, 2, 1, 0, 3, 2]); m.update();
+  const mi = new pc.MeshInstance(m, mistMat); mi.cull = false; mi.setParameter('uLayer', k);
+  const e = new pc.Entity(); e.addComponent('render', { meshInstances: [mi] }); app.root.addChild(e);
+});
+
+// ------------------------------------------------------------------ camera + post
+const cam = new pc.Entity('camera');
+cam.addComponent('camera', { clearColor: new pc.Color(0, 0, 0), fov: SMALL ? 60 : 50, nearClip: 0.5, farClip: 12000 });
+app.root.addChild(cam);
+const frame = new pc.CameraFrame(app, cam.camera);
+frame.rendering.toneMapping = pc.TONEMAP_ACES;
+frame.rendering.samples = SMALL ? 1 : 4;
+frame.bloom.intensity = 0.02;
+frame.bloom.blurLevel = 14;
+frame.vignette.intensity = 0.45; frame.vignette.inner = 0.5; frame.vignette.outer = 1.25; frame.vignette.curvature = 0.6;
+frame.grading.enabled = true; frame.grading.saturation = 1.22; frame.grading.contrast = 1.1;
+frame.update();
+
+// ------------------------------------------------------------------ seasons + time of day
+const norm = (a) => { const l = Math.hypot(...a); return a.map((x) => x / l); };
+const TIMES = [
+  { name: 'Sunrise', uSunDir: norm([0.05, 0.07, -1]), uSunCol: [2.6, 1.2, 0.5], uZen: [0.025, 0.055, 0.2], uHor: [0.78, 0.4, 0.3], uGlow: [1.0, 0.45, 0.14],
+    uAmb: [0.12, 0.12, 0.22], uGnd: [0.09, 0.06, 0.045], uCloudLit: [1.7, 0.8, 0.55], uCloudDark: [0.3, 0.22, 0.36], uMistCol: [0.28, 0.22, 0.32], uRidgeCol: [0.1, 0.13, 0.3],
+    uMist: 1.0, uFogK: 0.0003, uRays: 0.8, uStars: 0, uLamp: 0.35, uFire: 0 },
+  { name: 'Noon', uSunDir: norm([0.45, 1.3, -0.5]), uSunCol: [1.65, 1.55, 1.38], uZen: [0.08, 0.22, 0.6], uHor: [0.6, 0.72, 0.86], uGlow: [0.3, 0.26, 0.18],
+    uAmb: [0.22, 0.27, 0.4], uGnd: [0.09, 0.09, 0.05], uCloudLit: [1.6, 1.6, 1.6], uCloudDark: [0.6, 0.66, 0.78], uMistCol: [0.72, 0.78, 0.86], uRidgeCol: [0.22, 0.34, 0.55],
+    uMist: 0.3, uFogK: 0.00035, uRays: 0.15, uStars: 0, uLamp: 0, uFire: 0 },
+  { name: 'Dusk', uSunDir: norm([-0.06, 0.035, -1]), uSunCol: [0.95, 0.33, 0.18], uZen: [0.015, 0.025, 0.1], uHor: [0.55, 0.22, 0.3], uGlow: [0.8, 0.24, 0.12],
+    uAmb: [0.035, 0.05, 0.12], uGnd: [0.02, 0.02, 0.03], uCloudLit: [1.2, 0.4, 0.35], uCloudDark: [0.08, 0.06, 0.15], uMistCol: [0.07, 0.08, 0.17], uRidgeCol: [0.05, 0.06, 0.18],
+    uMist: 0.85, uFogK: 0.00035, uRays: 0.7, uStars: 0.7, uLamp: 1.0, uFire: 1.0 },
+];
+const SEASONS = ['Flooded', 'Green', 'Golden'];
+let ti = 0, si = 0;
+const cur = JSON.parse(JSON.stringify(TIMES[0])); const season = [1, 0, 0];
+const bS = document.getElementById('bSeason'), bT = document.getElementById('bTime');
+const nextSeason = () => { si = (si + 1) % 3; bS.textContent = SEASONS[si]; };
+const nextTime = () => { ti = (ti + 1) % 3; bT.textContent = TIMES[ti].name; };
+bS.addEventListener('click', nextSeason); bT.addEventListener('click', nextTime);
+
+// ------------------------------------------------------------------ input: drag orbit, wheel/pinch zoom, tap = next season
+let yawU = 0, pitchU = 0, zoom = 1, lastInput = -1e9;
+const ptrs = new Map(); let drag = null, pinch0 = 0;
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptrs.size === 1) drag = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, moved: 0 };
+  else { drag = null; const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a[0] - b[0], a[1] - b[1]); }
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!ptrs.has(e.pointerId)) return;
+  ptrs.set(e.pointerId, [e.clientX, e.clientY]); lastInput = performance.now();
+  if (ptrs.size >= 2) {
+    const [a, b] = [...ptrs.values()]; const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinch0 > 0) zoom = Math.min(Math.max(zoom * pinch0 / d, 0.3), 2.2); pinch0 = d; return;
+  }
+  if (!drag) return;
+  const dx = e.clientX - drag.lx, dy = e.clientY - drag.ly; drag.lx = e.clientX; drag.ly = e.clientY;
+  drag.moved = Math.max(drag.moved, Math.hypot(e.clientX - drag.x, e.clientY - drag.y));
+  if (drag.moved >= 5) { yawU -= dx * 0.25; pitchU = Math.min(Math.max(pitchU + dy * 0.15, -9), 45); }
+});
+const endPtr = (e) => {
+  if (drag && ptrs.size === 1 && drag.moved < 5 && e.type === 'pointerup') nextSeason();
+  ptrs.delete(e.pointerId); if (ptrs.size < 2) pinch0 = 0; drag = null;
+};
+canvas.addEventListener('pointerup', endPtr); canvas.addEventListener('pointercancel', endPtr);
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); zoom = Math.min(Math.max(zoom * Math.exp(e.deltaY * 0.001), 0.3), 2.2); lastInput = performance.now(); }, { passive: false });
+
+// ------------------------------------------------------------------ frame loop
+const setU = (n, v) => device.scope.resolve(n).setValue(v);
+setU('uHDom', [HX0, HZ0, 1 / (HS * (HNX - 1)), 1 / (HS * (HNZ - 1))]);
+setU('uVil', [VX, VZ, VR, 0]);
+let time = 30, zoomS = 1;
+const T3 = new pc.Vec3();
+app.on('update', (dt) => {
+  dt = Math.min(dt, 0.1);
+  time += dt;
+  const kb = Math.min(dt * 1.1, 1), tgt = TIMES[ti];
+  for (const k in tgt) if (Array.isArray(tgt[k])) for (let i = 0; i < 3; i++) cur[k][i] += (tgt[k][i] - cur[k][i]) * kb; else if (typeof tgt[k] === 'number') cur[k] += (tgt[k] - cur[k]) * kb;
+  for (let i = 0; i < 3; i++) season[i] += ((i === si ? 1 : 0) - season[i]) * kb;
+  // drone glide down the valley and back
+  const ph = time / 480 * Math.PI * 2;
+  const zt = -70 - 230 * (0.5 - 0.5 * Math.cos(ph));
+  const xt = cxv(zt) + 30 * Math.sin(time * 0.011);
+  const target = [xt, baseH(zt) + 10, zt];
+  if (performance.now() - lastInput > 7000) { yawU *= 1 - Math.min(dt * 0.12, 1); pitchU *= 1 - Math.min(dt * 0.12, 1); zoom += (1 - zoom) * Math.min(dt * 0.08, 1); }
+  zoomS += (zoom - zoomS) * Math.min(dt * 4, 1);
+  const yaw = (10 * Math.sin(time * 0.013) + yawU) * Math.PI / 180, pitch = (11.5 + 2.5 * Math.sin(time * 0.021) + pitchU) * Math.PI / 180, dist = 200 * zoomS;
+  const cp = [target[0] + Math.sin(yaw) * Math.cos(pitch) * dist, target[1] + Math.sin(pitch) * dist, target[2] + Math.cos(yaw) * Math.cos(pitch) * dist];
+  let gmax = -1e9; for (const [ox, oz] of [[0, 0], [15, 0], [-15, 0], [0, 15], [0, -15]]) gmax = Math.max(gmax, hAt(cp[0] + ox, cp[2] + oz));
+  cp[1] = Math.max(cp[1], gmax + 14);
+  cam.setPosition(cp[0], cp[1], cp[2]);
+  cam.lookAt(T3.set(target[0], target[1], target[2]));
+  // actors
+  for (const a of actors) {
+    if (a.kind === 'plough') {
+      const s = Math.sin(time * 0.05 + a.ph) * 7, dx = Math.cos(a.dir), dz = Math.sin(a.dir);
+      const fwd = Math.cos(time * 0.05 + a.ph) >= 0 ? 0 : Math.PI, yaw2 = -(a.dir + fwd) * 57.3;
+      const bx = a.x + dx * s, bz = a.z + dz * s, bob = Math.abs(Math.sin(time * 1.6 + a.ph)) * 0.04;
+      a.buff.setPosition(bx, a.y - 0.35 + bob, bz); a.buff.setEulerAngles(0, yaw2, 0);
+      const back = fwd ? -1 : 1;
+      a.far.setPosition(bx - dx * 3.4 * back, a.y - 0.2 + bob, bz - dz * 3.4 * back); a.far.setEulerAngles(0, yaw2, 0);
+    } else if (a.kind === 'plant') {
+      a.e.setEulerAngles(Math.sin(time * 0.9 + a.ph) * 4, a.yaw, 0);
+    } else {
+      const z = 100 - ((a.off + time * a.sp * a.dir) % 420 + 420) % 420, x = cxv(z) + 14 + 5 * Math.sin(z * 0.031);
+      a.e.setPosition(x, hAt(x, z) - 0.05 + Math.abs(Math.sin(time * 4 + a.off)) * 0.04, z); a.e.setEulerAngles(0, a.dir > 0 ? 90 : -90, 0);
+    }
+  }
+  // uniforms
+  for (const k in cur) if (k !== 'name') setU(k, cur[k]);
+  setU('uSeason', season); setU('uTime', time);
+  const tc = [lerp(target[0], cp[0], 0.38), 0, lerp(target[2], cp[2], 0.38)];
+  setU('uTC', tc);
+});
+app.start();
+</script>
+</body>
+</html>

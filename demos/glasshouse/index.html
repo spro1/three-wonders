@@ -1,0 +1,1408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Glasshouse — Three Wonders</title>
+<meta name="demo:title" content="The Glasshouse">
+<meta name="demo:description" content="A Victorian glass conservatory overflowing with tropical plants, mist and morning light.">
+<meta name="demo:tags" content="Volumetric light, Procedural plants">
+<meta name="demo:engine" content="babylon">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; outline: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .65; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; text-shadow: 0 1px 14px rgba(0,0,0,.55); }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5.6vw, 60px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .2em; opacity: .55; text-transform: uppercase; }
+  .mode { right: 26px; bottom: 30px; pointer-events: auto; cursor: pointer; font-size: 12px; letter-spacing: .3em; text-transform: uppercase; padding: 9px 14px 9px 16px; border: 1px solid rgba(255,255,255,.35); border-radius: 20px; background: rgba(0,0,0,.25); user-select: none; -webkit-user-select: none; text-shadow: 0 1px 8px rgba(0,0,0,.6); }
+  .mode:hover { border-color: rgba(255,255,255,.7); }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@9.39.0/babylon.js"></script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>The Glasshouse</h1><p>Drag to look · click to mist &amp; free butterflies · tap the label for rain &amp; night</p></div>
+<div class="ui mode" id="mode">Morning ›</div>
+<script>
+'use strict';
+const B = BABYLON;
+const SMALL = innerWidth < 700;
+const canvas = document.getElementById('c');
+const engine = new B.Engine(canvas, false, { stencil: false, antialias: false }, false);
+engine.setHardwareScalingLevel(1 / Math.min(SMALL ? 1.5 : 1.25, devicePixelRatio || 1));
+const scene = new B.Scene(engine);
+scene.clearColor = new B.Color4(0, 0, 0, 1);
+scene.skipPointerMovePicking = true;
+scene.autoClear = true;
+
+// ---------- layout constants (mirrored in GLSL) ----------
+const TAU = Math.PI * 2, R = 11, HW = 6, NM = 32, NP = 8, GY = 5.4, GIN = 9.3;
+const POND = 3.4, RIMO = 3.95, PATHO = 6.1, WY = 0.3, WW = 4.2, WH = 1.8, XE = 24, DOORA = 2 * TAU / NM;
+const SUN = (() => { const v = [0.55, 0.72, -0.5]; const l = Math.hypot(...v); return v.map(x => x / l); })();
+
+// ---------- random + vector helpers ----------
+let seed = 20261213;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const rr = (a, b) => a + (b - a) * rnd();
+const pick = a => a[(rnd() * a.length) | 0];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const len3 = a => Math.hypot(a[0], a[1], a[2]);
+const norm = a => { const l = len3(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const perpOf = d => norm(cross(d, Math.abs(d[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+const hperp = d => { const s = cross([0, 1, 0], d); return len3(s) < 1e-4 ? [1, 0, 0] : norm(s); };
+const dirA = (az, el) => [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)];
+const jc = (c, a = 0.12) => [c[0] * (1 + rr(-a, a)), c[1] * (1 + rr(-a, a)), c[2] * (1 + rr(-a, a))];
+const bez = (a, b, c, n) => { const o = []; for (let i = 0; i <= n; i++) { const t = i / n, u = 1 - t; o.push(add(add(mul(a, u * u), mul(b, 2 * u * t)), mul(c, t * t))); } return o; };
+
+const SH = {
+  strap: t => Math.min(1, t * 7) * Math.pow(1 - t, 0.55),
+  lanc: t => Math.pow(Math.sin(Math.PI * Math.pow(t, 0.8)), 0.8),
+  oval: t => Math.pow(Math.sin(Math.PI * t), 0.6),
+  oblong: t => Math.pow(Math.min(1, t * 6), 0.5) * Math.pow(Math.max(0, 1 - Math.pow(t, 5)), 0.5),
+  heart: t => Math.pow(Math.sin(Math.PI * (0.16 + 0.84 * t)), 0.62),
+  petal: t => Math.pow(Math.sin(Math.PI * Math.pow(t, 0.6)), 0.8),
+  point: t => Math.sin(Math.PI * t),
+  boat: t => Math.pow(Math.sin(Math.PI * t), 0.7) * (1 - 0.3 * t),
+};
+
+// ---------- geometry accumulator: every primitive is a grid; normals from finite differences ----------
+class Geo {
+  constructor() { this.P = []; this.N = []; this.C = []; this.U = []; this.M = []; this.I = []; }
+  grid(nu, nv, f, wrap) {
+    const pts = [], base = this.P.length / 3;
+    for (let v = 0; v < nv; v++) for (let u = 0; u < nu; u++) pts.push(f(u, v));
+    const at = (u, v) => { u = wrap ? (u + nu) % nu : Math.max(0, Math.min(nu - 1, u)); v = Math.max(0, Math.min(nv - 1, v)); return pts[v * nu + u].p; };
+    for (let v = 0; v < nv; v++) for (let u = 0; u < nu; u++) {
+      const q = pts[v * nu + u];
+      let n = cross(sub(at(u + 1, v), at(u - 1, v)), sub(at(u, v + 1), at(u, v - 1)));
+      const l = len3(n);
+      n = l < 1e-10 ? (q.n || [0, 1, 0]) : [n[0] / l, n[1] / l, n[2] / l];
+      this.P.push(q.p[0], q.p[1], q.p[2]); this.N.push(n[0], n[1], n[2]);
+      this.C.push(q.c[0], q.c[1], q.c[2], q.w || 0);
+      this.U.push(q.uv ? q.uv[0] : 0, q.uv ? q.uv[1] : 0); this.M.push(q.m ? q.m[0] : 0, q.m ? q.m[1] : 0);
+    }
+    const cu = wrap ? nu : nu - 1;
+    for (let v = 0; v < nv - 1; v++) for (let u = 0; u < cu; u++) {
+      const u1 = (u + 1) % nu, a = base + v * nu + u, b = base + v * nu + u1, c = a + nu, d = b + nu;
+      this.I.push(a, b, c, b, d, c);
+    }
+  }
+  tube(pts, rf, cf, wf, seg = 6, m) {
+    const n = pts.length, fr = []; let N = perpOf(norm(sub(pts[1], pts[0])));
+    for (let k = 0; k < n; k++) {
+      const T = norm(sub(pts[Math.min(k + 1, n - 1)], pts[Math.max(k - 1, 0)]));
+      N = norm(sub(N, mul(T, dot(N, T)))); fr.push([N, cross(T, N)]);
+    }
+    this.grid(seg, n, (u, v) => {
+      const t = v / (n - 1), a = u / seg * TAU, F = fr[v], r = rf(t);
+      return { p: add(pts[v], add(mul(F[0], Math.cos(a) * r), mul(F[1], Math.sin(a) * r))), c: cf(t), w: wf ? wf(t) : 0, uv: [u / seg, t], m };
+    }, true);
+  }
+  rod(a, b, r, c, seg = 6, m, w0 = 0, w1 = 0) { this.tube([a, b], () => r, () => c, t => w0 + (w1 - w0) * t, seg, m); }
+  ring(cx, cy, cz, rad, r, c, m, n = 64, a0 = 0, a1 = TAU) {
+    const pts = []; for (let i = 0; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; pts.push([cx + rad * Math.cos(a), cy, cz + rad * Math.sin(a)]); }
+    this.tube(pts, () => r, () => c, null, 5, m);
+  }
+  lathe(cx, cy, cz, prof, seg, cf, w, m) {
+    const nv = prof.length;
+    this.grid(seg, nv, (u, v) => {
+      const a = u / seg * TAU, [r, y] = prof[v];
+      return { p: [cx + r * Math.cos(a), cy + y, cz + r * Math.sin(a)], c: cf(v / (nv - 1)), w: typeof w === 'function' ? w(v / (nv - 1)) : (w || 0), uv: [u / seg, v / (nv - 1)], m, n: [0, v ? 1 : -1, 0] };
+    }, true);
+  }
+  quad(p0, p1, p2, p3, c, m, uvs) {
+    const P = [p0, p1, p3, p2];
+    this.grid(2, 2, (u, v) => ({ p: P[v * 2 + u], c, m, uv: uvs ? uvs[v * 2 + u] : [u, v] }));
+  }
+  box(c, sx, sy, sz, yaw, col, m) {
+    const cs = Math.cos(yaw), sn = Math.sin(yaw);
+    const P = (x, y, z) => [c[0] + x * cs - z * sn, c[1] + y, c[2] + x * sn + z * cs];
+    const x = sx / 2, y = sy / 2, z = sz / 2;
+    const v = [P(-x, -y, -z), P(x, -y, -z), P(x, y, -z), P(-x, y, -z), P(-x, -y, z), P(x, -y, z), P(x, y, z), P(-x, y, z)];
+    const F = [[0, 1, 2, 3], [5, 4, 7, 6], [4, 0, 3, 7], [1, 5, 6, 2], [3, 2, 6, 7], [4, 5, 1, 0]];
+    for (const f of F) this.quad(v[f[0]], v[f[1]], v[f[2]], v[f[3]], col, m);
+  }
+  // a leaf blade: uv.x = across (-1..1), uv.y = along (0..1); optional slits (monstera / torn banana)
+  leaf(o) {
+    const d = o.d, side = o.side || hperp(d); let up = norm(cross(d, side)); if (up[1] < 0) up = mul(up, -1);
+    const L = o.len, W = o.wid, nv = o.nv || 7, nu = o.nu || 5, fold = o.fold || 0, cup = o.cup || 0, sag = o.sag || 0, droop = o.droop || 0;
+    const c0 = o.c0, c1 = o.c1 || o.c0, m = o.m || [0, 0.6], w0 = o.w0 || 0, w1 = o.w1 || 0;
+    const pos = (s, t) => {
+      const w = o.shape(t) * W, as = Math.abs(s), f = (fold * as + cup * s * s) * w;
+      return [o.p[0] + d[0] * L * t + side[0] * s * w + up[0] * f,
+              o.p[1] + d[1] * L * t - droop * L * t * t + side[1] * s * w + up[1] * f - sag * s * s * w,
+              o.p[2] + d[2] * L * t + side[2] * s * w + up[2] * f];
+    };
+    const vtx = (s, t) => ({ p: pos(s, t), c: mix3(c0, c1, t), w: w0 + (w1 - w0) * t, uv: [s, t], m });
+    if (!o.splits) { this.grid(nu, nv, (u, v) => vtx(u / (nu - 1) * 2 - 1, v / (nv - 1))); return; }
+    const sc = o.sc || 0.3, gs = o.gs || 0.03, sk = o.skew || 0;
+    this.grid(3, nv, (u, v) => vtx((u - 1) * sc, v / (nv - 1)));
+    for (const sg of [-1, 1]) {
+      const b = o.splits[sg < 0 ? 0 : 1];
+      for (let k = 0; k < b.length - 1; k++) {
+        const t0 = b[k], t1 = b[k + 1], nvv = Math.max(2, Math.round((t1 - t0) * nv * 1.6) + 1);
+        this.grid(3, nvv, (u, v) => {
+          const e = u / 2, s = sg * (sc + (1 - sc) * e);
+          const ta = (k ? t0 + gs * e : 0) + sk * e, tb = t1 - (k < b.length - 2 ? gs * e : 0) + sk * e;
+          return vtx(s, Math.min(1, Math.max(0, ta + (tb - ta) * v / (nvv - 1))));
+        });
+      }
+    }
+  }
+  // pinnate frond: arching rachis with paired leaflets
+  frond(o, S) {
+    const K = 10, cur = t => [o.p[0] + o.d[0] * o.len * t, o.p[1] + o.d[1] * o.len * t - o.arch * o.len * t * t, o.p[2] + o.d[2] * o.len * t];
+    const pts = []; for (let k = 0; k <= K; k++) pts.push(cur(k / K));
+    S.tube(pts, t => o.r * (1 - 0.75 * t), () => o.rc, t => o.w0 + t * 0.9, 4, [0, 0]);
+    for (let i = 0; i < o.n; i++) {
+      const t = 0.1 + 0.9 * (i + 0.5) / o.n, p = cur(t);
+      const T = norm(sub(cur(Math.min(1, t + 0.02)), cur(Math.max(0, t - 0.02))));
+      const side = hperp(T); let up = norm(cross(T, side)); if (up[1] < 0) up = mul(up, -1);
+      const L = o.ll * (o.lenFn ? o.lenFn(t) : (0.3 + 0.7 * Math.sin(Math.PI * (0.12 + 0.8 * t))));
+      for (const sg of [-1, 1]) {
+        const dir = norm(add(add(mul(side, sg), mul(T, o.fwd || 0.5)), mul(up, o.lift || 0)));
+        this.leaf({ p, d: dir, len: L, wid: o.lw, shape: o.shape, droop: o.dl || 0.15, fold: o.fold || 0.25, nu: 3, nv: o.nvl || 4,
+          c0: o.c0, c1: o.c1, w0: o.w0 + t * 0.9, w1: o.w0 + t * 0.9 + 0.3, m: o.m });
+      }
+    }
+  }
+  mesh(name, mat) {
+    const m = new B.Mesh(name, scene), vd = new B.VertexData();
+    vd.positions = this.P; vd.normals = this.N; vd.colors = this.C; vd.uvs = this.U; vd.uvs2 = this.M; vd.indices = this.I;
+    vd.applyToMesh(m); m.hasVertexAlpha = false; m.material = mat; m.isPickable = false;
+    m.alwaysSelectAsActiveMesh = true; m.freezeWorldMatrix();
+    return m;
+  }
+}
+
+const S = new Geo();   // solids: iron, stone, pots, trunks, stems
+const L = new Geo();   // leaves and petals
+const GL = new Geo();  // glass skin
+const W = new Geo();   // water surfaces
+const FL = new Geo();  // floor
+
+// =====================================================================
+// GLSL
+// =====================================================================
+const COMMON = `
+precision highp float;
+uniform float time;
+uniform vec3 camPos;
+uniform vec3 sunDir;
+uniform vec3 sunCol;
+uniform vec3 ambSky;
+uniform vec3 ambGnd;
+uniform vec3 modeW;
+uniform float lampK;
+uniform vec3 lampPos[4];
+uniform vec4 crowns[6];
+uniform vec4 crownsB[6];
+#define TAU 6.2831853
+#define PI 3.14159265
+#define R_ 11.0
+#define HW 6.0
+#define NM 32.0
+#define NP 8.0
+#define GY 5.4
+#define GIN 9.3
+#define WW 4.2
+#define WH 1.8
+float h12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(h12(i), h12(i + vec2(1, 0)), f.x), mix(h12(i + vec2(0, 1)), h12(i + vec2(1, 1)), f.x), f.y); }
+float fbm(vec2 p){ float s = 0., a = .5; for (int i = 0; i < 4; i++){ s += a * vn(p); p = p * 2.03 + 17.1; a *= .5; } return s; }
+float band(float d, float w, float fw){ return 1. - smoothstep(w - fw, w + fw, d); }
+float domeFrame(float az, float el, float fw){
+  if (el > 1.36) return .75;
+  float c = max(cos(el), .05);
+  float um = az / TAU * NM;
+  float dm = abs(fract(um) - .5) * (TAU / NM) * R_ * c;
+  float ms = abs(fract(um * 3.) - .5) * (TAU / NM / 3.) * R_ * c;
+  float de = abs(fract(el / (PI * .5) * NP) - .5) * (PI * .5 / NP) * R_;
+  float f = max(band(dm, .085, fw), band(de, .06, fw));
+  return max(f, band(ms, .022, fw) * .9);
+}
+float wallFrame(float az, float y, float fw){
+  float um = az / TAU * NM;
+  float dm = abs(fract(um) - .5) * (TAU / NM) * R_;
+  float ms = abs(fract(um * 3.) - .5) * (TAU / NM / 3.) * R_;
+  float dy = min(min(abs(y - 2.2), abs(y - 4.1)), abs(y - 6.));
+  float f = max(band(dm, .08, fw), band(dy, .06, fw));
+  f = max(f, band(ms, .022, fw) * .9);
+  return max(f, step(y, .7));
+}
+float vaultFrame(vec3 h, float fw){
+  float ax = abs(fract(h.x * .5) - .5) * 2.;
+  float am = abs(fract(h.x * 1.5) - .5) * .667;
+  float f = max(band(ax, .085, fw), band(am, .022, fw) * .9);
+  if (h.y > WH) { float an = atan(h.y - WH, h.z); f = max(f, band(abs(fract(an / PI * 8.) - .5) * PI / 8. * WW, .05, fw)); }
+  else f = max(f, step(h.y, .5));
+  return f;
+}
+// fraction of direct sun reaching p (iron frame, gallery deck, palm crowns, general canopy)
+float sunVis(vec3 p){
+  vec3 d = sunDir; float vis = 1.;
+  vec2 o = p.xz, dd = d.xz; float a = dot(dd, dd), b = dot(o, dd), c = dot(o, o) - R_ * R_;
+  if (c > 0.) {
+    vec2 o2 = vec2(p.z, p.y - WH), d2 = vec2(d.z, d.y);
+    float A = dot(d2, d2), Bq = dot(o2, d2), Cq = dot(o2, o2) - WW * WW;
+    float t = (-Bq + sqrt(max(Bq * Bq - A * Cq, 0.))) / A; vec3 hh = p + d * t;
+    vis *= 1. - vaultFrame(hh, .006 + t * .009) * .94;
+  } else {
+    if (p.y < GY - .05) { float t = (GY - p.y) / d.y; float r = length(p.xz + d.xz * t); if (r > GIN - .05 && r < R_) vis *= .1; }
+    float tw = (-b + sqrt(max(b * b - a * c, 0.))) / max(a, 1e-4);
+    vec3 h = p + d * tw; float fr;
+    if (h.y < HW) {
+      float az = atan(h.z, h.x);
+      fr = wallFrame(az, h.y, .006 + tw * .009);
+      if (h12(vec2(floor(az / TAU * NM * 3.), floor((h.y - .7) / 1.8) + 20.) + 3.1) < .3) vis *= .1;
+      if (min(abs(az), PI - abs(az)) < .39) fr = 0.;
+    } else {
+      vec3 oc = p - vec3(0., HW, 0.); float bb = dot(oc, d), cc = dot(oc, oc) - R_ * R_;
+      float t = -bb + sqrt(max(bb * bb - cc, 0.)); h = p + d * t;
+      float az = atan(h.z, h.x), el = asin(clamp((h.y - HW) / R_, 0., 1.));
+      fr = domeFrame(az, el, .006 + t * .009);
+      if (h12(vec2(floor(az / TAU * NM * 3.), floor(el / (PI * .5) * NP)) + 3.1) < .3) vis *= .1;
+    }
+    vis *= 1. - fr * .94;
+    for (int i = 0; i < 6; i++) {
+      vec4 cr = crowns[i];
+      if (p.y < cr.y - .3) {
+        float t = (cr.y - p.y) / d.y; vec2 q = p.xz + d.xz * t - cr.xz; float rr = length(q) / cr.w;
+        if (rr < 1.) {
+          vec4 cb = crownsB[i];
+          float an = atan(q.y, q.x) + cb.y + .03 * sin(time * 1.1 + float(i) * 2.);
+          float fp = abs(fract(an / TAU * cb.x) - .5) * 2.;
+          float wd = mix(.8, .35, rr);
+          float leaf = smoothstep(wd + .1, wd - .1, fp) * (.45 + .55 * step(.35, fract(rr * cb.z * 2. + fp * 1.3)));
+          vis *= 1. - .85 * leaf * smoothstep(1., .8, rr) * smoothstep(.04, .14, rr);
+        }
+      }
+    }
+  }
+  if (p.y < 3.6) {
+    vec2 q = p.xz + d.xz * (3.8 - p.y) / d.y;
+    float n = vn(q * 1.3 + vec2(sin(time * .4) * .15, time * .05)) * .6 + vn(q * 3.1 - time * .07) * .4;
+    vis *= mix(1., smoothstep(.42, .6, n), .55 * smoothstep(3.6, 2.4, p.y));
+  }
+  return vis;
+}
+vec3 ambient(vec3 n, vec3 w){ float occ = .4 + .6 * smoothstep(-.3, 5., w.y); return mix(ambGnd, ambSky, n.y * .5 + .5) * occ; }
+vec3 lampL(vec3 w, vec3 n){
+  vec3 s = vec3(0.);
+  for (int i = 0; i < 4; i++){ vec3 d = lampPos[i] - w; float d2 = dot(d, d); s += max(dot(n, d * inversesqrt(d2)) * .75 + .25, 0.) / (1. + d2 * .3); }
+  return s * vec3(1., .56, .24) * lampK * 2.4;
+}
+vec3 light(vec3 alb, vec3 n, vec3 w, vec3 V, float gloss, float spec, float ao){
+  float sv = sunVis(w);
+  float NL = max(dot(n, sunDir), 0.);
+  vec3 c = alb * (ambient(n, w) * ao + sunCol * NL * sv + lampL(w, n));
+  vec3 h = normalize(sunDir + V);
+  float fr = .04 + .96 * pow(1. - max(dot(n, V), 0.), 5.);
+  c += sunCol * sv * NL * pow(max(dot(n, h), 0.), gloss) * spec * (.4 + fr);
+  for (int i = 0; i < 4; i++){ vec3 l = normalize(lampPos[i] - w); vec3 hl = normalize(l + V); c += vec3(1., .56, .24) * lampK * pow(max(dot(n, hl), 0.), gloss) * spec * .5 / (1. + dot(lampPos[i] - w, lampPos[i] - w) * .3); }
+  return c;
+}
+vec3 sky(vec3 d){
+  float y = d.y, az = atan(d.z, d.x);
+  float sd = max(dot(d, sunDir), 0.);
+  vec3 mor = mix(vec3(.8, .55, .36), vec3(.12, .3, .7), smoothstep(-.05, .5, y));
+  mor += vec3(1., .72, .4) * pow(sd, 6.) * .9 + vec3(1., .9, .75) * pow(sd, 900.) * 14.;
+  float tl = .05 + .09 * fbm(vec2(az * 5., 1.3)) + .04 * vn(vec2(az * 40., 2.));
+  float tree = smoothstep(tl + .006, tl - .006, y);
+  vec3 trC = mix(vec3(.025, .05, .03), vec3(.13, .17, .12), smoothstep(-.3, tl, y));
+  mor = mix(mor, trC * (1. + 1.5 * pow(sd, 4.)), tree);
+  vec3 rn = mix(vec3(.2, .22, .24), vec3(.36, .39, .42), smoothstep(-.1, .7, y));
+  rn = mix(rn, vec3(.06, .08, .07), tree * .85);
+  vec3 nt = mix(vec3(.004, .007, .016), vec3(.008, .016, .045), smoothstep(-.1, .8, y));
+  vec2 sp = d.xz / (abs(d.y) + .6) * 160.;
+  nt += vec3(.8, .85, 1.) * step(.996, h12(floor(sp))) * smoothstep(.15, .5, y) * (.5 + .5 * sin(time * 2. + h12(floor(sp) + 3.) * 20.));
+  nt = mix(nt, vec3(.002, .004, .003), tree);
+  return mor * modeW.x + rn * modeW.y + nt * modeW.z;
+}
+// what you see looking at the glass skin from inside, along d from o (used for reflections)
+vec3 roofView(vec3 o, vec3 d){
+  vec2 oo = o.xz, dd = d.xz; float a = dot(dd, dd), b = dot(oo, dd), c = dot(oo, oo) - R_ * R_;
+  float tw = (-b + sqrt(max(b * b - a * c, 0.))) / max(a, 1e-4);
+  vec3 h = o + d * tw; float fr;
+  if (h.y < HW) fr = wallFrame(atan(h.z, h.x), h.y, .03);
+  else { vec3 oc = o - vec3(0., HW, 0.); float bb = dot(oc, d), cc = dot(oc, oc) - R_ * R_; float t = -bb + sqrt(max(bb * bb - cc, 0.)); h = o + d * t; fr = domeFrame(atan(h.z, h.x), asin(clamp((h.y - HW) / R_, 0., 1.)), .05); }
+  vec3 g = mix(sky(d), ambSky * 1.1 + sunCol * .12, .35);
+  return mix(g, ambSky * .9 + vec3(.02), fr);
+}
+`;
+
+const VS = `
+precision highp float;
+attribute vec3 position; attribute vec3 normal; attribute vec4 color; attribute vec2 uv; attribute vec2 uv2;
+uniform mat4 world; uniform mat4 viewProjection; uniform float time; uniform float windK;
+varying vec3 vW; varying vec3 vN; varying vec4 vC; varying vec2 vUV; varying vec2 vM;
+void main(){
+  vec3 w = (world * vec4(position, 1.0)).xyz;
+  vec3 n = normalize(mat3(world) * normal);
+  float s = color.a;
+  if (s > 0.0) {
+    float ph = w.x * .31 + w.z * .27;
+    vec2 sw = vec2(sin(time * .9 + ph) + .45 * sin(time * 2.3 + ph * 2.7), cos(time * .7 + ph * 1.3) + .45 * sin(time * 2.9 + ph * 1.9));
+    w.xz += sw * .045 * s * windK;
+    w.y -= abs(sw.x) * .018 * s * windK;
+    w += n * sin(time * 6.5 + dot(w, vec3(3.1, 2.3, 4.7))) * .007 * s * windK;
+  }
+  vW = w; vN = n; vC = color; vUV = uv; vM = uv2;
+  gl_Position = viewProjection * vec4(w, 1.0);
+}`;
+
+const LEAF_FS = `
+varying vec3 vW; varying vec3 vN; varying vec4 vC; varying vec2 vUV; varying vec2 vM;
+void main(){
+  vec3 V = normalize(camPos - vW);
+  vec3 n = normalize(vN); if (dot(n, V) < 0.) n = -n;
+  float s = vUV.x, t = vUV.y, as = abs(s);
+  float type = floor(vM.x + .5), trans = vM.y;
+    float mid = smoothstep(.07, .0, as) * (1. - t * .6);
+  float lat = 0.;
+  if (type == 1.) { lat = smoothstep(.1, 0., abs(fract(s * 36.) - .5)) * smoothstep(.12, .3, t) * .5 + smoothstep(.12, 0., abs(fract(t * 7. + .5) - .5)) * .2; mid = 0.; }
+  else if (type == 4.) { lat = smoothstep(.22, 0., abs(fract(t * 70. - as * 6.) - .5)) * .45 * smoothstep(.04, .1, as); }
+  else if (type == 5.) { lat = smoothstep(.25, 0., abs(fract(as * 3.) - .5)) * .5; }
+  else if (type == 2.) { lat = smoothstep(.2, 0., abs(fract(as * 5. + t * 1.5) - .5)) * .25; mid *= .3; }
+  else if (type == 6.) { lat = smoothstep(.1, 0., abs(fract(t * 6. - as * 2.2 + .3) - .5)) * smoothstep(.05, .2, as); }
+  else { lat = smoothstep(.1, 0., abs(fract(t * 11. - as * 3.2) - .5)) * smoothstep(.05, .18, as) * (1. - smoothstep(.85, 1., as)); }
+  float vein = max(mid, lat * .7);
+  vein *= 1. - smoothstep(.12, .45, fwidth(vein));
+  // surface-gradient bump (no tangents needed)
+  vec3 dpx = dFdx(vW), dpy = dFdy(vW);
+  float hx = dFdx(vein), hy = dFdy(vein);
+  vec3 r1 = cross(dpy, n), r2 = cross(n, dpx); float det = dot(dpx, r1);
+  vec3 grad = sign(det) * (hx * r1 + hy * r2);
+  n = normalize(abs(det) * n - grad * .8);
+  vec3 alb = vC.rgb;
+  float nz = vn(vW.xz * 4. + vW.y * 7.) * .6 + vn(vec2(s * 6., t * 9.) + vW.xz) * .4;
+  alb *= .78 + .38 * nz;
+  alb = mix(alb, alb * vec3(1.35, 1.35, .7) + vec3(.03, .04, .0), vein * .55);
+  alb *= .86 + .14 * (1. - as);
+  if (type != 2.) alb = mix(alb, vec3(.3, .2, .07), smoothstep(.9, 1., t) * step(.6, h12(floor(vW.xz * 3.))) * .7);
+  float ao = .55 + .45 * smoothstep(0., .8, t);
+  vec3 col = light(alb, n, vW, V, type == 2. ? 20. : 50., type == 2. ? .12 : .35, ao);
+  float sv = sunVis(vW);
+  float NL = dot(n, sunDir);
+  vec3 tcol = alb * vec3(1.15, 1.3, .55) + vec3(.02, .04, 0.);
+  float back = max(-NL, 0.);
+  col += tcol * sunCol * sv * trans * (.45 * back + 1.3 * pow(max(dot(-V, sunDir), 0.), 5.) * back) * (1. - vein * .65);
+  col += tcol * lampK * trans * .3 * (1. - vein * .5) * lampL(vW, -n);
+  col += ambSky * .12 * pow(1. - max(dot(n, V), 0.), 3.);
+  gl_FragColor = vec4(col, 1.);
+}`;
+
+const SOLID_FS = `
+varying vec3 vW; varying vec3 vN; varying vec4 vC; varying vec2 vUV; varying vec2 vM;
+void main(){
+  vec3 V = normalize(camPos - vW);
+  vec3 n = normalize(vN); if (dot(n, V) < 0.) n = -n;
+  float mode = floor(vM.x + .5), prm = vM.y;
+  vec3 alb = vC.rgb; float gloss = 16., spec = .08; vec3 emi = vec3(0.);
+  float nz = vn(vW.xz * 7. + vW.y * 9.);
+  if (mode == 1.) { float r = sin(vUV.y * prm * TAU * 2.4 + vn(vec2(vUV.x * 8., vUV.y * 30.)) * 2.);
+    alb *= .62 + .38 * smoothstep(-.3, .7, r); alb *= .85 + .3 * vn(vec2(vUV.x * 40., vUV.y * prm * 6.)); n = normalize(n + vec3(0., r * .25, 0.)); }
+  else if (mode == 2.) { float hr = vn(vec2(vUV.x * 60., vUV.y * 90.)); alb *= .5 + .9 * hr * hr; }
+  else if (mode == 3.) { alb *= .8 + .35 * nz; alb = mix(alb, vec3(.5, .46, .38), smoothstep(.35, .0, vUV.y) * .35 * vn(vW.xz * 20.)); }
+  else if (mode == 4.) { alb *= .75 + .45 * fbm(vW.xz * 3. + vW.y * 4.); }
+  else if (mode == 5.) { alb *= .85 + .15 * nz; gloss = 30.; spec = .15; }
+  else if (mode == 6.) { emi = vec3(1., .66, .32) * (.08 + 4.2 * lampK); }
+  else if (mode == 7.) { gloss = 60.; spec = .9; alb *= .8 + .3 * nz; }
+  else if (mode == 8.) { gloss = 40.; spec = .3; alb *= .93 + .07 * nz; }
+  else if (mode == 9.) { alb *= .6 + .8 * fbm(vW.xz * 18. + vW.y * 11.); }
+  else { alb *= .88 + .2 * nz; }
+  vec3 col = light(alb, n, vW, V, gloss, spec, 1.) + emi;
+  gl_FragColor = vec4(col, 1.);
+}`;
+
+const GLASS_FS = `
+varying vec3 vW; varying vec3 vN; varying vec4 vC; varying vec2 vUV; varying vec2 vM;
+vec3 drops(vec2 uv, float t){
+  vec2 id = floor(uv), f = fract(uv) - .5; float h = h12(id);
+  vec2 c = vec2(h - .5, fract(h * 7.3) - .5) * .55; float r = .07 + .12 * fract(h * 13.1);
+  vec2 q = f - c; float m = smoothstep(r, r * .55, length(q)) * step(.35, fract(h * 3.7));
+  vec2 uv2 = uv * vec2(1., .3) + vec2(0., t * (.4 + h * .3));
+  vec2 id2 = floor(uv2), f2 = fract(uv2) - .5; float h2 = h12(id2 + 7.);
+  vec2 q2 = (f2 - vec2((h2 - .5) * .5, 0.)) * vec2(1., 3.3);
+  float m2 = smoothstep(.13, .07, length(q2)) * step(.55, h2);
+  float trail = smoothstep(.05, .0, abs(f2.x - (h2 - .5) * .5)) * smoothstep(-.5, .2, f2.y) * step(.55, h2) * .4;
+  return vec3(q * m * 4. + q2 * m2 * 2., max(max(m, m2), trail));
+}
+void main(){
+  vec3 V = normalize(camPos - vW); vec3 rd = -V;
+  vec3 n = normalize(vN); if (dot(n, V) < 0.) n = -n;
+  float r = length(vW.xz); vec2 pid; vec2 puv; float pv;
+  if (r < R_ + .3 && r > R_ - .6) {
+    float az = atan(vW.z, vW.x);
+    if (vW.y > HW + .01) { float el = asin(clamp((vW.y - HW) / R_, 0., 1.)); float ue = el / (PI * .5) * NP;
+      pid = vec2(floor(az / TAU * NM * 3.), floor(ue)); pv = fract(ue); puv = vec2(az * R_ * cos(el), el * R_); }
+    else { pid = vec2(floor(az / TAU * NM * 3.), floor((vW.y - .7) / 1.8) + 20.); pv = fract((vW.y - .7) / 1.8); puv = vec2(az * R_, vW.y); }
+  } else {
+    float an = atan(vW.y - WH, vW.z);
+    pid = vec2(floor(vW.x * 1.5), vW.y > WH ? floor(an / PI * 8.) : -3.); pv = vW.y > WH ? fract(an / PI * 8.) : (vW.y - .5) / 1.3;
+    puv = vec2(vW.x + vW.z, vW.y);
+  }
+  float h = h12(pid + 3.1);
+  float fogA = h < .3 ? .7 : .04 + .18 * h;
+  fogA = clamp(fogA + (1. - pv) * (1. - pv) * .45 * step(.3, h) * smoothstep(.3, 1., h) + (fbm(puv * 1.7 + pid) - .5) * .35, 0., .9);
+  vec3 dr = drops(puv * 7., time) * modeW.y;
+  vec3 dir = normalize(rd + vec3(h - .5, fract(h * 9.) - .5, 0.) * .04 + vec3(dr.x, dr.y, 0.) * .25);
+  vec3 outside = sky(dir);
+  float sd = max(dot(rd, sunDir), 0.);
+  vec3 frost = ambSky * 1.1 + sunCol * (.025 + .3 * pow(sd, 3.));
+  frost *= vec3(.92, .98, .95);
+  float fa = fogA * (1. - dr.z * .8) * (1. - .35 * modeW.z);
+  vec3 col = mix(outside, frost, fa);
+  col *= 1. - dr.z * .35;
+  col += sky(reflect(rd, vec3(0., 1., 0.))) * dr.z * .15;
+  float fr = .04 + .96 * pow(1. - abs(dot(n, V)), 5.);
+  vec3 refl = vec3(.03, .045, .03) * (1. - modeW.z) + lampL(vW, n) * .25;
+  col = mix(col, refl, fr * .6);
+  for (int i = 0; i < 4; i++) { vec3 l = normalize(lampPos[i] - vW); col += vec3(1., .6, .3) * lampK * pow(max(dot(reflect(rd, n), l), 0.), 300.) * 1.5; }
+  col *= .9 + .1 * fbm(puv * 3.);
+  gl_FragColor = vec4(col, 1.);
+}`;
+
+const FLOOR_FS = `
+varying vec3 vW; varying vec3 vN; varying vec4 vC; varying vec2 vUV; varying vec2 vM;
+void main(){
+  vec3 V = normalize(camPos - vW);
+  vec2 p = vW.xz; float r = length(p);
+  vec3 n = vec3(0., 1., 0.);
+  vec3 alb; float gloss = 0., ao = 1.;
+  bool inWing = r > R_ - .05;
+  bool path = (r > 3.9 && r < 6.1 && !inWing) || (abs(p.y) < 1.25 && abs(p.x) > 5.);
+  if (r < 3.45) { alb = vec3(.05, .06, .05) * (.7 + .6 * vn(p * 5.)); }
+  else if (path) {
+    vec2 q = mat2(.7071, -.7071, .7071, .7071) * p / .34;
+    vec2 cell = floor(q), f = fract(q);
+    float chk = mod(cell.x + cell.y, 2.);
+    alb = chk > .5 ? vec3(.40, .11, .055) : vec3(.04, .038, .042);
+    if (chk < .5 && max(abs(f.x - .5), abs(f.y - .5)) < .17) alb = vec3(.62, .52, .36);
+    float edge = inWing ? 1.25 - abs(p.y) : min(r - 3.9, 6.1 - r);
+    if (abs(p.y) < 1.25 && abs(p.x) > 5.) edge = min(edge, 1.25 - abs(p.y));
+    if (!inWing && abs(p.y) < 1.25 && r > 6.) edge = 1.25 - abs(p.y);
+    if (edge < .32) { float st = fract((inWing ? p.x : atan(p.y, p.x) * r) * 3.); alb = edge < .06 || edge > .26 ? vec3(.58, .5, .36) : (st < .5 ? vec3(.07, .1, .14) : vec3(.55, .47, .33)); }
+    alb *= .85 + .3 * h12(cell);
+    float g = min(min(f.x, 1. - f.x), min(f.y, 1. - f.y));
+    if (edge >= .32) alb = mix(vec3(.12, .11, .09), alb, smoothstep(.015, .04, g));
+    alb *= .8 + .35 * fbm(p * 1.3);
+    gloss = .55 * (.6 + .4 * vn(p * 2.));
+    ao = .65 + .35 * smoothstep(0., .5, edge);
+  } else {
+    float m = fbm(p * 1.4);
+    alb = mix(vec3(.05, .033, .02), vec3(.045, .075, .025), smoothstep(.4, .65, m));
+    alb *= .6 + .7 * vn(p * 25.);
+    ao = .6;
+  }
+  vec3 col = light(alb, n, vW, V, 120., gloss * 1.5, ao);
+  vec3 rd = reflect(-V, n);
+  float fr = .03 + .97 * pow(1. - max(dot(n, V), 0.), 5.);
+  col += roofView(vW, normalize(rd + vec3(vn(p * 3.) - .5, 0., vn(p * 3. + 4.) - .5) * .08)) * fr * gloss * .55 * ao;
+  gl_FragColor = vec4(col, 1.);
+}`;
+
+const WATER_FS = `
+varying vec3 vW; varying vec3 vN; varying vec4 vC; varying vec2 vUV; varying vec2 vM;
+float hgt(vec2 p){
+  float r = length(p);
+  float h = sin(r * 13. - time * 4.) * .012 * exp(-r * .7);
+  h += (vn(p * 2.5 + time * .25) + vn(p * 5.1 - time * .3)) * .012;
+  vec2 id = floor(p * 2.5); vec2 f = fract(p * 2.5) - .5;
+  float ph = fract(time * .8 + h12(id) * 9.); float d = length(f - (vec2(h12(id + 1.), h12(id + 2.)) - .5) * .5);
+  h += sin(d * 60. - ph * 18.) * .006 * (1. - ph) * smoothstep(.4, .0, d) * modeW.y;
+  return h;
+}
+void main(){
+  vec3 V = normalize(camPos - vW);
+  vec2 p = vW.xz; float e = .02;
+  float h0 = hgt(p);
+  vec3 n = normalize(vec3(-(hgt(p + vec2(e, 0.)) - h0) / e, 1., -(hgt(p + vec2(0., e)) - h0) / e));
+  vec3 rd = reflect(-V, n);
+  float fr = .02 + .98 * pow(1. - max(dot(n, V), 0.), 5.);
+  vec3 refl = roofView(vW, rd);
+  vec3 col = vec3(.004, .02, .016);
+  vec2 rp = p + n.xz * .3;
+  for (int i = 0; i < 7; i++) {
+    float fi = float(i); float sp = .12 + .05 * fract(fi * .37); float rad = 1.3 + .8 * fract(fi * .61);
+    float a = time * sp * (mod(fi, 2.) * 2. - 1.) + fi * 1.7;
+    vec2 c = vec2(cos(a), sin(a)) * rad; vec2 fw = normalize(vec2(-sin(a), cos(a))) * (mod(fi, 2.) * 2. - 1.);
+    vec2 lq = rp - c; float x = dot(lq, fw), y = dot(lq, vec2(-fw.y, fw.x));
+    y -= sin(x * 9. + time * 6.) * .025 * (.5 - x);
+    float body = smoothstep(.0, -.02, length(vec2(x / .24, y / max(.012, .07 * (1. - x * x * 4.)))) - 1.);
+    float tail = smoothstep(.06, .0, abs(y) - (-x - .2) * .5) * step(-.36, x) * step(x, -.2);
+    vec3 kc = mix(vec3(.9, .28, .03), vec3(.85, .82, .75), step(.5, vn(vec2(x, y) * 14. + fi * 3.)));
+    if (fi == 3.) kc = vec3(.8, .75, .65);
+    col = mix(col, kc * (.35 + .65 * sunCol.r * .25 + lampK * .2), max(body, tail * .8) * .75);
+  }
+  col *= ambSky * 1.6 + sunCol * .25 * sunVis(vW) + lampL(vW, n) * .5;
+  col = mix(col, refl * .5, fr * .8);
+  float sv = sunVis(vW);
+  col += sunCol * sv * pow(max(dot(rd, sunDir), 0.), 500.) * 6.;
+  for (int i = 0; i < 4; i++) { vec3 l = normalize(lampPos[i] - vW); col += vec3(1., .6, .3) * lampK * pow(max(dot(rd, l), 0.), 400.) * 3.; }
+  gl_FragColor = vec4(col, 1.);
+}`;
+
+// butterflies + hummingbird wings (thin instances)
+const BF_VS = `
+precision highp float;
+attribute vec3 position; attribute vec2 uv; attribute vec4 bfly;
+#include<instancesDeclaration>
+uniform mat4 viewProjection; uniform float time;
+varying vec2 vUV; varying vec4 vB; varying vec3 vW; varying vec3 vN;
+void main(){
+  #include<instancesVertex>
+  float side = sign(position.x + 1e-4); float ax = abs(position.x);
+  float a = sin(time * bfly.z + bfly.y) * .85 + .25;
+  if (bfly.x > 3.5) a = sin(time * bfly.z + bfly.y) * .9;
+  vec3 lp = vec3(side * ax * cos(a), ax * sin(a), position.z);
+  vec4 wp = finalWorld * vec4(lp, 1.);
+  vW = wp.xyz; vUV = vec2(ax, position.z); vB = bfly;
+  vN = normalize(mat3(finalWorld) * vec3(-side * sin(a), cos(a), 0.));
+  gl_Position = viewProjection * wp;
+}`;
+const BF_FS = `
+varying vec2 vUV; varying vec4 vB; varying vec3 vW; varying vec3 vN;
+void main(){
+  float x = vUV.x, z = vUV.y; float ty = floor(vB.x + .5);
+  vec3 col; float inside;
+  if (ty > 3.5) {
+    float e = length(vec2((x - .5) / .55, (z - .1) / .18));
+    inside = step(e, 1.); if (inside < .5 || h12(gl_FragCoord.xy + fract(time) * 50.) > .45) discard;
+    col = vec3(.35, .4, .38);
+  } else {
+    vec2 q1 = vec2(x - .45, z - .3); q1 = mat2(.87, .5, -.5, .87) * q1;
+    float f1 = length(q1 / vec2(.55, .33));
+    float f2 = length(vec2(x - .35, z + .32) / vec2(.38, .36));
+    float f = min(f1, f2);
+    if (f > 1. || x < .04) { if (x < .05 && abs(z) < .55) { col = vec3(.02); inside = 1.; } else discard; }
+    float rim = smoothstep(.72, .86, f);
+    float vein = smoothstep(.06, .0, abs(fract(atan(z, x) * 4.) - .5) * .5) * .6;
+    if (ty < .5) { col = mix(vec3(.02, .22, .95), vec3(.15, .6, 1.), smoothstep(.2, .7, x)) ; col = mix(col, vec3(.01), rim); }
+    else if (ty < 1.5) { col = vec3(.95, .38, .02); col = mix(col, vec3(.01), max(rim, vein)); col = mix(col, vec3(.9), step(.9, f) * step(.5, fract(atan(z, x) * 6.)) * step(f, .97)); }
+    else if (ty < 2.5) { col = vec3(.95, .82, .1); col = mix(col, vec3(.02), max(rim * .9, vein * .7)); }
+    else { col = vec3(.8, .03, .08); col = mix(col, vec3(.02), smoothstep(.3, .5, f) * step(.5, f2 - f1 + .5)); col = mix(col, vec3(.9, .85, .7), smoothstep(.2, .1, abs(f1 - .6)) * step(f1, f2)); }
+  }
+  vec3 V = normalize(camPos - vW); vec3 n = normalize(vN); if (dot(n, V) < 0.) n = -n;
+  float sv = sunVis(vW);
+  vec3 c = col * (ambient(n, vW) * 1.2 + sunCol * (max(dot(n, sunDir), 0.) * .8 + .25) * sv + lampL(vW, n));
+  if (ty < .5) c += vec3(.05, .25, .9) * pow(1. - abs(dot(n, V)), 2.) * (ambSky + sunCol * sv * .4);
+  gl_FragColor = vec4(c, 1.);
+}`;
+
+// volumetric light + humid fog, done as one post-process on the HDR frame
+const VOL_FS = `
+varying vec2 vUV;
+uniform sampler2D textureSampler; uniform sampler2D depthSampler;
+uniform mat4 invView; uniform vec2 tanF; uniform vec2 nf;
+uniform float fogDen; uniform vec3 fogCol; uniform float shaftK; uniform float frame;
+uniform vec4 puffs[8];
+float dens(vec3 p){
+  float d = .5 + 1.1 * vn(p.xz * .3 + vec2(p.y * .45, 0.) + time * vec2(.05, .025)) * vn(p.zx * .7 - vec2(time * .04, p.y * .3));
+  d *= .55 + .9 * exp(-p.y * .16);
+  for (int i = 0; i < 8; i++) { vec3 q = p - puffs[i].xyz; d += puffs[i].w * 3. * exp(-dot(q, q) * .55); }
+  return d;
+}
+void main(){
+  vec3 col = texture2D(textureSampler, vUV).rgb;
+  float m = texture2D(depthSampler, vUV).r;
+  float n = nf.x, f = nf.y;
+  float cz = m * (n + f) - n; float zv = (cz + 2. * f * n / (f - n)) * (f - n) / (f + n);
+  vec2 ndc = vUV * 2. - 1.; vec3 dv = vec3(ndc.x * tanF.x, ndc.y * tanF.y, 1.);
+  float dist = max(zv, n) * length(dv);
+  vec3 rd = normalize((invView * vec4(dv, 0.)).xyz);
+  float D = min(dist, 45.);
+  float j = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))) + frame * .61803);
+  float Ls = 0.;
+  const int N = ${SMALL ? 10 : 14};
+  float dt = D / float(N);
+  for (int i = 0; i < N; i++) { float t = (float(i) + j) * dt; vec3 p = camPos + rd * t; Ls += sunVis(p) * dens(p) * exp(-t * fogDen); }
+  Ls *= dt;
+  float ct = dot(rd, sunDir); float g = .6;
+  float ph = ((1. - g * g) / pow(1. + g * g - 2. * g * ct, 1.5) * .028 + .07) * .12;
+  float T = exp(-dist * fogDen);
+  vec3 c = col * T + fogCol * (1. - T);
+  c += sunCol * ph * Ls * shaftK;
+  for (int i = 0; i < 4; i++) {
+    vec3 oc = lampPos[i] - camPos; float b = dot(oc, rd); float h = sqrt(max(dot(oc, oc) - b * b, 1e-3));
+    c += vec3(1., .55, .22) * (atan((D - b) / h) - atan(-b / h)) / h * lampK * .012 * exp(-max(b, 0.) * fogDen);
+  }
+  gl_FragColor = vec4(c, 1.);
+}`;
+
+// =====================================================================
+// scene / camera / materials
+// =====================================================================
+const camera = new B.FreeCamera('cam', new B.Vector3(0, 1.6, 5), scene);
+camera.minZ = 0.1; camera.maxZ = 120; camera.fov = 1.08;
+
+const UNI = ['world', 'viewProjection', 'time', 'camPos', 'sunDir', 'sunCol', 'ambSky', 'ambGnd', 'modeW', 'lampK', 'lampPos', 'crowns', 'crownsB', 'windK'];
+const mats = [];
+function mat(name, fs, opt = {}) {
+  const m = new B.ShaderMaterial(name, scene, { vertexSource: opt.vs || VS, fragmentSource: COMMON + fs },
+    { attributes: opt.attr || ['position', 'normal', 'color', 'uv', 'uv2'], uniforms: UNI.concat(opt.uni || []), needAlphaBlending: false });
+  m.backFaceCulling = false; mats.push(m); return m;
+}
+const leafMat = mat('leaf', LEAF_FS), solidMat = mat('solid', SOLID_FS), glassMat = mat('glass', GLASS_FS);
+const floorMat = mat('floor', FLOOR_FS), waterMat = mat('water', WATER_FS);
+const bfMat = mat('bfly', BF_FS, { vs: BF_VS, attr: ['position', 'uv', 'bfly'] });
+
+// =====================================================================
+// architecture
+// =====================================================================
+const IRON = [0.74, 0.75, 0.72], IM = [8, 0], DARKI = [0.03, 0.045, 0.04];
+const inDoor = az => { const a = Math.atan2(Math.sin(az), Math.cos(az)); return Math.min(Math.abs(a), Math.PI - Math.abs(a)) < DOORA - 0.01; };
+
+// glass: cylinder wall panels (skip doorways) + dome
+for (let k = 0; k < NM; k++) {
+  const a0 = k * TAU / NM, a1 = (k + 1) * TAU / NM;
+  if (inDoor((a0 + a1) / 2)) continue;
+  GL.grid(5, 2, (u, v) => { const a = a0 + (a1 - a0) * u / 4; return { p: [R * Math.cos(a), 0.7 + v * (HW - 0.7), R * Math.sin(a)], c: [1, 1, 1] }; });
+}
+GL.grid(NM * 3, 25, (u, v) => { const a = u / (NM * 3) * TAU, el = v / 24 * Math.PI / 2; return { p: [R * Math.cos(el) * Math.cos(a), HW + R * Math.sin(el), R * Math.cos(el) * Math.sin(a)], c: [1, 1, 1] }; }, true);
+// above doorways: glass between wing vault and wall top
+for (const sx of [1, -1]) {
+  const x0 = R * Math.cos(DOORA);
+  // wing side walls, vault, end wall
+  for (const sz of [1, -1]) GL.grid(2, 2, (u, v) => ({ p: [sx * (x0 + u * (XE - x0)), 0.5 + v * (WH - 0.5), sz * WW], c: [1, 1, 1] }));
+  GL.grid(2, 17, (u, v) => { const th = v / 16 * Math.PI; return { p: [sx * (x0 + u * (XE - x0)), WH + WW * Math.sin(th), WW * Math.cos(th)], c: [1, 1, 1] }; });
+  GL.grid(2, 2, (u, v) => ({ p: [sx * XE, 0.5 + v * (WH - 0.5), (u * 2 - 1) * WW], c: [1, 1, 1] }));
+  GL.grid(17, 2, (u, v) => { const th = u / 16 * Math.PI; return { p: [sx * XE, WH + v * WW * Math.sin(th), v * WW * Math.cos(th) + (1 - v) * WW * Math.cos(th) * 0.001], c: [1, 1, 1] }; });
+  // gable glass where the wing meets the rotunda wall top (fills gap between vault and wall ring)
+  // iron: arches, purlins, posts
+  for (let x = x0 + 0.2; x <= XE + 0.01; x += 2) {
+    const pts = []; for (let i = 0; i <= 20; i++) { const th = i / 20 * Math.PI; pts.push([sx * x, WH + (WW - 0.06) * Math.sin(th), (WW - 0.06) * Math.cos(th)]); }
+    S.tube(pts, () => 0.07, () => IRON, null, 6, IM);
+    for (const sz of [1, -1]) S.rod([sx * x, 0.5, sz * (WW - 0.06)], [sx * x, WH, sz * (WW - 0.06)], 0.065, IRON, 6, IM);
+    for (let mm = 1; mm < 3 && x + 2 <= XE + 0.01; mm++) {
+      const xm = x + mm * 2 / 3, p2 = [];
+      for (let i = 0; i <= 16; i++) { const th = i / 16 * Math.PI; p2.push([sx * xm, WH + (WW - 0.04) * Math.sin(th), (WW - 0.04) * Math.cos(th)]); }
+      S.tube(p2, () => 0.02, () => IRON, null, 4, IM);
+    }
+  }
+  for (let k = 1; k < 8; k++) { const th = k / 8 * Math.PI; S.rod([sx * x0, WH + (WW - 0.07) * Math.sin(th), (WW - 0.07) * Math.cos(th)], [sx * XE, WH + (WW - 0.07) * Math.sin(th), (WW - 0.07) * Math.cos(th)], 0.045, IRON, 5, IM); }
+  for (const sz of [1, -1]) {
+    S.rod([sx * x0, WH, sz * (WW - 0.06)], [sx * XE, WH, sz * (WW - 0.06)], 0.06, IRON, 5, IM);
+    S.box([sx * (x0 + XE) / 2, 0.25, sz * WW], XE - x0, 0.5, 0.3, 0, [0.42, 0.36, 0.3], [4, 0]);
+  }
+  for (let z = -WW; z <= WW + 0.01; z += WW / 3) S.rod([sx * (XE - 0.05), 0.5, z], [sx * (XE - 0.05), WH + Math.sqrt(Math.max(0, WW * WW - z * z)) - 0.05, z], 0.03, IRON, 5, IM);
+  S.rod([sx * (XE - 0.05), WH, -WW], [sx * (XE - 0.05), WH, WW], 0.05, IRON, 5, IM);
+  S.box([sx * XE, 0.25, 0], 0.3, 0.5, 2 * WW, 0, [0.42, 0.36, 0.3], [4, 0]);
+}
+// rotunda plinth
+for (let k = 0; k < NM; k++) {
+  const a0 = k * TAU / NM, a1 = (k + 1) * TAU / NM;
+  if (inDoor((a0 + a1) / 2)) continue;
+  S.grid(5, 2, (u, v) => { const a = a0 + (a1 - a0) * u / 4; return { p: [(R + 0.05) * Math.cos(a), v * 0.72, (R + 0.05) * Math.sin(a)], c: [0.4, 0.33, 0.27], m: [4, 0] }; });
+  S.grid(5, 2, (u, v) => { const a = a0 + (a1 - a0) * u / 4; return { p: [(R - 0.25 + v * 0.3) * Math.cos(a), 0.72, (R - 0.25 + v * 0.3) * Math.sin(a)], c: [0.48, 0.42, 0.35], m: [4, 0] }; });
+  S.grid(5, 2, (u, v) => { const a = a0 + (a1 - a0) * u / 4; return { p: [(R - 0.25) * Math.cos(a), v * 0.72, (R - 0.25) * Math.sin(a)], c: [0.4, 0.33, 0.27], m: [4, 0] }; });
+}
+// wall columns, muntins, transoms
+for (let k = 0; k < NM; k++) {
+  const a = k * TAU / NM, c = Math.cos(a), s = Math.sin(a), rc = R - 0.08;
+  if (!inDoor(a) || Math.abs(Math.cos(a)) < Math.cos(DOORA) + 0.001) {
+    S.rod([rc * c, 0.7, rc * s], [rc * c, HW, rc * s], 0.075, IRON, 7, IM);
+    S.lathe(rc * c, 0.7, rc * s, [[0.13, 0], [0.13, 0.18], [0.09, 0.26], [0.075, 0.4]], 8, () => IRON, 0, IM);
+  }
+  for (let mm = 1; mm < 3; mm++) {
+    const am = a + mm / 3 * TAU / NM; if (inDoor(am)) continue;
+    S.rod([(R - 0.04) * Math.cos(am), 0.7, (R - 0.04) * Math.sin(am)], [(R - 0.04) * Math.cos(am), HW, (R - 0.04) * Math.sin(am)], 0.02, IRON, 4, IM);
+  }
+}
+for (const y of [2.2, 4.1]) for (let k = 0; k < NM; k++) {
+  const a0 = k * TAU / NM, a1 = (k + 1) * TAU / NM; if (inDoor((a0 + a1) / 2)) continue;
+  S.ring(0, y, 0, R - 0.06, 0.05, IRON, IM, 6, a0, a1);
+}
+S.ring(0, HW, 0, R - 0.1, 0.11, IRON, IM, 128);
+S.ring(0, HW + 0.35, 0, R - 0.25, 0.05, IRON, IM, 128);
+// dome ribs (with lattice trusses on every other rib), parallels and muntins
+for (let k = 0; k < NM; k++) {
+  const a = k * TAU / NM, c = Math.cos(a), s = Math.sin(a), pts = [], inner = [];
+  for (let i = 0; i <= 24; i++) {
+    const el = i / 24 * 1.36, rr0 = R - 0.1, ri = R - 0.45;
+    pts.push([rr0 * Math.cos(el) * c, HW + rr0 * Math.sin(el), rr0 * Math.cos(el) * s]);
+    inner.push([ri * Math.cos(el) * c, HW + ri * Math.sin(el), ri * Math.cos(el) * s]);
+  }
+  S.tube(pts, () => 0.085, () => IRON, null, 6, IM);
+  if (k % 2 === 0) {
+    S.tube(inner.slice(0, 20), () => 0.045, () => IRON, null, 5, IM);
+    for (let i = 0; i < 19; i++) S.rod(i % 2 ? inner[i] : pts[i], i % 2 ? pts[i + 1] : inner[i + 1], 0.022, IRON, 4, IM);
+  }
+  for (let mm = 1; mm < 3; mm++) {
+    const am = a + mm / 3 * TAU / NM, q = [];
+    for (let i = 0; i <= 16; i++) { const el = i / 16 * 1.36, r0 = R - 0.04; q.push([r0 * Math.cos(el) * Math.cos(am), HW + r0 * Math.sin(el), r0 * Math.cos(el) * Math.sin(am)]); }
+    S.tube(q, () => 0.02, () => IRON, null, 4, IM);
+  }
+}
+for (let j = 1; j < NP; j++) {
+  const el = j * Math.PI / 2 / NP; if (el > 1.37) break;
+  S.ring(0, HW + (R - 0.08) * Math.sin(el), 0, (R - 0.08) * Math.cos(el), 0.06, IRON, IM, 96);
+}
+{ const el = 1.36; S.ring(0, HW + (R - 0.15) * Math.sin(el), 0, (R - 0.15) * Math.cos(el), 0.16, IRON, IM, 48); }
+// gallery
+{
+  const segs = 128;
+  S.grid(segs, 2, (u, v) => { const a = u / segs * TAU, r0 = GIN + v * (R - 0.2 - GIN); return { p: [r0 * Math.cos(a), GY, r0 * Math.sin(a)], c: [0.55, 0.56, 0.52], m: IM }; }, true);
+  S.grid(segs, 2, (u, v) => { const a = u / segs * TAU, r0 = GIN + v * (R - 0.2 - GIN); return { p: [r0 * Math.cos(a), GY - 0.14, r0 * Math.sin(a)], c: IRON, m: IM }; }, true);
+  S.grid(segs, 2, (u, v) => { const a = u / segs * TAU; return { p: [GIN * Math.cos(a), GY - 0.14 * v, GIN * Math.sin(a)], c: IRON, m: IM }; }, true);
+  S.ring(0, GY + 1.0, 0, GIN + 0.03, 0.04, IRON, IM, 160);
+  S.ring(0, GY + 0.86, 0, GIN + 0.03, 0.02, IRON, IM, 160);
+  S.ring(0, GY + 0.12, 0, GIN + 0.03, 0.02, IRON, IM, 160);
+  const nP = SMALL ? 72 : 120;
+  for (let i = 0; i < nP; i++) {
+    const a = i / nP * TAU, c = Math.cos(a), s = Math.sin(a), r0 = GIN + 0.03;
+    S.rod([r0 * c, GY, r0 * s], [r0 * c, GY + 1.0, r0 * s], 0.015, IRON, 4, IM);
+    const am = (i + 0.5) / nP * TAU, cp = [r0 * Math.cos(am), GY + 0.49, r0 * Math.sin(am)], tg = [-Math.sin(am), 0, Math.cos(am)], q = [];
+    for (let j = 0; j <= 10; j++) { const b = j / 10 * TAU; q.push(add(cp, add(mul(tg, Math.cos(b) * 0.17), [0, Math.sin(b) * 0.17, 0]))); }
+    S.tube(q, () => 0.012, () => IRON, null, 3, IM);
+  }
+  for (let i = 0; i < 16; i++) {
+    const a = (i + 0.5) / 16 * TAU, c = Math.cos(a), s = Math.sin(a), r0 = GIN + 0.2;
+    S.rod([r0 * c, 0, r0 * s], [r0 * c, GY - 0.14, r0 * s], 0.07, IRON, 7, IM);
+    S.lathe(r0 * c, 0, r0 * s, [[0.16, 0], [0.16, 0.25], [0.1, 0.35], [0.07, 0.5]], 8, () => IRON, 0, IM);
+    S.lathe(r0 * c, GY - 0.6, r0 * s, [[0.07, 0], [0.1, 0.25], [0.16, 0.42], [0.16, 0.46]], 8, () => IRON, 0, IM);
+    for (const dr of [-1, 1]) {
+      const q = []; for (let j = 0; j <= 10; j++) { const b = j / 10 * Math.PI / 2; const rad = 0.9; q.push([(r0 + dr * rad * (1 - Math.cos(b))) * c, GY - 0.14 - rad + rad * Math.sin(b), (r0 + dr * rad * (1 - Math.cos(b))) * s]); }
+      S.tube(q, () => 0.035, () => IRON, null, 5, IM);
+    }
+  }
+}
+// pond rim + fountain
+S.lathe(0, 0, 0, [[3.32, 0], [3.33, 0.38], [3.42, 0.47], [3.55, 0.5], [3.82, 0.5], [3.95, 0.44], [3.98, 0.0]], 120, t => mix3([0.36, 0.33, 0.28], [0.5, 0.46, 0.4], t), 0, [4, 0]);
+S.lathe(0, 0, 0, [[0.45, 0], [0.38, 0.35], [0.22, 0.5], [0.16, 0.9], [0.22, 1.02], [0.72, 1.12], [0.9, 1.27], [0.86, 1.32], [0.7, 1.25], [0.16, 1.27], [0.12, 1.5], [0.2, 1.6], [0.14, 1.7], [0.05, 1.82], [0, 1.85]], 40, t => mix3([0.34, 0.33, 0.29], [0.5, 0.47, 0.41], t), 0, [4, 0]);
+W.lathe(0, WY, 0, [[0, 0], [POND - 0.07, 0]], 96, () => [1, 1, 1], 0);
+W.lathe(0, 1.235, 0, [[0, 0], [0.85, 0]], 40, () => [1, 1, 1], 0);
+// floor
+FL.grid(2, 2, (u, v) => ({ p: [(u * 2 - 1) * (XE + 1), 0, (v * 2 - 1) * (R + 1)], c: [1, 1, 1] }));
+// spiral staircase up to the gallery
+const STAIR = [9.75 * Math.cos(5.05), 9.75 * Math.sin(5.05)];
+{
+  const [sx, sz] = STAIR, nT = 22, rot = 1.6 * TAU;
+  S.rod([sx, 0, sz], [sx, GY + 1.0, sz], 0.07, IRON, 8, IM);
+  const rail = [];
+  for (let i = 0; i < nT; i++) {
+    const a = i / nT * rot + 2.2, y = (i + 1) / nT * GY;
+    S.box([sx + 0.5 * Math.cos(a), y - 0.03, sz + 0.5 * Math.sin(a)], 0.95, 0.05, 0.3, a, [0.6, 0.6, 0.57], IM);
+    const bx = sx + 0.95 * Math.cos(a), bz = sz + 0.95 * Math.sin(a);
+    S.rod([bx, y, bz], [bx, y + 0.85, bz], 0.012, IRON, 4, IM);
+  }
+  for (let i = 0; i <= 80; i++) { const a = i / 80 * rot + 2.2 - 0.07, y = (i / 80 * nT + 1) / nT * GY + 0.85; rail.push([sx + 0.96 * Math.cos(a), y, sz + 0.96 * Math.sin(a)]); }
+  S.tube(rail, () => 0.03, () => IRON, null, 5, IM);
+}
+// lamps
+const LAMPS = [0.75, 2.4, 3.9, 5.55].map(a => [5.95 * Math.cos(a), 2.75, 5.95 * Math.sin(a)]);
+for (const [x, , z] of LAMPS) {
+  S.lathe(x, 0, z, [[0.16, 0], [0.16, 0.12], [0.1, 0.2], [0.06, 0.35], [0.045, 0.5], [0.045, 2.35], [0.08, 2.45], [0.12, 2.5]], 10, () => DARKI, 0, [7, 0]);
+  S.lathe(x, 2.5, z, [[0.06, 0], [0.17, 0.12], [0.2, 0.25], [0.17, 0.4], [0.09, 0.48], [0, 0.5]], 14, () => [0.9, 0.85, 0.75], 0, [6, 0]);
+  S.lathe(x, 2.96, z, [[0.12, 0], [0.16, 0.04], [0.04, 0.16], [0, 0.22]], 10, () => DARKI, 0, [7, 0]);
+}
+// misters on the gallery columns
+const MISTERS = []; for (let i = 0; i < 8; i++) { const a = (i * 2 + 0.5) / 16 * TAU; MISTERS.push([(GIN + 0.05) * Math.cos(a), 4.3, (GIN + 0.05) * Math.sin(a)]); }
+for (const m of MISTERS) { const c = [m[0] * 1.012, m[1], m[2] * 1.012]; S.rod(c, add(m, mul(norm([-m[0], 0, -m[2]]), 0.06)), 0.03, [0.6, 0.42, 0.15], 6, [7, 0]); }
+
+// =====================================================================
+// planting
+// =====================================================================
+const occ = [];
+const free = (x, z, r) => occ.every(o => Math.hypot(o[0] - x, o[1] - z) > o[2] + r);
+function isBed(x, z, m = 0) {
+  const r = Math.hypot(x, z);
+  if (r < R - 0.35 - m) return r > PATHO + m && Math.abs(z) > 1.25 + m;
+  return Math.abs(x) > R * 0.9 && Math.abs(x) < XE - 0.4 - m && Math.abs(z) < WW - 0.35 - m && Math.abs(z) > 1.25 + m;
+}
+const flowerSpots = [];
+const crownU = [], crownBU = [];
+
+function palm(bx, bz, H, nF) {
+  const r0 = Math.hypot(bx, bz), ix = -bx / r0, iz = -bz / r0, lean = 0.09 * H, K = Math.ceil(H * 3), ph = rnd() * 6, pts = [];
+  for (let k = 0; k <= K; k++) { const t = k / K, sw = Math.sin(t * 3 + ph) * 0.12 * t; pts.push([bx + ix * lean * t * t + iz * sw, H * t, bz + iz * lean * t * t - ix * sw]); }
+  S.tube(pts, t => 0.19 + 0.05 * (1 - t) + 0.16 * Math.pow(Math.max(0, 1 - t * 9), 2), t => mix3([0.3, 0.26, 0.2], [0.36, 0.33, 0.25], t), t => t * t * 0.35, 12, [1, H]);
+  const top = pts[K];
+  S.lathe(top[0], top[1] - 0.45, top[2], [[0.2, 0], [0.27, 0.25], [0.22, 0.55], [0.1, 0.75], [0, 0.8]], 10, () => [0.27, 0.22, 0.11], 0.35, [9, 0]);
+  const rot = rnd() * TAU, ft = [top[0], top[1] + 0.2, top[2]];
+  for (let i = 0; i < nF; i++) {
+    const az = rot + i * TAU / nF + rr(-0.06, 0.06), layer = i % 3, el = [0.8, 0.32, -0.1][layer] + rr(-0.1, 0.1), old = layer === 2;
+    L.frond({ p: ft, d: dirA(az, el), len: [2.5, 3.3, 3.5][layer] * rr(0.92, 1.06), arch: [0.25, 0.42, 0.5][layer], n: SMALL ? 22 : 32, ll: 0.78, lw: 0.05, shape: SH.strap,
+      c0: old ? [0.1, 0.15, 0.035] : [0.05, 0.14, 0.03], c1: old ? [0.24, 0.22, 0.06] : [0.13, 0.25, 0.05], m: [5, 0.85], r: 0.05, rc: [0.17, 0.2, 0.07], lift: 0.35, dl: 0.35, fold: 0.35, w0: 0.35, fwd: 0.35 }, S);
+  }
+  crownU.push(top[0], top[1] + 0.1, top[2], 3.3);
+  crownBU.push(nF, 0.5 * TAU / nF - rot, 9, 0);
+  occ.push([bx, bz, 1.0]);
+}
+function treeFern(x, z, H) {
+  const pts = [], ph = rnd() * 6;
+  for (let k = 0; k <= 8; k++) { const t = k / 8; pts.push([x + Math.sin(t * 2 + ph) * 0.1 * t, H * t, z + Math.cos(t * 2 + ph) * 0.1 * t]); }
+  S.tube(pts, t => 0.15 + 0.06 * (1 - t), () => [0.1, 0.065, 0.04], t => t * 0.2, 9, [2, H]);
+  const top = pts[8], nF = SMALL ? 8 : 12, rot = rnd() * TAU;
+  for (let i = 0; i < nF; i++) {
+    L.frond({ p: top, d: dirA(rot + i * TAU / nF + rr(-0.1, 0.1), rr(0.85, 1.2)), len: rr(1.8, 2.4), arch: 0.55, n: SMALL ? 14 : 22, ll: 0.42, lw: 0.075, shape: SH.lanc,
+      c0: [0.07, 0.19, 0.03], c1: [0.17, 0.32, 0.05], m: [3, 0.9], r: 0.025, rc: [0.12, 0.1, 0.05], lift: 0.1, dl: 0.08, fold: 0.1, w0: 0.2, fwd: 0.3,
+      lenFn: t => Math.sin(Math.PI * Math.min(1, 0.15 + 0.9 * t)) }, S);
+  }
+  for (let i = 0; i < 3; i++) {
+    const a = rnd() * TAU, q = []; for (let j = 0; j <= 14; j++) { const t = j / 14, b = t * 5.5; q.push(add(top, [Math.cos(a) * (0.05 + 0.25 * t) + Math.cos(a) * 0.08 * Math.cos(b) * (1 - t), 0.05 + 0.35 * t - 0.08 * Math.sin(b) * t, Math.sin(a) * (0.05 + 0.25 * t)])); }
+    S.tube(q, t => 0.02 * (1 - t * 0.5), () => [0.18, 0.26, 0.06], null, 4, [0, 0]);
+  }
+  occ.push([x, z, 0.9]);
+}
+const tears = () => { const a = [0]; let t = 0; for (;;) { t += rr(0.12, 0.38); if (t > 0.9) break; a.push(t); } a.push(1); return a; };
+function banana(x, z, H) {
+  const pts = []; for (let k = 0; k <= 6; k++) { const t = k / 6; pts.push([x + t * 0.08, H * t, z]); }
+  S.tube(pts, t => 0.17 - 0.06 * t, t => mix3([0.14, 0.17, 0.06], [0.22, 0.3, 0.08], t), t => t * 0.25, 10, [0, 0]);
+  const top = pts[6], nL = 6 + ((rnd() * 3) | 0), rot = rnd() * TAU;
+  for (let i = 0; i < nL; i++) {
+    const az = rot + i * 2.4, el = i === 0 ? 1.3 : rr(0.65, 1.15), d = dirA(az, el), pb = add(top, mul(d, 0.55));
+    S.rod(top, pb, 0.03, [0.18, 0.28, 0.07], 5, [0, 0], 0.25, 0.35);
+    L.leaf({ p: pb, d: norm(add(d, [0, 0.12, 0])), len: rr(1.8, 2.4), wid: rr(0.26, 0.32), shape: SH.oblong, droop: rr(0.4, 0.62), fold: 0.18, sag: 0.3, nu: 5, nv: 10,
+      c0: jc([0.11, 0.28, 0.045]), c1: jc([0.2, 0.36, 0.06]), w0: 0.35, w1: 1.2, m: [4, 1.0], splits: [tears(), tears()], sc: 0.05, gs: 0.006 });
+  }
+  S.rod(top, add(top, [0, 0.8, 0]), 0.05, [0.16, 0.3, 0.07], 6, [0, 0], 0.25, 0.4);
+  if (rnd() < 0.5) {
+    const a = rnd() * TAU, q = bez(top, add(top, [Math.cos(a) * 0.6, 0.3, Math.sin(a) * 0.6]), add(top, [Math.cos(a) * 0.8, -0.9, Math.sin(a) * 0.8]), 10);
+    S.tube(q, () => 0.025, () => [0.2, 0.25, 0.08], t => 0.3 + t * 0.4, 5, [0, 0]);
+    const e = q[10];
+    S.lathe(e[0], e[1] - 0.32, e[2], [[0, 0], [0.07, 0.08], [0.09, 0.2], [0.05, 0.32], [0, 0.36]], 10, () => [0.28, 0.03, 0.08], 0.6, [7, 0]);
+    for (let j = 0; j < 8; j++) { const b = j / 8 * TAU, s0 = q[5]; S.tube(bez(s0, add(s0, [Math.cos(b) * 0.12, -0.02, Math.sin(b) * 0.12]), add(s0, [Math.cos(b) * 0.18, 0.12, Math.sin(b) * 0.18]), 4), t => 0.025 * (1 - t * 0.5), () => [0.3, 0.38, 0.08], () => 0.45, 5, [0, 0]); }
+  }
+  occ.push([x, z, 1.0]);
+}
+function monstera(x, z, n, sz = 1) {
+  const ms = [0, 0.18, 0.32, 0.46, 0.6, 0.74, 1];
+  for (let i = 0; i < n; i++) {
+    const az = rnd() * TAU, Lp = rr(0.6, 1.3) * sz, out = dirA(az, 0), base = [x + rr(-0.1, 0.1), 0.02, z + rr(-0.1, 0.1)];
+    const P1 = add(base, add(mul(out, 0.25 * Lp), [0, Lp * 0.95, 0])), P2 = add(base, add(mul(out, 0.75 * Lp), [0, Lp * 0.8, 0]));
+    const q = bez(base, P1, P2, 8);
+    S.tube(q, () => 0.016 * sz, () => [0.06, 0.15, 0.04], t => t * 0.4, 5, [0, 0]);
+    const lsz = rr(0.6, 0.9) * sz;
+    L.leaf({ p: P2, d: norm(add(out, [0, -0.25, 0])), len: lsz, wid: lsz * 0.55, shape: SH.heart, droop: 0.25, fold: 0.05, cup: -0.1, sag: 0.12, nu: 5, nv: 9,
+      c0: jc([0.02, 0.085, 0.02]), c1: [0.03, 0.12, 0.025], w0: 0.4, w1: 0.8, m: [6, 0.4], splits: [ms, ms], sc: 0.26, gs: 0.03, skew: 0.07 });
+  }
+  occ.push([x, z, 0.7 * sz]);
+}
+function rosette(x, z, o) {
+  const n = o.n, rot = rnd() * TAU, y = o.y || 0.02;
+  for (let i = 0; i < n; i++) {
+    const az = rot + i * TAU / n + rr(-0.2, 0.2), el = rr(o.el0, o.el1);
+    L.leaf({ p: [x, y, z], d: dirA(az, el), len: o.len * rr(0.8, 1.15), wid: o.wid, shape: o.shape, droop: o.droop, fold: o.fold || 0.1, nu: o.nu || 5, nv: o.nv || 6,
+      c0: jc(o.c0), c1: jc(o.c1 || o.c0), w0: 0, w1: o.w || 0.4, m: o.m || [0, 0.6] });
+  }
+}
+function smallFern(x, z, s = 1) {
+  const n = 7, rot = rnd() * TAU;
+  for (let i = 0; i < n; i++) L.frond({ p: [x, 0.02, z], d: dirA(rot + i * TAU / n, rr(0.5, 0.95)), len: rr(0.45, 0.8) * s, arch: 0.6, n: SMALL ? 7 : 11, ll: 0.13 * s, lw: 0.03 * s, shape: SH.lanc,
+    c0: [0.08, 0.2, 0.035], c1: [0.17, 0.33, 0.05], m: [3, 0.9], r: 0.008, rc: [0.1, 0.16, 0.04], lift: 0.05, dl: 0.05, fold: 0.1, w0: 0, fwd: 0.3,
+    lenFn: t => Math.sin(Math.PI * Math.min(1, 0.2 + 0.85 * t)) }, S);
+}
+function flower5(c, f, sz, c0, c1, nP = 5, cup = 0.25) {
+  const u = perpOf(f), v = cross(f, u), rot = rnd() * TAU;
+  for (let k = 0; k < nP; k++) {
+    const a = rot + k / nP * TAU, d = norm(add(mul(f, 0.35), add(mul(u, Math.cos(a)), mul(v, Math.sin(a)))));
+    L.leaf({ p: c, d, side: norm(cross(d, f)), len: sz, wid: sz * 0.62, shape: SH.petal, droop: 0.1, cup, nu: 5, nv: 5, c0, c1, w0: 0.5, w1: 0.6, m: [2, 0.7] });
+  }
+}
+function hibiscus(x, z) {
+  const cols = [[[0.35, 0.0, 0.03], [0.85, 0.06, 0.05]], [[0.4, 0.02, 0.1], [0.95, 0.35, 0.45]], [[0.5, 0.05, 0.0], [0.98, 0.45, 0.05]]][(rnd() * 3) | 0];
+  for (let b = 0; b < 6; b++) {
+    const a = rnd() * TAU, h = rr(0.8, 1.35), tip = [x + Math.cos(a) * rr(0.3, 0.55), h, z + Math.sin(a) * rr(0.3, 0.55)];
+    const q = bez([x, 0, z], [x + Math.cos(a) * 0.1, h * 0.6, z + Math.sin(a) * 0.1], tip, 6);
+    S.tube(q, t => 0.018 * (1 - t * 0.6), () => [0.15, 0.1, 0.06], t => t * 0.3, 4, [0, 0]);
+    for (let j = 2; j <= 6; j++) for (let s2 = 0; s2 < 3; s2++) {
+      const p = q[j], la = rnd() * TAU;
+      L.leaf({ p, d: dirA(la, rr(-0.1, 0.5)), len: rr(0.1, 0.15), wid: 0.07, shape: SH.oval, droop: 0.2, fold: 0.15, nu: 3, nv: 5, c0: jc([0.03, 0.1, 0.025]), c1: [0.04, 0.13, 0.03], w0: 0.2, w1: 0.35, m: [0, 0.35] });
+    }
+    if (b % 2 === 0) {
+      const f = norm(add(dirA(a, 0), [0, 0.8, 0])), c = add(tip, mul(f, 0.02));
+      flower5(c, f, 0.1, cols[0], cols[1]);
+      S.rod(c, add(c, mul(f, 0.11)), 0.006, [0.8, 0.6, 0.2], 4, [0, 0], 0.5, 0.55);
+      flowerSpots.push(add(c, mul(f, 0.15)));
+    }
+  }
+  occ.push([x, z, 0.6]);
+}
+function heliconia(x, z) {
+  for (let s = 0; s < 4; s++) {
+    const bx = x + rr(-0.25, 0.25), bz = z + rr(-0.25, 0.25), H = rr(1.3, 2.0), a = rnd() * TAU;
+    const top = [bx + Math.cos(a) * 0.15, H, bz + Math.sin(a) * 0.15];
+    S.rod([bx, 0, bz], top, 0.02, [0.1, 0.2, 0.05], 5, [0, 0], 0, 0.4);
+    for (let k = 0; k < 2; k++) {
+      const la = rnd() * TAU, p = mix3([bx, 0, bz], top, rr(0.45, 0.85));
+      L.leaf({ p, d: dirA(la, rr(0.5, 0.9)), len: rr(0.8, 1.1), wid: 0.16, shape: SH.oblong, droop: 0.35, fold: 0.15, sag: 0.15, nu: 5, nv: 9, c0: jc([0.06, 0.2, 0.04]), c1: [0.12, 0.28, 0.05], w0: 0.2, w1: 0.8, m: [4, 0.9] });
+    }
+    if (s < 3) {
+      const side = hperp(dirA(a, 0)); let p = top;
+      for (let k = 0; k < 7; k++) {
+        const alt = k % 2 ? 1 : -1, np = add(p, add(mul(side, alt * 0.03), [0, 0.07, 0]));
+        S.rod(p, np, 0.012, [0.7, 0.1, 0.05], 4, [0, 0], 0.4, 0.45);
+        L.leaf({ p: np, d: norm(add(mul(side, alt * 0.9), [0, 0.55, 0])), side: norm(cross([0, 1, 0], side)), len: 0.2 - k * 0.016, wid: 0.06, shape: SH.boat, droop: 0.05, fold: 1.1, cup: 0.3, nu: 5, nv: 5,
+          c0: [0.75, 0.04, 0.02], c1: k > 3 ? [0.9, 0.55, 0.05] : [0.85, 0.12, 0.03], w0: 0.45, w1: 0.5, m: [2, 0.6] });
+        p = np;
+      }
+      flowerSpots.push(add(top, [0, 0.3, 0]));
+    }
+  }
+  occ.push([x, z, 0.6]);
+}
+function anthurium(x, z) {
+  for (let i = 0; i < 7; i++) {
+    const a = rnd() * TAU, h = rr(0.35, 0.6), tip = [x + Math.cos(a) * 0.2, h, z + Math.sin(a) * 0.2];
+    S.rod([x, 0, z], tip, 0.008, [0.05, 0.12, 0.03], 4, [0, 0], 0, 0.3);
+    const red = i < 3;
+    L.leaf({ p: tip, d: norm(add(dirA(a, 0), [0, red ? 0.4 : -0.1, 0])), len: red ? 0.15 : 0.26, wid: red ? 0.1 : 0.14, shape: SH.heart, droop: 0.1, cup: red ? 0.15 : 0, nu: 5, nv: 6,
+      c0: red ? [0.55, 0.005, 0.02] : [0.02, 0.07, 0.02], c1: red ? [0.7, 0.02, 0.04] : [0.03, 0.1, 0.03], w0: 0.3, w1: 0.45, m: [red ? 2 : 0, 0.3] });
+    if (red) S.rod(add(tip, [0, 0.01, 0]), add(tip, [Math.cos(a) * 0.03, 0.08, Math.sin(a) * 0.03]), 0.008, [0.9, 0.75, 0.3], 4, [0, 0], 0.3, 0.3);
+  }
+  occ.push([x, z, 0.35]);
+}
+function bromeliad(x, z, y = 0.02) {
+  const red = rnd() < 0.5;
+  rosette(x, z, { n: 14, len: 0.42, wid: 0.04, shape: SH.strap, droop: 0.5, el0: 0.4, el1: 1.2, c0: red ? [0.4, 0.02, 0.04] : [0.05, 0.13, 0.03], c1: [0.08, 0.2, 0.04], m: [5, 0.5], nu: 3, nv: 6, y });
+  const c = [x, y, z];
+  for (let k = 0; k < 9; k++) L.leaf({ p: add(c, [0, 0.12, 0]), d: dirA(k * 0.7, 1.1 - k * 0.05), len: 0.12 + k * 0.02, wid: 0.03, shape: SH.boat, droop: 0.2, fold: 0.6, nu: 3, nv: 4, c0: [0.8, 0.06, 0.03], c1: [0.95, 0.4, 0.05], w0: 0.1, w1: 0.2, m: [2, 0.5] });
+  occ.push([x, z, 0.35]);
+}
+function orchid(x, z, y = 0) {
+  const pal = pick([[[0.6, 0.04, 0.35], [0.85, 0.2, 0.6]], [[0.82, 0.8, 0.82], [0.95, 0.93, 0.95]], [[0.85, 0.45, 0.6], [0.95, 0.7, 0.8]], [[0.9, 0.7, 0.1], [0.95, 0.85, 0.3]]]);
+  for (let k = 0; k < 4; k++) L.leaf({ p: [x, y + 0.02, z], d: dirA(k * 1.6 + rnd(), 0.25), len: 0.2, wid: 0.06, shape: SH.oval, droop: 0.3, cup: 0.1, nu: 3, nv: 5, c0: [0.03, 0.1, 0.03], c1: [0.05, 0.14, 0.035], w0: 0, w1: 0.1, m: [0, 0.3] });
+  const a = rnd() * TAU, o = dirA(a, 0);
+  const q = bez([x, y, z], add([x, y, z], add(mul(o, 0.05), [0, 0.6, 0])), add([x, y, z], add(mul(o, 0.4), [0, 0.5, 0])), 8);
+  S.tube(q, () => 0.006, () => [0.12, 0.15, 0.05], t => t * 0.5, 4, [0, 0]);
+  for (let k = 4; k <= 8; k++) {
+    const c = q[k], f = norm(add(o, [0, 0.1, 0]));
+    flower5(c, f, 0.06, pal[0], pal[1], 5, 0.05);
+    L.leaf({ p: c, d: norm(add(mul(f, 0.3), [0, -1, 0])), len: 0.05, wid: 0.035, shape: SH.oval, cup: 0.5, nu: 3, nv: 4, c0: [0.7, 0.05, 0.2], c1: [0.9, 0.6, 0.1], w0: 0.5, w1: 0.5, m: [2, 0.5] });
+  }
+}
+function calathea(x, z) {
+  const t = (rnd() * 4) | 0, c0 = [[0.04, 0.14, 0.04], [0.14, 0.2, 0.1], [0.16, 0.025, 0.05], [0.08, 0.2, 0.03]][t];
+  rosette(x, z, { n: 8, len: 0.55, wid: 0.2, shape: SH.oval, droop: 0.4, el0: 0.5, el1: 1.1, c0, c1: mix3(c0, [0.1, 0.25, 0.05], 0.3), m: [0, 0.6] });
+}
+function coleus(x, z) {
+  const c0 = pick([[0.22, 0.015, 0.07], [0.16, 0.3, 0.03], [0.3, 0.03, 0.12]]);
+  rosette(x, z, { n: 10, len: 0.2, wid: 0.1, shape: SH.oval, droop: 0.3, el0: 0.2, el1: 1.2, c0, c1: [0.15, 0.25, 0.05], m: [0, 0.6], y: rr(0.05, 0.25) });
+}
+function pot(x, z, s, kind) {
+  S.lathe(x, 0, z, [[0.17 * s, 0], [0.22 * s, 0.05 * s], [0.26 * s, 0.36 * s], [0.3 * s, 0.38 * s], [0.3 * s, 0.45 * s], [0.26 * s, 0.45 * s], [0.25 * s, 0.4 * s], [0, 0.4 * s]], 20, t => mix3([0.38, 0.13, 0.06], [0.48, 0.19, 0.09], t), 0, [3, 0]);
+  const y = 0.4 * s;
+  if (kind === 0) orchid(x, z, y);
+  else if (kind === 1) bromeliad(x, z, y);
+  else if (kind === 2) { for (let i = 0; i < 8; i++) L.frond({ p: [x, y, z], d: dirA(i * 0.8, rr(0.0, 0.6)), len: rr(0.5, 0.75), arch: 0.7, n: 10, ll: 0.12, lw: 0.03, shape: SH.lanc, c0: [0.08, 0.22, 0.04], c1: [0.2, 0.36, 0.06], m: [3, 0.9], r: 0.008, rc: [0.1, 0.16, 0.04], lift: 0, dl: 0.1, fold: 0.1, w0: 0.1, fwd: 0.3 }, S); }
+  else if (kind === 3) { const ms = [0, 0.25, 0.45, 0.65, 1]; for (let i = 0; i < 5; i++) { const a = rnd() * TAU, o = dirA(a, 0), P2 = add([x, y, z], add(mul(o, 0.25), [0, 0.45, 0])); S.tube(bez([x, y, z], add([x, y, z], [0, 0.4, 0]), P2, 5), () => 0.01, () => [0.06, 0.15, 0.04], t => t * 0.3, 4, [0, 0]); L.leaf({ p: P2, d: norm(add(o, [0, -0.2, 0])), len: 0.38, wid: 0.21, shape: SH.heart, droop: 0.2, sag: 0.1, nu: 5, nv: 7, c0: [0.02, 0.09, 0.02], c1: [0.03, 0.12, 0.025], w0: 0.3, w1: 0.5, m: [6, 0.4], splits: [ms, ms], sc: 0.3, gs: 0.03, skew: 0.06 }); } }
+  else anthurium(x, z);
+  occ.push([x, z, 0.3 * s + 0.1]);
+}
+function strand(top, len, cl, flowers) {
+  const K = Math.max(4, Math.ceil(len * 7)), pts = [], ph = rnd() * 6, dx = rr(-0.3, 0.3), dz = rr(-0.3, 0.3);
+  for (let k = 0; k <= K; k++) { const t = k / K; pts.push([top[0] + dx * t * t + 0.03 * Math.sin(t * 9 + ph), top[1] - len * t, top[2] + dz * t * t + 0.03 * Math.cos(t * 7 + ph)]); }
+  S.tube(pts, () => 0.005, () => [0.1, 0.15, 0.05], t => 0.15 + t * 1.6, 3, [0, 0]);
+  for (let k = 1; k <= K; k++) {
+    const t = k / K, a = k * 2.3 + ph;
+    L.leaf({ p: pts[k], d: norm(dirA(a, rr(-0.5, 0.2))), len: rr(0.07, 0.12), wid: 0.07, shape: SH.heart, droop: 0.2, nu: 3, nv: 4, c0: jc(cl), c1: mix3(cl, [0.15, 0.3, 0.05], 0.4), w0: 0.15 + t * 1.6, w1: 0.2 + t * 1.6, m: [0, 0.7] });
+    if (flowers && rnd() < 0.25) {
+      const c = add(pts[k], [0, -0.02, 0]);
+      for (let j = 0; j < 4; j++) L.leaf({ p: c, d: norm(add(dirA(j * TAU / 4, 0), [0, -1.6, 0])), len: 0.06, wid: 0.03, shape: SH.point, nu: 3, nv: 3, c0: [0.75, 0.02, 0.15], c1: [0.9, 0.1, 0.3], w0: 0.15 + t * 1.6, w1: 0.15 + t * 1.6, m: [2, 0.6] });
+      L.leaf({ p: add(c, [0, -0.03, 0]), d: [0, -1, 0], len: 0.04, wid: 0.03, shape: SH.oval, cup: 0.8, nu: 3, nv: 3, c0: [0.35, 0.05, 0.5], c1: [0.45, 0.1, 0.6], w0: 0.15 + t * 1.6, w1: 0.15 + t * 1.6, m: [2, 0.6] });
+    }
+  }
+}
+function basket(x, z, y) {
+  const r0 = Math.hypot(x, z), domeY = HW + Math.sqrt(Math.max(0, R * R - r0 * r0)) - 0.3;
+  for (let k = 0; k < 3; k++) { const a = k / 3 * TAU; S.rod([x + 0.28 * Math.cos(a), y + 0.18, z + 0.28 * Math.sin(a)], [x, y + 0.75, z], 0.006, DARKI, 3, [7, 0]); }
+  S.rod([x, y + 0.75, z], [x, domeY, z], 0.009, DARKI, 3, [7, 0]);
+  S.lathe(x, y, z, [[0, -0.12], [0.18, -0.08], [0.28, 0.06], [0.3, 0.18]], 14, () => [0.05, 0.05, 0.03], 0, [9, 0]);
+  S.ring(x, y + 0.18, z, 0.3, 0.012, DARKI, [7, 0], 24);
+  S.lathe(x, y + 0.14, z, [[0.29, 0], [0.2, 0.08], [0, 0.1]], 14, () => [0.06, 0.08, 0.03], 0, [9, 0]);
+  const cl = pick([[0.05, 0.16, 0.03], [0.12, 0.25, 0.04], [0.08, 0.2, 0.06]]);
+  const nS = SMALL ? 8 : 14;
+  for (let i = 0; i < nS; i++) { const a = i / nS * TAU + rr(-0.2, 0.2); strand([x + 0.27 * Math.cos(a), y + 0.15, z + 0.27 * Math.sin(a)], rr(0.6, 2.0), cl, i % 2 === 0); }
+  rosette(x, z, { n: 10, len: 0.3, wid: 0.1, shape: SH.heart, droop: 0.4, el0: 0.1, el1: 0.9, c0: cl, m: [0, 0.6], y: y + 0.2, w: 0.3 });
+}
+function bench(a, r0) {
+  const c = [r0 * Math.cos(a), 0, r0 * Math.sin(a)], t = [-Math.sin(a), 0, Math.cos(a)], o = [Math.cos(a), 0, Math.sin(a)];
+  const P = (u, y, w) => add(c, add(mul(t, u), add([0, y, 0], mul(o, w))));
+  for (const u of [-0.72, 0.72]) {
+    const q = []; for (let i = 0; i <= 16; i++) { const s2 = i / 16; q.push(P(u, 0.02 + 0.85 * s2, 0.22 - 0.42 * s2 + 0.1 * Math.sin(s2 * Math.PI))); }
+    S.tube(q, () => 0.02, () => DARKI, null, 5, [7, 0]);
+    S.rod(P(u, 0.02, -0.2), P(u, 0.45, -0.18), 0.02, DARKI, 5, [7, 0]);
+    S.rod(P(u, 0.44, -0.24), P(u, 0.44, 0.24), 0.02, DARKI, 5, [7, 0]);
+    const sc = []; for (let i = 0; i <= 14; i++) { const b = i / 14 * TAU * 1.3; sc.push(P(u, 0.3 + 0.08 * Math.sin(b) * (1 - i / 20), 0.12 + 0.08 * Math.cos(b) * (1 - i / 20))); }
+    S.tube(sc, () => 0.012, () => DARKI, null, 4, [7, 0]);
+    S.rod(P(u, 0.62, -0.24), P(u, 0.62, 0.12), 0.018, DARKI, 4, [7, 0]);
+  }
+  for (let i = 0; i < 5; i++) S.box(P(0, 0.46, -0.2 + i * 0.1), 1.6, 0.03, 0.075, -a + Math.PI / 2, [0.16, 0.08, 0.035], [5, 0]);
+  for (let i = 0; i < 3; i++) S.box(P(0, 0.62 + i * 0.1, 0.24 - i * 0.04 - 0.02), 1.6, 0.075, 0.03, -a + Math.PI / 2, [0.16, 0.08, 0.035], [5, 0]);
+  // watering can
+  const wc = P(1.05, 0, 0.0);
+  S.lathe(wc[0], 0, wc[2], [[0, 0], [0.12, 0], [0.13, 0.04], [0.13, 0.24], [0.1, 0.29], [0.04, 0.31], [0, 0.31]], 18, () => [0.2, 0.32, 0.25], 0, [7, 0]);
+  S.tube(bez(add(wc, mul(t, 0.1)), add(wc, add(mul(t, 0.25), [0, 0.12, 0])), add(wc, add(mul(t, 0.42), [0, 0.38, 0])), 6), s2 => 0.022 - 0.01 * s2, () => [0.2, 0.32, 0.25], null, 6, [7, 0]);
+  const sp = add(wc, add(mul(t, 0.42), [0, 0.38, 0]));
+  S.lathe(sp[0], sp[1] - 0.02, sp[2], [[0.015, 0], [0.045, 0.04], [0.045, 0.05], [0, 0.05]], 10, () => [0.45, 0.25, 0.1], 0, [7, 0]);
+  const hq = []; for (let i = 0; i <= 10; i++) { const b = i / 10 * Math.PI; hq.push(add(wc, add(mul(t, -0.06 * Math.cos(b) - 0.04), [0, 0.3 + 0.13 * Math.sin(b), 0]))); }
+  S.tube(hq, () => 0.012, () => [0.2, 0.32, 0.25], null, 5, [7, 0]);
+  occ.push([c[0], c[2], 0.9]);
+}
+
+// --- hero palms (their crowns also drive the shader leaf shadows)
+const PALM_A = [0.72, 1.8, 2.72, 3.58, 4.42, 5.52];
+for (const a of PALM_A) { const r0 = 7.6 + rr(-0.3, 0.3); palm(r0 * Math.cos(a), r0 * Math.sin(a), rr(9.0, 10.8), SMALL ? 13 : 17); }
+occ.push([STAIR[0], STAIR[1], 1.15]);
+for (const [x, , z] of LAMPS) occ.push([x, z, 0.3]);
+bench(1.45, 6.45);
+// big plants in rotunda beds
+const bigTypes = [];
+for (let i = 0; i < 900; i++) {
+  const a = rnd() * TAU, r0 = rr(PATHO + 0.45, R - 0.7), x = r0 * Math.cos(a), z = r0 * Math.sin(a);
+  if (!isBed(x, z, 0.2)) continue;
+  let ty, rad;
+  if (r0 > 9.0) { ty = rnd() < 0.55 ? 'fern' : 'banana'; rad = 1.0; }
+  else if (r0 > 7.3) { ty = pick(['banana', 'heliconia', 'hibiscus', 'monstera', 'banana']); rad = ty === 'banana' ? 1.0 : 0.65; }
+  else { ty = pick(['monstera', 'anthurium', 'bromeliad', 'hibiscus', 'heliconia', 'monstera']); rad = 0.55; }
+  if (!free(x, z, rad)) continue;
+  if (ty === 'fern') treeFern(x, z, rr(2.6, 3.8));
+  else if (ty === 'banana') banana(x, z, rr(2.2, 3.2));
+  else if (ty === 'heliconia') heliconia(x, z);
+  else if (ty === 'hibiscus') hibiscus(x, z);
+  else if (ty === 'monstera') monstera(x, z, 5 + ((rnd() * 4) | 0), rr(0.9, 1.25));
+  else if (ty === 'anthurium') anthurium(x, z);
+  else bromeliad(x, z);
+}
+// wings
+for (let i = 0; i < 500; i++) {
+  const sx = rnd() < 0.5 ? -1 : 1, x = sx * rr(R + 0.3, XE - 0.8), z = (rnd() < 0.5 ? -1 : 1) * rr(1.75, WW - 0.6);
+  if (!isBed(x, z, 0.1)) continue;
+  const ty = pick(['banana', 'fern', 'monstera', 'heliconia', 'hibiscus', 'palm']);
+  const rad = ty === 'banana' || ty === 'fern' || ty === 'palm' ? 1.0 : 0.6;
+  if (!free(x, z, rad)) continue;
+  if (ty === 'banana') banana(x, z, rr(1.8, 2.6));
+  else if (ty === 'fern') treeFern(x, z, rr(1.8, 2.6));
+  else if (ty === 'monstera') monstera(x, z, 6, 1.1);
+  else if (ty === 'heliconia') heliconia(x, z);
+  else if (ty === 'hibiscus') hibiscus(x, z);
+  else {
+    const H = rr(2.6, 3.3), pts = []; for (let k = 0; k <= 6; k++) pts.push([x, H * k / 6, z]);
+    S.tube(pts, t => 0.14 - 0.04 * t, () => [0.3, 0.27, 0.2], t => t * 0.3, 8, [1, H]);
+    for (let f = 0; f < 12; f++) L.frond({ p: pts[6], d: dirA(f * TAU / 12, rr(-0.1, 0.7)), len: rr(1.6, 2.1), arch: 0.45, n: 20, ll: 0.5, lw: 0.04, shape: SH.strap, c0: [0.05, 0.14, 0.03], c1: [0.13, 0.25, 0.05], m: [5, 0.85], r: 0.03, rc: [0.17, 0.2, 0.07], lift: 0.3, dl: 0.3, fold: 0.35, w0: 0.3, fwd: 0.35 }, S);
+    occ.push([x, z, 1.0]);
+  }
+}
+// pots along the path
+for (let i = 0; i < 14; i++) {
+  const a = i / 14 * TAU + 0.2, r0 = i % 2 ? 5.75 : 4.3, x = r0 * Math.cos(a), z = r0 * Math.sin(a);
+  if (Math.abs(z) < 1.4 && r0 > 5) continue;
+  if (!free(x, z, 0.35)) continue;
+  pot(x, z, rr(0.8, 1.25), i % 5);
+}
+// ground cover fill
+const nGC = SMALL ? 300 : 800;
+for (let i = 0, placed = 0; i < 6000 && placed < nGC; i++) {
+  const inWing = rnd() < 0.25;
+  const x = inWing ? (rnd() < 0.5 ? -1 : 1) * rr(R, XE - 0.6) : rr(-R, R), z = inWing ? (rnd() < 0.5 ? -1 : 1) * rr(1.4, WW - 0.4) : rr(-R, R);
+  if (!isBed(x, z, -0.15)) continue;
+  if (!occ.every(o => Math.hypot(o[0] - x, o[1] - z) > o[2] * 0.6 + 0.15)) continue;
+  placed++;
+  const k = rnd();
+  if (k < 0.32) calathea(x, z); else if (k < 0.62) smallFern(x, z, rr(1.0, 1.6)); else if (k < 0.78) coleus(x, z);
+  else if (k < 0.88) rosette(x, z, { n: 6, len: 0.3, wid: 0.13, shape: SH.heart, droop: 0.3, el0: 0.3, el1: 0.9, c0: [0.04, 0.12, 0.03], m: [6, 0.5] });
+  else bromeliad(x, z);
+  occ.push([x, z, 0.12]);
+}
+// lush edging along the outer path border
+for (let i = 0; i < (SMALL ? 40 : 90); i++) {
+  const a = rnd() * TAU, r0 = rr(PATHO + 0.25, PATHO + 0.9), x = r0 * Math.cos(a), z = r0 * Math.sin(a);
+  if (!isBed(x, z, 0.05) || !occ.every(o => Math.hypot(o[0] - x, o[1] - z) > o[2] * 0.7 + 0.2)) continue;
+  const k = rnd();
+  if (k < 0.3) calathea(x, z); else if (k < 0.55) smallFern(x, z, rr(1.3, 1.8)); else if (k < 0.75) monstera(x, z, 4, rr(0.6, 0.8)); else if (k < 0.88) anthurium(x, z); else bromeliad(x, z);
+  occ.push([x, z, 0.25]);
+}
+// hanging baskets and gallery vines
+for (let i = 0; i < (SMALL ? 5 : 8); i++) { const a = i / 8 * TAU + 0.35, r0 = 6.5; basket(r0 * Math.cos(a), r0 * Math.sin(a), rr(4.0, 4.6)); }
+for (let i = 0; i < (SMALL ? 40 : 80); i++) {
+  const a = rnd() * TAU, r0 = GIN - 0.03;
+  strand([r0 * Math.cos(a), GY + rr(0.1, 1.0), r0 * Math.sin(a)], rr(1.0, 3.4), pick([[0.05, 0.16, 0.03], [0.1, 0.24, 0.04], [0.06, 0.14, 0.05]]), rnd() < 0.3);
+}
+// pond: giant water-lily pads + lilies
+const padSpots = [];
+for (let i = 0; i < 400 && padSpots.length < 14; i++) {
+  const a = rnd() * TAU, r0 = rr(1.2, 2.9), x = r0 * Math.cos(a), z = r0 * Math.sin(a);
+  const big = padSpots.length < 6, pr = big ? rr(0.55, 0.85) : rr(0.18, 0.3);
+  if (r0 + pr > POND - 0.12 || r0 - pr < 1.0) continue;
+  if (!padSpots.every(p => Math.hypot(p[0] - x, p[1] - z) > p[2] + pr + 0.05)) continue;
+  padSpots.push([x, z, pr]);
+  if (big) {
+    const rimH = pr * 0.11, ph = rnd() * 6;
+    L.grid(48, 9, (u, v) => {
+      const an = u / 48 * TAU, rn = v / 8, rad = pr * (rn < 0.92 ? rn : 0.92 + (rn - 0.92) * 0.25);
+      const y = WY + 0.012 + (rn < 0.92 ? 0.01 * Math.sin(an * 3 + ph) * rn : rimH * (rn - 0.92) / 0.08);
+      return { p: [x + rad * Math.cos(an), y, z + rad * Math.sin(an)], c: rn > 0.95 ? [0.3, 0.05, 0.06] : mix3([0.06, 0.15, 0.035], [0.08, 0.19, 0.04], rn), w: 0.02, uv: [u / 48, rn], m: [1, 0.25] };
+    }, true);
+  } else {
+    L.grid(16, 3, (u, v) => { const an = 0.25 + u / 15 * (TAU - 0.5), rad = pr * v / 2; return { p: [x + rad * Math.cos(an), WY + 0.012, z + rad * Math.sin(an)], c: [0.05, 0.14, 0.035], uv: [u / 15, v / 2], m: [1, 0.3], w: 0.02 }; });
+    if (rnd() < 0.7) {
+      const c = [x + rr(-0.1, 0.1), WY + 0.03, z + rr(-0.1, 0.1)], pc = pick([[[0.85, 0.5, 0.65], [0.95, 0.75, 0.85]], [[0.9, 0.88, 0.85], [0.97, 0.95, 0.95]]]);
+      for (let k = 0; k < 10; k++) { const an = k / 10 * TAU + (k % 2) * 0.3; L.leaf({ p: c, d: norm(add(dirA(an, 0), [0, k % 2 ? 0.9 : 0.4, 0])), len: 0.11, wid: 0.035, shape: SH.point, cup: 0.4, nu: 3, nv: 4, c0: pc[0], c1: pc[1], m: [2, 0.6] }); }
+      S.lathe(c[0], c[1], c[2], [[0, 0], [0.03, 0.02], [0, 0.04]], 8, () => [0.9, 0.7, 0.1], 0, [0, 0]);
+      flowerSpots.push(add(c, [0, 0.25, 0]));
+    }
+  }
+}
+
+// =====================================================================
+// meshes
+// =====================================================================
+S.mesh('solids', solidMat); L.mesh('leaves', leafMat); GL.mesh('glass', glassMat); W.mesh('water', waterMat); FL.mesh('floor', floorMat);
+
+// hummingbird body
+const hb = new Geo();
+hb.lathe(0, 0, 0, [[0, -0.05], [0.018, -0.03], [0.022, 0.0], [0.016, 0.03], [0, 0.045]], 10, t => mix3([0.03, 0.25, 0.1], [0.05, 0.4, 0.15], t), 0, [7, 0]);
+hb.lathe(0, 0.05, 0, [[0, 0], [0.014, 0.008], [0.012, 0.025], [0, 0.03]], 8, () => [0.5, 0.03, 0.08], 0, [7, 0]);
+hb.rod([0, 0.075, 0], [0, 0.12, 0], 0.002, [0.02, 0.02, 0.02], 3, [0, 0]);
+hb.leaf({ p: [0, -0.04, 0], d: [0, -1, 0], side: [1, 0, 0], len: 0.04, wid: 0.015, shape: SH.oval, nu: 3, nv: 3, c0: [0.02, 0.12, 0.06], m: [0, 0] });
+const hbMesh = new B.Mesh('hb', scene);
+{ const vd = new B.VertexData(); vd.positions = hb.P; vd.normals = hb.N; vd.colors = hb.C; vd.uvs = hb.U; vd.uvs2 = hb.M; vd.indices = hb.I; vd.applyToMesh(hbMesh); hbMesh.hasVertexAlpha = false; hbMesh.material = solidMat; hbMesh.isPickable = false; hbMesh.rotationQuaternion = B.Quaternion.Identity(); }
+
+// butterflies: two hinged quads, thin-instanced
+const NB = SMALL ? 30 : 56, NI = NB + 1;
+const bfMesh = new B.Mesh('bf', scene);
+{ const vd = new B.VertexData(); vd.positions = [-1, 0, -1, 0, 0, -1, 0, 0, 1, -1, 0, 1, 0, 0, -1, 1, 0, -1, 1, 0, 1, 0, 0, 1]; vd.uvs = [1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1]; vd.indices = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]; vd.normals = [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]; vd.applyToMesh(bfMesh); }
+bfMesh.material = bfMat; bfMesh.isPickable = false; bfMesh.alwaysSelectAsActiveMesh = true;
+const bfM = new Float32Array(NI * 16), bfA = new Float32Array(NI * 4);
+const flies = [];
+for (let i = 0; i < NB; i++) {
+  const sp = flowerSpots.length ? pick(flowerSpots) : [rr(-8, 8), 1.5, rr(-8, 8)];
+  flies.push({ p: [sp[0] + rr(-1, 1), sp[1] + rr(0.2, 1.2), sp[2] + rr(-1, 1)], v: [0, 0, 0], tgt: pick(flowerSpots) || [0, 1.5, 0], active: i < (SMALL ? 10 : 18), ph: rnd() * 30, s: rr(0.13, 0.19) });
+  bfA.set([(rnd() * 4) | 0, rnd() * 6, rr(11, 15), 0], i * 4);
+}
+bfA.set([4, 0, 70, 0], NB * 4);
+bfMesh.thinInstanceSetBuffer('matrix', bfM, 16, false);
+bfMesh.thinInstanceSetBuffer('bfly', bfA, 4, true);
+function setMat(i, p, f, s) {
+  const fw = norm(f), rt = hperp(fw), up = cross(fw, rt), o = i * 16;
+  bfM[o] = rt[0] * s; bfM[o + 1] = rt[1] * s; bfM[o + 2] = rt[2] * s; bfM[o + 3] = 0;
+  bfM[o + 4] = up[0] * s; bfM[o + 5] = up[1] * s; bfM[o + 6] = up[2] * s; bfM[o + 7] = 0;
+  bfM[o + 8] = fw[0] * s; bfM[o + 9] = fw[1] * s; bfM[o + 10] = fw[2] * s; bfM[o + 11] = 0;
+  bfM[o + 12] = p[0]; bfM[o + 13] = p[1]; bfM[o + 14] = p[2]; bfM[o + 15] = 1;
+}
+
+// particles
+const softTex = new B.DynamicTexture('soft', 64, scene, false);
+{ const c = softTex.getContext(), g = c.createRadialGradient(32, 32, 0, 32, 32, 32); g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.4, 'rgba(255,255,255,0.45)'); g.addColorStop(1, 'rgba(255,255,255,0)'); c.fillStyle = g; c.fillRect(0, 0, 64, 64); softTex.hasAlpha = true; softTex.update(); }
+function makePS(name, cap, opt) {
+  const ps = new B.ParticleSystem(name, cap, scene);
+  ps.particleTexture = softTex; ps.emitter = new B.Vector3(0, 0, 0);
+  const em = new B.CustomParticleEmitter(); em.particlePositionGenerator = opt.pos; em.particleDirectionGenerator = opt.dir; ps.particleEmitterType = em;
+  Object.assign(ps, opt.props); ps.start(); return ps;
+}
+let misterBoost = 0;
+const mistPS = makePS('mist', SMALL ? 500 : 1400, {
+  pos: (i, p, out) => { const m = MISTERS[(Math.random() * MISTERS.length) | 0]; out.set(m[0] * 0.995, m[1], m[2] * 0.995); },
+  dir: (i, p, out) => { const a = Math.atan2(-p.position.z, -p.position.x) + (Math.random() - 0.5) * 0.7; out.set(Math.cos(a), (Math.random() - 0.6) * 0.5, Math.sin(a)); },
+  props: { minLifeTime: 2.5, maxLifeTime: 5.5, minSize: 0.35, maxSize: 0.9, minEmitPower: 0.5, maxEmitPower: 1.6, emitRate: 30, gravity: new B.Vector3(0, -0.06, 0),
+    color1: new B.Color4(0.8, 0.85, 0.85, 0.07), color2: new B.Color4(0.75, 0.8, 0.82, 0.05), colorDead: new B.Color4(0.8, 0.85, 0.85, 0), blendMode: B.ParticleSystem.BLENDMODE_STANDARD, minAngularSpeed: -0.3, maxAngularSpeed: 0.3 },
+});
+mistPS.addSizeGradient(0, 0.4); mistPS.addSizeGradient(1, 3.0);
+const fountainPS = makePS('fountain', SMALL ? 500 : 1200, {
+  pos: (i, p, out) => out.set((Math.random() - 0.5) * 0.04, 1.86, (Math.random() - 0.5) * 0.04),
+  dir: (i, p, out) => { const a = Math.random() * TAU, s = 0.12 + Math.random() * 0.12; out.set(Math.cos(a) * s, 1, Math.sin(a) * s); },
+  props: { minLifeTime: 0.7, maxLifeTime: 0.95, minSize: 0.025, maxSize: 0.06, minEmitPower: 2.6, maxEmitPower: 3.0, emitRate: SMALL ? 300 : 700, gravity: new B.Vector3(0, -7, 0),
+    color1: new B.Color4(0.75, 0.85, 0.9, 0.5), color2: new B.Color4(0.85, 0.9, 0.95, 0.35), colorDead: new B.Color4(0.8, 0.9, 1, 0), blendMode: B.ParticleSystem.BLENDMODE_STANDARD },
+});
+const flyPS = makePS('fireflies', 400, {
+  pos: (i, p, out) => { for (;;) { const x = (Math.random() - 0.5) * 2 * R, z = (Math.random() - 0.5) * 2 * R; if (isBed(x, z)) { out.set(x, 0.3 + Math.random() * 2.5, z); return; } } },
+  dir: (i, p, out) => out.set(Math.random() - 0.5, (Math.random() - 0.5) * 0.4, Math.random() - 0.5),
+  props: { minLifeTime: 4, maxLifeTime: 8, minSize: 0.04, maxSize: 0.08, minEmitPower: 0.1, maxEmitPower: 0.35, emitRate: 0, gravity: new B.Vector3(0, 0.01, 0),
+    color1: new B.Color4(1.6, 1.5, 0.35, 1), color2: new B.Color4(1.0, 1.6, 0.4, 1), colorDead: new B.Color4(0, 0, 0, 0), blendMode: B.ParticleSystem.BLENDMODE_ADD },
+});
+
+// =====================================================================
+// post-processing: volumetric pass on HDR frame, then Babylon's pipeline
+// =====================================================================
+const depthR = scene.enableDepthRenderer(camera, false, true);
+B.Effect.ShadersStore.volFragmentShader = COMMON + VOL_FS;
+const VOL_UNI = ['time', 'camPos', 'sunDir', 'sunCol', 'ambSky', 'ambGnd', 'modeW', 'lampK', 'lampPos', 'crowns', 'crownsB', 'invView', 'tanF', 'nf', 'fogDen', 'fogCol', 'shaftK', 'frame', 'puffs'];
+const volPP = new B.PostProcess('vol', 'vol', VOL_UNI, ['depthSampler'], 1, camera, B.Texture.BILINEAR_SAMPLINGMODE, engine, false, null, B.Constants.TEXTURETYPE_HALF_FLOAT);
+volPP.samples = 4;
+const pipe = new B.DefaultRenderingPipeline('pp', true, scene, [camera]);
+pipe.fxaaEnabled = true;
+pipe.bloomEnabled = true; pipe.bloomThreshold = 0.9; pipe.bloomWeight = 0.28; pipe.bloomKernel = 64; pipe.bloomScale = 0.5;
+pipe.imageProcessingEnabled = true;
+const IP = pipe.imageProcessing;
+IP.toneMappingEnabled = true; IP.toneMappingType = B.ImageProcessingConfiguration.TONEMAPPING_ACES;
+IP.exposure = 1.0; IP.contrast = 1.12;
+IP.vignetteEnabled = true; IP.vignetteWeight = 1.6; IP.vignetteColor = new B.Color4(0, 0, 0, 0);
+IP.colorCurvesEnabled = true; { const cc = new B.ColorCurves(); cc.globalSaturation = 25; IP.colorCurves = cc; }
+pipe.depthOfFieldEnabled = !SMALL; pipe.depthOfFieldBlurLevel = B.DepthOfFieldEffectBlurLevel.Low;
+pipe.depthOfField.focalLength = 28; pipe.depthOfField.fStop = 2.8; pipe.depthOfField.focusDistance = 7000;
+pipe.chromaticAberrationEnabled = true; pipe.chromaticAberration.aberrationAmount = 4;
+pipe.grainEnabled = true; pipe.grain.intensity = 3; pipe.grain.animated = true;
+pipe.sharpenEnabled = true; pipe.sharpen.edgeAmount = 0.18;
+
+// =====================================================================
+// moods
+// =====================================================================
+const MOODS = [
+  { name: 'Morning', sun: [3.4, 2.6, 1.7], sky: [0.16, 0.2, 0.2], gnd: [0.06, 0.05, 0.03], fog: [0.04, 0.05, 0.045], den: 0.018, shaft: 1.6, lamp: 0, wind: 1, exp: 1.0, mw: [1, 0, 0] },
+  { name: 'Rain', sun: [0.14, 0.15, 0.17], sky: [0.34, 0.38, 0.41], gnd: [0.09, 0.1, 0.1], fog: [0.17, 0.19, 0.2], den: 0.04, shaft: 1.0, lamp: 0.3, wind: 1.6, exp: 1.0, mw: [0, 1, 0] },
+  { name: 'Night', sun: [0.06, 0.09, 0.16], sky: [0.012, 0.02, 0.04], gnd: [0.006, 0.006, 0.01], fog: [0.006, 0.009, 0.016], den: 0.026, shaft: 1.0, lamp: 1, wind: 0.6, exp: 1.25, mw: [0, 0, 1] },
+];
+let moodI = 0;
+const cur = JSON.parse(JSON.stringify(MOODS[0]));
+const lerpMood = (k) => {
+  const t = MOODS[moodI];
+  for (const key of ['sun', 'sky', 'gnd', 'fog', 'mw']) for (let i = 0; i < 3; i++) cur[key][i] += (t[key][i] - cur[key][i]) * k;
+  for (const key of ['den', 'shaft', 'lamp', 'wind', 'exp']) cur[key] += (t[key] - cur[key]) * k;
+};
+const modeEl = document.getElementById('mode');
+modeEl.addEventListener('pointerdown', e => { e.stopPropagation(); moodI = (moodI + 1) % 3; modeEl.textContent = MOODS[moodI].name + ' ›'; });
+
+// =====================================================================
+// interaction
+// =====================================================================
+let dragging = false, downX = 0, downY = 0, lastX = 0, lastY = 0, moved = 0, yawU = 0, pitchU = 0, lastInput = -10;
+canvas.addEventListener('pointerdown', e => { dragging = true; downX = lastX = e.clientX; downY = lastY = e.clientY; moved = 0; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY; lastX = e.clientX; lastY = e.clientY;
+  moved = Math.max(moved, Math.hypot(e.clientX - downX, e.clientY - downY));
+  yawU -= dx * 0.004; pitchU = Math.max(-0.7, Math.min(0.9, pitchU - dy * 0.003)); lastInput = T;
+});
+const endDrag = e => { if (!dragging) return; dragging = false; if (moved < 5) burst(); lastInput = T; };
+canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', () => { dragging = false; });
+
+const puffs = new Float32Array(32);
+const puffT = new Float32Array(8).fill(-100);
+function burst() {
+  misterBoost = 1;
+  for (let i = 0; i < 8; i++) puffT[i] = T + i * 0.08;
+  mistPS.manualEmitCount = SMALL ? 250 : 600;
+  const f = camera.getForwardRay(1).direction, c = [camera.position.x + f.x * 2.6, camera.position.y + f.y * 2.6 + 0.2, camera.position.z + f.z * 2.6];
+  let n = 0;
+  for (const b of flies) {
+    if (n >= 26) break;
+    if (b.active && rnd() < 0.5) continue;
+    b.active = true; b.p = [c[0] + rr(-0.2, 0.2), c[1] + rr(-0.2, 0.2), c[2] + rr(-0.2, 0.2)];
+    const a = rnd() * TAU; b.v = [Math.cos(a) * rr(1, 2.2), rr(0.4, 1.6), Math.sin(a) * rr(1, 2.2)]; b.tgt = pick(flowerSpots); b.ph = 0; n++;
+  }
+}
+
+// =====================================================================
+// animation
+// =====================================================================
+let T = 0, frame = 0;
+const START = 2.12;
+const hbState = { p: [5, 1.5, 3], tgt: [5, 1.5, 3], next: 0, look: [1, 0, 0] };
+const lampArr = [].concat(...LAMPS.map(l => [l[0], l[1] + 0.25, l[2]]));
+const tmpM = new B.Matrix();
+
+scene.onBeforeRenderObservable.add(() => {
+  const dt = Math.min(engine.getDeltaTime() / 1000, 0.05);
+  T += dt; frame++;
+  lerpMood(1 - Math.exp(-dt * 1.2));
+
+  // camera stroll
+  const ca = START + T * 0.02, cr = 5.25 + 0.2 * Math.sin(T * 0.06);
+  const px = cr * Math.cos(ca), pz = cr * Math.sin(ca), py = 1.62 + 0.05 * Math.sin(T * 0.7);
+  if (!dragging && T - lastInput > 3) { yawU *= 1 - dt * 0.4; pitchU *= 1 - dt * 0.4; }
+  const yaw = Math.atan2(-pz, -px) + 1.12 + 0.3 * Math.sin(T * 0.045) + yawU;
+  const pitch = 0.1 + 0.06 * Math.sin(T * 0.07) + pitchU;
+  camera.position.set(px, py, pz);
+  camera.setTarget(new B.Vector3(px + Math.cos(yaw) * Math.cos(pitch), py + Math.sin(pitch), pz + Math.sin(yaw) * Math.cos(pitch)));
+
+  // misters: periodic puffs + click boost
+  misterBoost = Math.max(0, misterBoost - dt * 0.25);
+  mistPS.emitRate = 25 + 400 * misterBoost;
+  for (let i = 0; i < 8; i++) {
+    const m = MISTERS[i], cyc = (T + i * 1.7) % 11, auto = cyc < 2.5 ? Math.sin(cyc / 2.5 * Math.PI) * 0.35 : 0;
+    const ck = T - puffT[i], click = ck > 0 && ck < 6 ? Math.sin(Math.min(1, ck / 0.6) * Math.PI / 2) * (1 - ck / 6) : 0;
+    const k = 0.4 + 0.6 * Math.min(1, Math.max(0, ck) / 4);
+    puffs[i * 4] = m[0] * (1 - 0.18 * k); puffs[i * 4 + 1] = m[1] - 0.6 * k; puffs[i * 4 + 2] = m[2] * (1 - 0.18 * k);
+    puffs[i * 4 + 3] = (auto + click * 1.6) * (1 - 0.6 * cur.mw[2]);
+  }
+  flyPS.emitRate = 70 * cur.mw[2];
+  fountainPS.color1.set(0.75 * (1 - cur.mw[2] * 0.7), 0.85 * (1 - cur.mw[2] * 0.7), 0.9 * (1 - cur.mw[2] * 0.65), 0.5);
+  mistPS.color1.set(0.8 * (1 - cur.mw[2] * 0.85), 0.85 * (1 - cur.mw[2] * 0.85), 0.85 * (1 - cur.mw[2] * 0.8), 0.07);
+
+  // butterflies
+  for (let i = 0; i < NB; i++) {
+    const b = flies[i];
+    if (!b.active) { setMat(i, [0, -50, 0], [0, 0, 1], 0.001); continue; }
+    b.ph += dt;
+    const to = sub(b.tgt, b.p), d = len3(to);
+    if (d < 0.4 || b.ph > 14) { b.tgt = add(pick(flowerSpots), [rr(-0.8, 0.8), rr(0.1, 1.2), rr(-0.8, 0.8)]); b.ph = 0; }
+    const wob = [Math.sin(T * 2.1 + i) * 0.9, Math.sin(T * 3.3 + i * 2) * 0.7, Math.cos(T * 1.7 + i * 3) * 0.9];
+    b.v = add(mul(b.v, 1 - dt * 1.2), mul(add(mul(norm(to), 1.4), wob), dt * 2.2));
+    b.p = add(b.p, mul(b.v, dt));
+    const r0 = Math.hypot(b.p[0], b.p[2]);
+    if (r0 > R - 0.8 && Math.abs(b.p[2]) > WW - 0.5) { b.p[0] *= (R - 0.8) / r0; b.p[2] *= (R - 0.8) / r0; }
+    b.p[1] = Math.max(0.4, Math.min(b.p[1], 7));
+    setMat(i, b.p, [b.v[0] + 1e-4, b.v[1] * 0.3, b.v[2]], b.s);
+  }
+  // hummingbird: dart between flowers, hover
+  if (T > hbState.next) { hbState.tgt = add(pick(flowerSpots), [rr(-0.15, 0.15), 0.1, rr(-0.15, 0.15)]); hbState.next = T + rr(2.5, 4.5); }
+  const hd = sub(hbState.tgt, hbState.p);
+  hbState.p = add(hbState.p, mul(hd, Math.min(1, dt * 2.5)));
+  const hv = add(hbState.p, [Math.sin(T * 5) * 0.01, Math.sin(T * 7) * 0.012, Math.cos(T * 4) * 0.01]);
+  if (len3(hd) > 0.05) hbState.look = norm(mix3(hbState.look, norm([hd[0], 0, hd[2]]), Math.min(1, dt * 4)));
+  hbMesh.position.set(hv[0], hv[1], hv[2]);
+  {
+    const fw = hbState.look, rt = hperp(fw), upv = cross(fw, rt);
+    // body axis (lathe y) points along forward-up; local +y -> fw tilted
+    const by = norm(add(mul(fw, 0.8), [0, 0.6, 0])), bz = norm(cross(rt, by));
+    B.Matrix.FromValuesToRef(rt[0], rt[1], rt[2], 0, by[0], by[1], by[2], 0, bz[0], bz[1], bz[2], 0, 0, 0, 0, 1, tmpM);
+    B.Quaternion.FromRotationMatrixToRef(tmpM, hbMesh.rotationQuaternion);
+    setMat(NB, add(hv, mul(by, 0.005)), mul(bz, -1), 0.07);
+    void upv;
+  }
+  bfMesh.thinInstanceBufferUpdated('matrix');
+
+  // uniforms
+  const cp = camera.position;
+  for (const m of mats) {
+    m.setFloat('time', T); m.setVector3('camPos', cp);
+    m.setVector3('sunDir', SUNV); m.setColor3('sunCol', C3(cur.sun)); m.setColor3('ambSky', C3(cur.sky)); m.setColor3('ambGnd', C3(cur.gnd));
+    m.setVector3('modeW', V3(cur.mw)); m.setFloat('lampK', cur.lamp); m.setFloat('windK', cur.wind);
+    m.setArray3('lampPos', lampArr); m.setArray4('crowns', crownU); m.setArray4('crownsB', crownBU);
+  }
+  IP.exposure = cur.exp;
+});
+const SUNV = new B.Vector3(SUN[0], SUN[1], SUN[2]);
+const C3 = a => new B.Color3(a[0], a[1], a[2]);
+const V3 = a => new B.Vector3(a[0], a[1], a[2]);
+const invView = new B.Matrix();
+volPP.onApply = eff => {
+  eff.setTexture('depthSampler', depthR.getDepthMap());
+  camera.getViewMatrix().invertToRef(invView);
+  eff.setMatrix('invView', invView);
+  const th = Math.tan(camera.fov / 2);
+  eff.setFloat2('tanF', th * engine.getAspectRatio(camera), th);
+  eff.setFloat2('nf', camera.minZ, camera.maxZ);
+  eff.setFloat('fogDen', cur.den); eff.setColor3('fogCol', C3(cur.fog)); eff.setFloat('shaftK', cur.shaft); eff.setFloat('frame', frame % 64);
+  eff.setFloat('time', T); eff.setVector3('camPos', camera.position); eff.setVector3('sunDir', SUNV); eff.setColor3('sunCol', C3(cur.sun));
+  eff.setColor3('ambSky', C3(cur.sky)); eff.setColor3('ambGnd', C3(cur.gnd)); eff.setVector3('modeW', V3(cur.mw)); eff.setFloat('lampK', cur.lamp);
+  eff.setArray3('lampPos', lampArr); eff.setArray4('crowns', crownU); eff.setArray4('crownsB', crownBU); eff.setArray4('puffs', Array.from(puffs));
+};
+
+depthR.getDepthMap().renderList = scene.meshes.filter(m => m !== bfMesh);
+// shortcut: crude adaptive resolution (drops render scale if the GPU can't keep up); no upscale back
+const baseScale = engine.getHardwareScalingLevel();
+let qT = 0, qN = 0, qLvl = 0;
+engine.runRenderLoop(() => {
+  scene.render();
+  qT += engine.getDeltaTime(); qN++;
+  if (qT > 2000) { const fps = qN * 1000 / qT; qT = qN = 0; if (fps < 38 && qLvl < 3 && T > 1.5) { qLvl++; engine.setHardwareScalingLevel(baseScale * (1 + 0.25 * qLvl)); } }
+});
+addEventListener('resize', () => engine.resize());
+</script>
+</body>
+</html>

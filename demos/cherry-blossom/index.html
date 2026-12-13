@@ -1,0 +1,1350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cherry Blossom Road — Three Wonders</title>
+<meta name="demo:title" content="Cherry Blossom Road">
+<meta name="demo:description" content="A tunnel of cherry trees in full bloom, with petals swirling in the spring wind.">
+<meta name="demo:tags" content="Curl noise, Instancing">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; touch-action: none; }
+  #ui { position: fixed; inset: 0; pointer-events: none; color: rgba(255,255,255,0.9);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+        font-weight: 200; }
+  #ui a { pointer-events: auto; position: absolute; top: 20px; left: 24px; color: rgba(255,255,255,0.75);
+          text-decoration: none; font-size: 13px; letter-spacing: 0.18em; text-shadow: 0 1px 8px rgba(0,0,0,0.5); }
+  #ui a:hover { color: #fff; }
+  .title { position: absolute; left: 24px; bottom: 26px; text-shadow: 0 0 24px rgba(0,0,0,0.45); }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(26px, 5vw, 54px); letter-spacing: 0.3em; text-transform: uppercase; }
+  .title p { margin: 8px 0 0 3px; font-size: 12px; letter-spacing: 0.16em; opacity: 0.55; }
+  #tod { pointer-events: auto; position: absolute; right: 22px; bottom: 26px; cursor: pointer; user-select: none;
+         padding: 9px 16px; border: 1px solid rgba(255,255,255,0.35); border-radius: 20px; background: rgba(0,0,0,0.18);
+         font-size: 12px; letter-spacing: 0.3em; text-transform: uppercase; color: rgba(255,255,255,0.88);
+         backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+  #tod:hover { background: rgba(0,0,0,0.3); }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="ui">
+  <a href="../../">← Gallery</a>
+  <div class="title">
+    <h1>Cherry Blossom Road</h1>
+    <p>Move to stir the petals · click for a gust · drag to look around · tap the label to change the hour</p>
+  </div>
+  <div id="tod">Day</div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { GPUComputationRenderer } from 'three/addons/misc/GPUComputationRenderer.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+
+const SMALL = innerWidth < 700;
+const P = 84;                       // world repeats every P metres along -z
+const TAU = Math.PI * 2;
+const NCARD = SMALL ? 750 : 1500;   // blossom cards per big tree
+const SIM = SMALL ? 128 : 192;      // petal storm = SIM*SIM petals
+const V3 = THREE.Vector3;
+
+// ---------- seeded random ----------
+let _s = 1;
+const srand = s => { _s = s | 0; };
+const rnd = () => { _s = _s + 0x6D2B79F5 | 0; let t = Math.imul(_s ^ _s >>> 15, 1 | _s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const rr = (a, b) => a + (b - a) * rnd();
+const randUnit = () => { const z = rr(-1, 1), a = rnd() * TAU, r = Math.sqrt(1 - z * z); return new V3(r * Math.cos(a), z, r * Math.sin(a)); };
+
+// ---------- renderer / scene ----------
+const DPR = Math.min(devicePixelRatio, 1.25);
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(DPR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0xaaaacc, 0.02);
+const camera = new THREE.PerspectiveCamera(58, innerWidth / innerHeight, 0.1, 600);
+
+const U = {
+  uTime: { value: 0 }, uGust: { value: 0 }, uWindDir: { value: new V3(0.85, 0, 0.45).normalize() },
+  uSunDir: { value: new V3(0, 1, 0) }, uSunCol: { value: new THREE.Color() }, uSkyCol: { value: new THREE.Color() },
+  uGroundCol: { value: new THREE.Color() }, uLantern: { value: 0 }, uZen: { value: new THREE.Color() },
+  uHor: { value: new THREE.Color() }, uNight: { value: 0 }, uHill: { value: new THREE.Color() },
+};
+const fogU = () => THREE.UniformsUtils.clone(THREE.UniformsLib.fog);
+
+const sun = new THREE.DirectionalLight(0xffffff, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(SMALL ? 1024 : 2048, SMALL ? 1024 : 2048);
+Object.assign(sun.shadow.camera, { left: -34, right: 34, top: 34, bottom: -34, near: 1, far: 160 });
+sun.shadow.bias = -0.0006; sun.shadow.intensity = 0.9; sun.shadow.normalBias = 0.04;
+scene.add(sun, sun.target);
+const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.5);
+scene.add(hemi);
+
+// ---------- shared GLSL ----------
+const COMMON = /* glsl */`
+uniform float uTime; uniform float uGust; uniform vec3 uWindDir; uniform float uLantern;
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec3 windOffset(vec3 p, float flex){
+  float w = sin(uTime*1.05 + p.x*0.31 + p.z*0.448799)*0.6 + sin(uTime*2.2 + p.z*0.897598 + p.y*0.7)*0.35;
+  vec3 o = uWindDir * (0.05 + 0.3*uGust) * (w + 0.9*uGust);
+  o.y += 0.025*sin(uTime*2.7 + p.x*1.3 + p.y)*(1.0 + 3.0*uGust);
+  return o * flex;
+}
+vec3 lanternLight(vec3 p, vec3 n){
+  if (uLantern < 0.004) return vec3(0.);
+  float acc = 0.;
+  float zc = floor((p.z + 3.5)/14. + 0.5)*14. - 3.5;
+  for (int k = -1; k <= 1; k++){
+    float z = zc + float(k)*14.;
+    float x = clamp(p.x, -4.0, 4.0);
+    vec3 q = vec3(x, 4.0 + 0.6*x*x/21.16 - 0.42, z);
+    vec3 d = q - p; float d2 = dot(d, d);
+    acc += (0.3 + 0.7*max(dot(n, d*inversesqrt(d2 + 1e-4)), 0.)) / (0.5 + d2);
+  }
+  return vec3(1.0, 0.48, 0.2) * acc * uLantern * 4.0;
+}`;
+const PROJ = /* glsl */`
+vec4 mvPosition = vec4(transformed, 1.0);
+#ifdef USE_INSTANCING
+mvPosition = instanceMatrix * mvPosition;
+#endif
+vec4 wpos_ = modelMatrix * mvPosition;
+wpos_.xyz += windOffset(wpos_.xyz, FLEX);
+CULL
+vWP = wpos_.xyz;
+mvPosition = viewMatrix * wpos_;
+gl_Position = projectionMatrix * mvPosition;`;
+const PETAL_SHAPE = /* glsl */`
+float petalMask(vec2 uv){
+  vec2 q = uv - 0.5; float y = uv.y;
+  float w = 0.5*pow(clamp(sin(3.14159*pow(clamp(y,0.,1.),0.72)),0.,1.),0.55);
+  float m = step(abs(q.x), w);
+  m *= 1.0 - step(0.84, y)*step(abs(q.x), (y - 0.84)*0.7);
+  return m;
+}`;
+
+let patchId = 0;
+function patch(mat, o = {}) {
+  const id = 'p' + (patchId++);
+  mat.customProgramCacheKey = () => id;
+  mat.onBeforeCompile = sh => {
+    for (const k of ['uTime', 'uGust', 'uWindDir', 'uLantern']) sh.uniforms[k] = U[k];
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\n' + COMMON + '\nvarying vec3 vWP;\n' + (o.vDecl || ''))
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n' + (o.vMain || ''))
+      .replace('#include <project_vertex>', PROJ.replace('FLEX', o.flex || '0.0').replace('CULL', o.cull ? `if (distance(wpos_.xz, cameraPosition.xz) > ${o.cull}.) wpos_.xyz = vec3(0., -100., 0.);` : ''));
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + COMMON + '\nvarying vec3 vWP;\n' + (o.fDecl || ''))
+      .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\nreflectedLight.indirectDiffuse += lanternLight(vWP, inverseTransformDirection(normal, viewMatrix)) * diffuseColor.rgb;');
+    if (o.fColor) sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', o.fColor);
+  };
+  return mat;
+}
+
+// ---------- procedural textures ----------
+function blossomTexture() {
+  const S = 512, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d');
+  srand(777);
+  // a few young leaves behind the flowers
+  for (let i = 0; i < 4; i++) {
+    const a = rnd() * TAU, r = rr(150, 200);
+    g.save(); g.translate(256 + Math.cos(a) * r, 256 + Math.sin(a) * r); g.rotate(a + Math.PI / 2 + rr(-0.5, 0.5));
+    g.beginPath(); g.ellipse(0, 0, 18, 44, 0, 0, TAU);
+    g.fillStyle = rnd() < 0.7 ? '#86b456' : '#a8c46a'; g.fill(); g.restore();
+  }
+  const fl = [];
+  for (let i = 0; i < 24; i++) { const a = rnd() * TAU, rad = Math.pow(rnd(), 0.6) * 175; fl.push({ x: 256 + Math.cos(a) * rad, y: 256 + Math.sin(a) * rad * 0.92, r: rr(44, 64), rot: rnd() * TAU, d: rnd(), sq: rr(0.55, 1) }); }
+  fl.sort((a, b) => a.d - b.d);
+  for (const f of fl) {
+    const sh = 0.72 + 0.28 * f.d;
+    const col = (r, gg, b, a = 1) => `rgba(${r * sh | 0},${gg * sh | 0},${b * sh | 0},${a})`;
+    g.save(); g.translate(f.x, f.y); g.rotate(f.rot); g.scale(1, f.sq);
+    for (let k = 0; k < 5; k++) {
+      g.save(); g.rotate(k * TAU / 5 + rr(-0.12, 0.12));
+      const L = f.r, W = f.r * 0.64;
+      g.beginPath(); g.moveTo(0, 0);
+      g.bezierCurveTo(W * 0.95, L * 0.25, W * 0.8, L * 0.95, W * 0.17, L);
+      g.lineTo(0, L * 0.85); g.lineTo(-W * 0.17, L);
+      g.bezierCurveTo(-W * 0.8, L * 0.95, -W * 0.95, L * 0.25, 0, 0);
+      const gr = g.createRadialGradient(0, 0, 0, 0, 0, L);
+      gr.addColorStop(0, col(220, 110, 148)); gr.addColorStop(0.16, col(248, 200, 215));
+      gr.addColorStop(0.6, col(255, 240, 245)); gr.addColorStop(1, col(255, 232, 240));
+      g.fillStyle = gr; g.fill();
+      g.strokeStyle = col(205, 130, 155, 0.22); g.lineWidth = 1;
+      for (let v = -1; v <= 1; v++) { g.beginPath(); g.moveTo(0, L * 0.1); g.quadraticCurveTo(v * W * 0.25, L * 0.5, v * W * 0.35, L * 0.85); g.stroke(); }
+      g.restore();
+    }
+    g.fillStyle = col(190, 60, 95); g.beginPath(); g.arc(0, 0, f.r * 0.1, 0, TAU); g.fill();
+    for (let k = 0; k < 16; k++) {
+      const a = rnd() * TAU, l = f.r * rr(0.28, 0.42);
+      g.strokeStyle = col(240, 200, 210, 0.9); g.lineWidth = 1.3;
+      g.beginPath(); g.moveTo(0, 0); g.lineTo(Math.cos(a) * l, Math.sin(a) * l); g.stroke();
+      g.fillStyle = rnd() < 0.5 ? col(236, 196, 120) : col(214, 96, 120);
+      g.beginPath(); g.arc(Math.cos(a) * l, Math.sin(a) * l, 2.6, 0, TAU); g.fill();
+    }
+    g.restore();
+  }
+  for (let i = 0; i < 9; i++) { // buds
+    const a = rnd() * TAU, r = rr(150, 205);
+    g.save(); g.translate(256 + Math.cos(a) * r, 256 + Math.sin(a) * r); g.rotate(a + Math.PI / 2);
+    g.beginPath(); g.ellipse(0, 0, 10, 15, 0, 0, TAU); g.fillStyle = '#ec8fb0'; g.fill(); g.restore();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return t;
+}
+function barkTexture() {
+  const S = 512, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d');
+  srand(99);
+  g.fillStyle = '#54463e'; g.fillRect(0, 0, S, S);
+  for (let i = 0; i < 2600; i++) { const v = rr(30, 80) | 0; g.fillStyle = `rgba(${v},${v * 0.85 | 0},${v * 0.75 | 0},0.35)`; g.fillRect(rnd() * S, rnd() * S, rr(1, 4), rr(6, 40)); }
+  for (let i = 0; i < 70; i++) { // cracks
+    let x = rnd() * S, y = rnd() * S; g.strokeStyle = 'rgba(12,9,8,0.8)'; g.lineWidth = rr(1, 3); g.beginPath(); g.moveTo(x, y);
+    for (let k = 0; k < 8; k++) { x += rr(-5, 5); y += rr(8, 22); g.lineTo(x, y); } g.stroke();
+  }
+  for (let i = 0; i < 40; i++) { const x = rnd() * S, y = rnd() * S, r = rr(10, 40); const gr = g.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, 'rgba(120,128,96,0.35)'); gr.addColorStop(1, 'rgba(120,128,96,0)'); g.fillStyle = gr; g.fillRect(x - r, y - r, 2 * r, 2 * r); }
+  for (let i = 0; i < 300; i++) { // horizontal lenticels typical of cherry bark
+    const x = rnd() * S, y = rnd() * S, w = rr(8, 34), h = rr(1.5, 3.5);
+    g.fillStyle = 'rgba(20,14,12,0.85)'; g.fillRect(x, y + h * 0.6, w, h);
+    g.fillStyle = 'rgba(150,132,118,0.75)'; g.fillRect(x, y, w, h * 0.7);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 4;
+  return t;
+}
+const blossomTex = blossomTexture();
+const barkTex = barkTexture();
+
+// ---------- tree growth ----------
+function growTree(sd) {
+  srand(sd);
+  const branches = [], anchors = [];
+  function grow(start, dir, len, r0, depth) {
+    const n = Math.max(3, Math.ceil(len / (depth === 0 ? 0.3 : 0.34)));
+    const step = len / n, d = dir.clone(), pts = [start.clone()], rads = [r0], dirs = [d.clone()];
+    let p = start.clone();
+    const taper = depth === 0 ? 0.35 : 0.5;
+    for (let i = 1; i <= n; i++) {
+      const j = depth === 0 ? 0.09 : 0.22;
+      d.x += rr(-j, j); d.y += rr(-j, j) * 0.8; d.z += rr(-j, j);
+      if (depth >= 2) d.y -= 0.035 * (depth - 1); else if (depth === 1) d.y -= 0.01;
+      d.normalize();
+      p = p.clone().addScaledVector(d, step);
+      // keep the path clear: limbs reaching over the road (local +x) must arch high
+      const clr = p.x > 1.6 ? 3.4 + (p.x - 1.6) * 0.4 : -9;
+      if (p.y < clr) { p.y += (clr - p.y) * 0.8; d.y = Math.max(d.y, 0.25); d.normalize(); }
+      pts.push(p); dirs.push(d.clone()); rads.push(r0 * (1 - taper * i / n));
+    }
+    branches.push({ pts, rads, depth });
+    if (depth >= 1) for (let i = 1; i <= n; i++) if (depth >= 2 || rnd() < 0.3)
+      anchors.push({ p: pts[i], d: depth, w: depth >= 4 ? 1 : depth === 3 ? 0.85 : depth === 2 ? 0.5 : 0.25 });
+    if (depth >= 4) return;
+    const nc = depth === 0 ? 4 + (rnd() < 0.5 ? 1 : 0) : depth === 1 ? 3 + (rnd() < 0.4 ? 1 : 0) : 2 + (rnd() < 0.55 ? 1 : 0);
+    for (let c = 0; c < nc; c++) {
+      let t, nd;
+      if (depth === 0) {
+        t = 1 - rnd() * 0.18;
+        const az = (c / nc) * TAU + rr(-0.35, 0.35), el = rr(0.6, 1.05);
+        nd = new V3(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az));
+        nd.x += 0.55; nd.normalize();
+      } else {
+        t = c === nc - 1 ? 1 : rr(0.3, 0.92);
+        const pd = dirs[Math.round(t * n)];
+        const perp = new V3(rr(-1, 1), rr(-1, 1), rr(-1, 1)).cross(pd).normalize();
+        nd = pd.clone().applyAxisAngle(perp, c === nc - 1 ? rr(0.1, 0.35) : rr(0.45, 0.85));
+        if (depth === 1) nd.y += 0.15;
+        nd.normalize();
+      }
+      const i0 = Math.round(t * n);
+      grow(pts[i0], nd, depth === 0 ? rr(4.2, 6.0) : len * rr(0.5, 0.7), rads[i0] * (depth === 0 ? 0.78 : 0.72), depth + 1);
+    }
+  }
+  grow(new V3(0, -0.3, 0), new V3(0.22, 1, rr(-0.12, 0.12)).normalize(), rr(2.6, 3.3), rr(0.33, 0.4), 0);
+  return { branches, anchors };
+}
+
+function trunkGeometry(branches) {
+  const pos = [], nor = [], uv = [], col = [], idx = [];
+  const up = new V3(0, 1, 0), X = new V3(1, 0, 0);
+  for (const b of branches) {
+    const segs = b.depth === 0 ? 14 : b.depth === 1 ? 9 : b.depth === 2 ? 7 : 5;
+    const n = b.pts.length, T = [];
+    for (let i = 0; i < n; i++) T.push(b.pts[Math.min(n - 1, i + 1)].clone().sub(b.pts[Math.max(0, i - 1)]).normalize());
+    const N = new V3().crossVectors(T[0], Math.abs(T[0].y) < 0.9 ? up : X).normalize();
+    const base = pos.length / 3, ph = rnd() * TAU;
+    let vlen = 0;
+    for (let i = 0; i < n; i++) {
+      if (i > 0) { N.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(T[i - 1], T[i])).normalize(); vlen += b.pts[i].distanceTo(b.pts[i - 1]); }
+      const B = new V3().crossVectors(T[i], N), p = b.pts[i], r = b.rads[i];
+      const around = Math.max(1, Math.round(TAU * r / 0.45));
+      for (let s = 0; s <= segs; s++) {
+        const a = s / segs * TAU;
+        let R = r;
+        if (b.depth === 0) R *= 1 + Math.exp(-Math.max(p.y, 0) * 2.4) * (0.85 + 0.4 * Math.sin(a * 5 + ph));
+        if (b.depth <= 1) R *= 1 + 0.08 * Math.sin(a * 3 + i * 0.9 + ph) + 0.05 * Math.sin(a * 7 - i * 1.7);
+        const dir = new V3().addScaledVector(N, Math.cos(a)).addScaledVector(B, Math.sin(a));
+        pos.push(p.x + dir.x * R, p.y + dir.y * R, p.z + dir.z * R);
+        nor.push(dir.x, dir.y, dir.z);
+        uv.push(s / segs * around, vlen / 0.9);
+        const moss = b.depth <= 1 ? Math.max(0, dir.y) * 0.55 + (b.depth === 0 ? Math.exp(-Math.max(p.y, 0) * 1.2) * 0.5 : 0) : 0;
+        const tip = b.depth >= 3 ? 0.25 : 0;
+        col.push(1 - moss * 0.35 + tip, 1 + moss * 0.1 + tip * 0.3, 1 - moss * 0.5 + tip * 0.2);
+      }
+    }
+    for (let i = 0; i < n - 1; i++) for (let s = 0; s < segs; s++) {
+      const a = base + i * (segs + 1) + s, c = a + segs + 1;
+      idx.push(a, a + 1, c, c, a + 1, c + 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx);
+  return g;
+}
+
+function blossomCards(anchors, count) {
+  const c = new V3(); let wsum = 0;
+  for (const a of anchors) { c.addScaledVector(a.p, a.w); wsum += a.w; }
+  c.multiplyScalar(1 / wsum);
+  const rad = new V3();
+  for (const a of anchors) { const d = a.p.clone().sub(c); rad.x += d.x * d.x * a.w; rad.y += d.y * d.y * a.w; rad.z += d.z * d.z * a.w; }
+  rad.multiplyScalar(1 / wsum); rad.set(Math.sqrt(rad.x), Math.sqrt(rad.y), Math.sqrt(rad.z)).multiplyScalar(1.7);
+  const cum = []; let acc = 0;
+  for (const a of anchors) { acc += a.w; cum.push(acc); }
+  const Z = new V3(0, 0, 1), q = new THREE.Quaternion(), q2 = new THREE.Quaternion();
+  const cards = [];
+  for (let i = 0; i < count; i++) {
+    const x = rnd() * acc; let lo = 0, hi = cum.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (cum[m] < x) lo = m + 1; else hi = m; }
+    const a = anchors[lo];
+    const p = a.p.clone().addScaledVector(randUnit(), (a.d >= 3 ? 0.42 : 0.3) * Math.cbrt(rnd()));
+    const rel = p.clone().sub(c).divide(rad);
+    const vol = rel.clone().divide(rad).normalize();
+    const ao = Math.min(1, rel.length() / 1.1);
+    const nrm = vol.clone().multiplyScalar(0.9).add(randUnit()).normalize();
+    q.setFromUnitVectors(Z, nrm); q2.setFromAxisAngle(Z, rnd() * TAU); q.multiply(q2);
+    const s = rr(0.5, 0.92);
+    cards.push({ m: new THREE.Matrix4().compose(p, q.clone(), new V3(s, s, s)), vol, ao, tj: rnd() });
+  }
+  return cards;
+}
+
+const NV = SMALL ? 4 : 6;
+const variants = [];
+for (let v = 0; v < NV; v++) {
+  const t = growTree(1000 + v * 37);
+  variants.push({ geo: trunkGeometry(t.branches), cards: blossomCards(t.anchors, NCARD) });
+}
+
+// ---------- tree placement (one period) ----------
+const trees = [];
+srand(4242);
+for (let k = 0; k < 12; k++) {
+  trees.push({ v: (k * 5 + 1) % NV, x: -6.3 + rr(-0.4, 0.4), z: -k * 7 - rr(0.2, 1.2), ry: rr(-0.5, 0.5), s: rr(0.95, 1.12), n: 1, pink: rnd() });
+  trees.push({ v: (k * 5 + 3) % NV, x: 6.1 + rr(-0.3, 0.3), z: -k * 7 - 3.5 + rr(-0.6, 0.6), ry: Math.PI + rr(-0.5, 0.5), s: rr(0.92, 1.1), n: 1, pink: rnd() });
+}
+for (let k = 0; k < 10; k++) trees.push({ v: k % NV, x: 20 + rr(-1, 1), z: -k * 8.4 - rr(0, 2), ry: Math.PI + rr(-0.6, 0.6), s: rr(0.8, 0.95), n: 0.55, pink: rnd() });
+for (let k = 0; k < 8; k++) trees.push({ v: (k + 2) % NV, x: -15 + rr(-1.5, 1.5), z: -k * 10.5 - rr(0, 3), ry: rr(-0.8, 0.8), s: rr(0.9, 1.05), n: 0.5, pink: rnd() });
+
+// ---------- materials ----------
+const barkMat = patch(new THREE.MeshStandardMaterial({ map: barkTex, bumpMap: barkTex, bumpScale: 2.5, roughness: 0.95, vertexColors: true, color: 0xd0c0b8 }), { flex: 'smoothstep(2.5, 9.0, wpos_.y)' });
+
+const blossomMat = new THREE.ShaderMaterial({
+  uniforms: { ...fogU(), ...U, map: { value: blossomTex } },
+  fog: true, side: THREE.DoubleSide, alphaToCoverage: true,
+  vertexShader: COMMON + /* glsl */`
+    attribute vec4 aVol; attribute float aTint;
+    varying vec2 vUv; varying vec3 vN, vVol, vW; varying float vAo, vTint;
+    #include <fog_pars_vertex>
+    void main(){
+      vUv = uv;
+      mat4 m = modelMatrix * instanceMatrix;
+      vec3 anchor = (m * vec4(0.,0.,0.,1.)).xyz;
+      vec4 wp = m * vec4(position, 1.);
+      float flex = smoothstep(2.5, 9.0, anchor.y);
+      wp.xyz += windOffset(anchor, flex);
+      wp.xyz += uGust * flex * 0.07 * vec3(sin(uTime*17.+anchor.x*3.), sin(uTime*13.+anchor.z*4.), sin(uTime*19.+anchor.y*5.));
+      vN = normalize(mat3(m) * vec3(0.,0.,1.));
+      vVol = normalize(mat3(modelMatrix) * aVol.xyz); vAo = aVol.w; vTint = aTint; vW = wp.xyz;
+      vec4 mvPosition = viewMatrix * wp;
+      gl_Position = projectionMatrix * mvPosition;
+      #include <fog_vertex>
+    }`,
+  fragmentShader: COMMON + /* glsl */`
+    uniform sampler2D map; uniform vec3 uSunDir, uSunCol, uSkyCol, uGroundCol;
+    varying vec2 vUv; varying vec3 vN, vVol, vW; varying float vAo, vTint;
+    #include <fog_pars_fragment>
+    void main(){
+      vec4 tex = texture2D(map, vUv);
+      float lod = log2(max(max(fwidth(vUv.x), fwidth(vUv.y)) * 512., 1.));
+      float a = tex.a * (1. + lod * 0.28);
+      if (a < 0.32) discard;
+      vec3 V = normalize(vW - cameraPosition);
+      vec3 cn = gl_FrontFacing ? vN : -vN;
+      vec3 N = normalize(mix(cn, vVol, 0.65));
+      float wrap = clamp((dot(N, uSunDir) + 0.45) / 1.45, 0., 1.);
+      float shade = mix(0.45, 1., smoothstep(0.15, 0.95, vAo)) * (0.55 + 0.45*smoothstep(-0.4, 0.6, dot(vVol, uSunDir)));
+      float back = pow(clamp(dot(V, uSunDir), 0., 1.), 3.) * (0.35 + 0.65*vAo);
+      vec3 alb = tex.rgb * mix(vec3(1.), vec3(1.0, 0.72, 0.82), vTint);
+      vec3 sky = mix(uGroundCol, uSkyCol, vVol.y*0.5 + 0.5) * mix(0.55, 1., vAo);
+      vec3 col = alb * (uSunCol * wrap * shade + sky * 1.35) + alb * uSunCol * back * vec3(1.0, 0.8, 0.82) * 0.9;
+      col += alb * (uSunCol * 0.12 + uSkyCol * 0.15);
+      col += alb * lanternLight(vW, N);
+      gl_FragColor = vec4(col, smoothstep(0.32, 0.6, a));
+      #include <fog_fragment>
+    }`,
+});
+const blossomDepthMat = new THREE.MeshDepthMaterial({ map: blossomTex, alphaTest: 0.8, depthPacking: THREE.RGBADepthPacking, side: THREE.DoubleSide });
+// only ~45% of the cards cast shadows: lets dappled sun reach the road and halves the shadow pass
+blossomDepthMat.onBeforeCompile = sh => {
+  sh.vertexShader = sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\nif (fract(float(gl_InstanceID) * 0.618034) > 0.45) gl_Position = vec4(0., 0., -2., 1.);');
+};
+
+// ---------- build per-period instanced data ----------
+const trunkData = variants.map(() => []);
+let nCards = 0;
+for (const t of trees) nCards += Math.floor(NCARD * t.n);
+const cardM = new Float32Array(nCards * 16), cardVol = new Float32Array(nCards * 4), cardTint = new Float32Array(nCards);
+{
+  let ci = 0;
+  const M = new THREE.Matrix4(), q = new THREE.Quaternion(), tmp = new THREE.Matrix4(), v = new V3();
+  for (const t of trees) {
+    q.setFromAxisAngle(new V3(0, 1, 0), t.ry);
+    M.compose(new V3(t.x, 0, t.z), q, new V3(t.s, t.s, t.s));
+    trunkData[t.v].push(M.clone());
+    const cards = variants[t.v].cards, n = Math.floor(NCARD * t.n);
+    for (let i = 0; i < n; i++) {
+      const c = cards[i];
+      tmp.multiplyMatrices(M, c.m); tmp.toArray(cardM, ci * 16);
+      v.copy(c.vol).applyQuaternion(q);
+      cardVol.set([v.x, v.y, v.z, c.ao], ci * 4);
+      cardTint[ci] = Math.min(1, Math.max(0, t.pink * 0.75 + (c.tj - 0.5) * 0.5));
+      ci++;
+    }
+  }
+}
+const cardGeo = new THREE.PlaneGeometry(1, 1);
+cardGeo.setAttribute('aVol', new THREE.InstancedBufferAttribute(cardVol, 4));
+cardGeo.setAttribute('aTint', new THREE.InstancedBufferAttribute(cardTint, 1));
+const cardMatrixAttr = new THREE.InstancedBufferAttribute(cardM, 16);
+
+// ---------- ground ----------
+const hx = x => {
+  if (x < -3.4) return 0.05 + Math.max(0, (-x - 10)) * 0.02;
+  if (x <= 3.4) return 0.02 * (1 - (x / 3.4) ** 2);
+  if (x <= 9.3) return 0.05;
+  if (x < 9.37) return 0.05 - (x - 9.3) / 0.07 * 0.65;
+  if (x < 15.95) return -0.6 - 0.12 * Math.sin((x - 9.37) / 6.58 * Math.PI);
+  if (x < 16.05) return -0.6 + (x - 15.95) / 0.1 * 0.7;
+  return 0.1 + (x - 16.05) * 0.02;
+};
+const groundGeo = (() => {
+  const xs = [];
+  for (let x = -44; x < -12; x += 2) xs.push(x);
+  for (let x = -12; x < 9.25; x += 0.5) xs.push(x);
+  xs.push(9.3, 9.37, 9.6, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 15.95, 16.05, 16.4);
+  for (let x = 17; x <= 50; x += 1.5) xs.push(x);
+  const pos = [], idx = [], nz = 85;
+  for (let j = 0; j < nz; j++) for (const x of xs) pos.push(x, hx(x), -j);
+  const nx = xs.length;
+  for (let j = 0; j < nz - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const a = j * nx + i, b = a + nx;
+    idx.push(a, a + 1, b, b, a + 1, b + 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx); g.computeVertexNormals();
+  return g;
+})();
+const groundMat = patch(new THREE.MeshStandardMaterial({ roughness: 1 }), {
+  vDecl: 'varying vec3 vLocal;', vMain: 'vLocal = position;',
+  fDecl: /* glsl */`
+    varying vec3 vLocal;
+    float pnoise(vec2 p, float per){
+      vec2 i = floor(p), f = fract(p); vec2 u = f*f*(3.-2.*f);
+      float y0 = mod(i.y, per), y1 = mod(i.y + 1., per);
+      return mix(mix(hash12(vec2(i.x, y0)), hash12(vec2(i.x+1., y0)), u.x), mix(hash12(vec2(i.x, y1)), hash12(vec2(i.x+1., y1)), u.x), u.y);
+    }
+    vec4 petals(vec2 p, float dens){
+      vec2 g = p / 0.105; vec2 ci = floor(g);
+      vec4 res = vec4(0.);
+      for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++){
+        vec2 c = ci + vec2(float(i), float(j));
+        vec2 cw = vec2(c.x, mod(c.y, 800.));
+        float h = hash12(cw); if (h > dens) continue;
+        float h2 = hash12(cw + 17.1), h3 = hash12(cw + 41.7);
+        vec2 q = g - (c + 0.5 + (vec2(h2, h3) - 0.5) * 0.8);
+        float a = h2 * 6.283; q = mat2(cos(a), -sin(a), sin(a), cos(a)) * q;
+        q /= vec2(0.36, 0.46);
+        vec2 uv = q * 0.5 + 0.5;
+        if (uv.y < 0. || uv.y > 1.) continue;
+        float w = 0.5*pow(clamp(sin(3.14159*pow(uv.y, 0.72)), 0., 1.), 0.55);
+        if (abs(q.x) * 0.5 > w) continue;
+        if (uv.y > 0.84 && abs(q.x)*0.5 < (uv.y - 0.84)*0.7) continue;
+        vec3 pc = mix(vec3(1.0, 0.82, 0.84), vec3(0.95, 0.52, 0.62), h3*h3);
+        pc = mix(pc, vec3(0.62, 0.45, 0.4), step(0.93, fract(h*13.7)));
+        res = vec4(pc * (0.85 + 0.3*uv.y), 1.);
+      }
+      float fw = fwidth(g.x);
+      return mix(res, vec4(1.0, 0.76, 0.78, dens * 0.55), smoothstep(0.2, 0.8, fw));
+    }
+    vec3 groundColor(vec3 lp){
+      float x = lp.x, z = lp.z;
+      float n1 = pnoise(vec2(x, z) * 0.5, 42.), n2 = pnoise(vec2(x, z) * 2., 168.), n3 = pnoise(vec2(x, z) * 8., 672.);
+      vec3 path = vec3(0.46, 0.38, 0.29) * (0.78 + 0.25*n2 + 0.2*n3);
+      path = mix(path, vec3(0.22, 0.19, 0.16), smoothstep(0.55, 0.0, abs(abs(x) - 1.0)) * 0.25 * n1);
+      vec3 grass = mix(vec3(0.05, 0.13, 0.02), vec3(0.18, 0.3, 0.05), n1*0.6 + n3*0.4);
+      float edge = 3.35 + 0.35*(n1 - 0.5) + 0.15*(n3 - 0.5);
+      vec3 c = mix(path, grass, smoothstep(edge - 0.12, edge + 0.12, abs(x)));
+      if (x > 9.28 && x < 16.08){
+        if (x < 9.39 || x > 15.93){
+          vec2 bq = vec2(z / 0.55 + floor(lp.y / 0.22) * 0.5, lp.y / 0.22);
+          vec2 f = fract(bq);
+          float mortar = smoothstep(0.0, 0.06, f.x) * smoothstep(1.0, 0.94, f.x) * smoothstep(0.0, 0.1, f.y) * smoothstep(1.0, 0.9, f.y);
+          float bh = hash12(floor(vec2(bq.x, mod(bq.y, 200.))) );
+          c = mix(vec3(0.05, 0.05, 0.045), vec3(0.24, 0.23, 0.21) * (0.7 + 0.5*bh), mortar);
+          c = mix(c, vec3(0.06, 0.1, 0.04), smoothstep(-0.15, -0.35, lp.y) * 0.7);
+        } else c = vec3(0.06, 0.055, 0.04);
+        return c;
+      }
+      float dens = 0.18 + 0.45*smoothstep(2.0, 3.5, abs(x))*smoothstep(9.0, 5.0, abs(x)) + 0.3*n1;
+      if (x < -9.0 || x > 16.0) dens *= 0.35;
+      vec4 pet = petals(vec2(x, z), dens);
+      return mix(c, pet.rgb, pet.a);
+    }`,
+  fColor: 'diffuseColor.rgb = groundColor(vLocal);',
+});
+
+// ---------- grass, flowers, rapeseed ----------
+function bladeTuft(nb, hgt, seedv) {
+  srand(seedv);
+  const pos = [], col = [], nor = [], idx = [];
+  for (let b = 0; b < nb; b++) {
+    const a = rnd() * TAU, ox = rr(-0.07, 0.07), oz = rr(-0.07, 0.07), h = hgt * rr(0.6, 1.1), w = rr(0.012, 0.02), lean = rr(0.05, 0.25);
+    const dx = Math.cos(a), dz = Math.sin(a), base = pos.length / 3;
+    const tipC = rnd() < 0.3 ? [0.4, 0.55, 0.1] : [0.22, 0.42, 0.07];
+    for (let s = 0; s <= 3; s++) {
+      const t = s / 3, ww = w * (1 - t * 0.9), off = lean * t * t * h;
+      for (const side of [-1, 1]) {
+        pos.push(ox + dx * off - dz * ww * side, h * t, oz + dz * off + dx * ww * side);
+        col.push(0.04 + (tipC[0] - 0.04) * t, 0.09 + (tipC[1] - 0.09) * t, 0.02 + (tipC[2] - 0.02) * t);
+        nor.push(dx * 0.3, 0.95, dz * 0.3);
+      }
+    }
+    for (let s = 0; s < 3; s++) { const i = base + s * 2; idx.push(i, i + 1, i + 2, i + 2, i + 1, i + 3); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx);
+  return g;
+}
+const grassGeo = bladeTuft(7, 0.34, 5);
+const grassMat = patch(new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.9 }), { flex: 'position.y * 2.2', cull: 36 });
+function scatter(n, zones, sMin, sMax, seedv, yOff = 0) {
+  srand(seedv);
+  const arr = new Float32Array(n * 16), M = new THREE.Matrix4(), q = new THREE.Quaternion();
+  let tot = 0; for (const z of zones) tot += z[2];
+  for (let i = 0; i < n; i++) {
+    let r = rnd() * tot, zz = zones[0];
+    for (const z of zones) { if (r < z[2]) { zz = z; break; } r -= z[2]; }
+    const x = rr(zz[0], zz[1]), s = rr(sMin, sMax);
+    q.setFromAxisAngle(new V3(0, 1, 0), rnd() * TAU);
+    M.compose(new V3(x, hx(x) + yOff, -rnd() * P), q, new V3(s, s * rr(0.8, 1.25), s)).toArray(arr, i * 16);
+  }
+  return new THREE.InstancedBufferAttribute(arr, 16);
+}
+const NG = SMALL ? 5000 : 11000;
+const grassAttr = scatter(NG, [[-8.8, -3.45, 4], [3.5, 9.2, 4.5], [-30, -8.8, 3], [16.2, 32, 3]], 0.7, 1.35, 11);
+
+// small wildflowers
+const flowerGeo = (() => {
+  const parts = [];
+  const stem = new THREE.CylinderGeometry(0.004, 0.005, 0.16, 3); stem.translate(0, 0.08, 0);
+  const head = new THREE.CircleGeometry(0.03, 7); head.rotateX(-Math.PI / 2 + 0.3); head.translate(0, 0.16, 0);
+  const sc = new Float32Array(stem.attributes.position.count * 3).fill(0); for (let i = 0; i < sc.length; i += 3) { sc[i] = 0.12; sc[i + 1] = 0.25; sc[i + 2] = 0.05; }
+  stem.setAttribute('color', new THREE.BufferAttribute(sc, 3));
+  head.setAttribute('color', new THREE.BufferAttribute(new Float32Array(head.attributes.position.count * 3).fill(1), 3));
+  parts.push(stem.toNonIndexed(), head.toNonIndexed());
+  for (const p of parts) p.deleteAttribute('uv');
+  return mergeGeometries(parts);
+})();
+const flowerMat = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, side: THREE.DoubleSide }), { flex: 'position.y * 1.5', cull: 28 });
+const NF = SMALL ? 1500 : 3200;
+const flowerAttr = scatter(NF, [[-8.5, -3.6, 1], [3.6, 9.1, 1], [16.3, 22, 0.6]], 0.8, 1.3, 12);
+const flowerCol = (() => {
+  srand(13); const a = new Float32Array(NF * 3), pal = [[1, 0.78, 0.05], [0.55, 0.3, 0.85], [1, 1, 0.95], [1, 0.82, 0.1]];
+  for (let i = 0; i < NF; i++) a.set(pal[Math.floor(rnd() * pal.length)], i * 3);
+  return new THREE.InstancedBufferAttribute(a, 3);
+})();
+
+// rapeseed (canola) clumps
+const rapeGeo = (() => {
+  srand(21);
+  const parts = [];
+  const stem = new THREE.CylinderGeometry(0.008, 0.012, 0.8, 4); stem.translate(0, 0.4, 0);
+  const paint = (g, c) => { const a = new Float32Array(g.attributes.position.count * 3); for (let i = 0; i < a.length; i += 3) a.set(c, i); g.setAttribute('color', new THREE.BufferAttribute(a, 3)); g.deleteAttribute('uv'); return g.index ? g.toNonIndexed() : g; };
+  parts.push(paint(stem, [0.12, 0.3, 0.05]));
+  for (let i = 0; i < 4; i++) { const l = new THREE.PlaneGeometry(0.09, 0.3); l.translate(0, 0.15, 0); l.rotateX(rr(0.5, 1.0)); l.rotateY(rnd() * TAU); l.translate(0, rr(0.05, 0.3), 0); parts.push(paint(l, [0.16, 0.36, 0.06])); }
+  for (let i = 0; i < 9; i++) { const b = new THREE.OctahedronGeometry(rr(0.035, 0.055), 0); const a = rnd() * TAU, r = rr(0, 0.08); b.translate(Math.cos(a) * r, rr(0.72, 0.9), Math.sin(a) * r); parts.push(paint(b, [1.0, 0.78, 0.05])); }
+  for (const p of parts) { const n = p.attributes.normal.array; for (let i = 1; i < n.length; i += 3) n[i] = Math.abs(n[i]) * 0.5 + 0.5; }
+  return mergeGeometries(parts);
+})();
+const NR = SMALL ? 1400 : 3000;
+const rapeAttr = scatter(NR, [[-17, -8.6, 2], [16.4, 23, 1.2]], 0.75, 1.2, 22);
+const rapeMat = patch(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, side: THREE.DoubleSide }), { flex: 'position.y * 0.25', cull: 55 });
+
+// ---------- railing ----------
+const woodMat = patch(new THREE.MeshStandardMaterial({ color: 0x4a2e1c, roughness: 0.8 }));
+const postGeo = new THREE.BoxGeometry(0.11, 1.05, 0.11); postGeo.translate(0, 0.52, 0);
+const postAttr = (() => { const a = new Float32Array(40 * 16), M = new THREE.Matrix4(); for (let i = 0; i < 40; i++) M.makeTranslation(8.75, 0.03, -i * 2.1 - 1).toArray(a, i * 16); return new THREE.InstancedBufferAttribute(a, 16); })();
+const railGeo = mergeGeometries([new THREE.BoxGeometry(0.07, 0.09, P).translate(8.75, 1.02, -P / 2), new THREE.BoxGeometry(0.05, 0.06, P).translate(8.75, 0.58, -P / 2)]);
+
+// ---------- bicycle ----------
+const bike = (() => {
+  const groups = { frame: [], tire: [], metal: [], saddle: [], basket: [] };
+  const up = new V3(0, 1, 0);
+  const tube = (g, a, b, r, seg = 8) => {
+    const d = b.clone().sub(a), L = d.length();
+    const c = new THREE.CylinderGeometry(r, r, L, seg, 1);
+    c.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(up, d.normalize()));
+    c.translate((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
+    groups[g].push(c);
+  };
+  const v = (x, y, z) => new V3(x, y, z);
+  const R = v(0, 0.34, 0.52), F = v(0, 0.34, -0.56), BB = v(0, 0.3, 0.05), S = v(0, 0.86, 0.25), Ht = v(0, 0.98, -0.4), Hb = v(0, 0.72, -0.44);
+  for (const c of [R, F]) {
+    const tire = new THREE.TorusGeometry(0.32, 0.024, 8, 40); tire.rotateY(Math.PI / 2); tire.translate(c.x, c.y, c.z); groups.tire.push(tire);
+    const rim = new THREE.TorusGeometry(0.295, 0.008, 4, 40); rim.rotateY(Math.PI / 2); rim.translate(c.x, c.y, c.z); groups.metal.push(rim);
+    for (let k = 0; k < 18; k++) { const a = k / 18 * TAU; tube('metal', c.clone().add(v(k % 2 ? 0.02 : -0.02, 0, 0)), c.clone().add(v(0, Math.sin(a) * 0.29, Math.cos(a) * 0.29)), 0.0022, 3); }
+    const fender = new THREE.TorusGeometry(0.35, 0.022, 4, 24, Math.PI * 0.8); fender.rotateY(Math.PI / 2); fender.rotateX(c === R ? -0.25 : 0.25 - Math.PI * 0.0); fender.translate(c.x, c.y, c.z); groups.frame.push(fender);
+  }
+  tube('frame', BB, R, 0.016); tube('frame', S.clone().lerp(BB, 0.15), R, 0.014); tube('frame', BB, S, 0.022);
+  tube('frame', Hb, v(0, 0.42, -0.15), 0.024); tube('frame', v(0, 0.42, -0.15), BB, 0.024); tube('frame', Ht, Hb, 0.026);
+  tube('frame', Hb, F.clone().add(v(0.05, 0, 0)), 0.012); tube('frame', Hb, F.clone().add(v(-0.05, 0, 0)), 0.012);
+  tube('metal', S, v(0, 0.95, 0.28), 0.012); tube('metal', Ht, v(0, 1.06, -0.37), 0.012);
+  tube('metal', v(-0.3, 1.06, -0.25), v(0.3, 1.06, -0.25), 0.011); tube('metal', v(-0.12, 1.06, -0.37), v(0.12, 1.06, -0.37), 0.011);
+  tube('saddle', v(-0.27, 1.06, -0.25), v(-0.36, 1.06, -0.2), 0.02); tube('saddle', v(0.27, 1.06, -0.25), v(0.36, 1.06, -0.2), 0.02);
+  const seat = new THREE.SphereGeometry(0.1, 12, 8); seat.scale(0.75, 0.32, 1.3); seat.translate(0, 0.98, 0.3); groups.saddle.push(seat);
+  const ring = new THREE.TorusGeometry(0.09, 0.01, 4, 20); ring.rotateY(Math.PI / 2); ring.translate(0.03, 0.3, 0.05); groups.metal.push(ring);
+  tube('metal', v(0.06, 0.3, 0.05), v(0.08, 0.2, 0.12), 0.01); tube('metal', v(-0.06, 0.3, 0.05), v(-0.08, 0.4, -0.02), 0.01);
+  // wicker basket with a bunch of flowers
+  const bw = 0.36, bh = 0.24, bd = 0.28, bc = v(0, 1.0, -0.66);
+  for (let i = 0; i <= 6; i++) { const t = i / 6 - 0.5; tube('basket', bc.clone().add(v(t * bw, -bh / 2, -bd / 2)), bc.clone().add(v(t * bw, bh / 2, -bd / 2)), 0.006, 3); tube('basket', bc.clone().add(v(t * bw, -bh / 2, bd / 2)), bc.clone().add(v(t * bw, bh / 2, bd / 2)), 0.006, 3); }
+  for (let i = 0; i <= 4; i++) { const y = i / 4 - 0.5; groups.basket.push(new THREE.BoxGeometry(bw + 0.01, 0.018, 0.012).translate(bc.x, bc.y + y * bh, bc.z - bd / 2), new THREE.BoxGeometry(bw + 0.01, 0.018, 0.012).translate(bc.x, bc.y + y * bh, bc.z + bd / 2), new THREE.BoxGeometry(0.012, 0.018, bd).translate(bc.x - bw / 2, bc.y + y * bh, bc.z), new THREE.BoxGeometry(0.012, 0.018, bd).translate(bc.x + bw / 2, bc.y + y * bh, bc.z)); }
+  groups.basket.push(new THREE.BoxGeometry(bw, 0.01, bd).translate(bc.x, bc.y - bh / 2, bc.z));
+  tube('metal', Ht, bc.clone().add(v(0, -bh / 2, bd / 2)), 0.008);
+  const mats = {
+    frame: new THREE.MeshStandardMaterial({ color: 0x6fc9b2, roughness: 0.35, metalness: 0.1 }),
+    tire: new THREE.MeshStandardMaterial({ color: 0x141414, roughness: 0.9 }),
+    metal: new THREE.MeshStandardMaterial({ color: 0xb8b8bc, roughness: 0.3, metalness: 0.6 }),
+    saddle: new THREE.MeshStandardMaterial({ color: 0x5a3220, roughness: 0.6 }),
+    basket: new THREE.MeshStandardMaterial({ color: 0xa67a45, roughness: 0.85 }),
+  };
+  const M = new THREE.Matrix4().compose(new V3(8.2, 0.05, -21), new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0.04, -0.2)), new V3(1, 1, 1));
+  const out = [];
+  for (const k in groups) {
+    const g = mergeGeometries(groups[k].map(x => { x.deleteAttribute('uv'); return x.index ? x.toNonIndexed() : x; }));
+    g.applyMatrix4(M);
+    out.push([g, patch(mats[k])]);
+  }
+  // bouquet in the basket
+  const bouquet = new THREE.IcosahedronGeometry(0.06, 0), bq = [];
+  srand(3);
+  for (let i = 0; i < 9; i++) bq.push(bouquet.clone().translate(rr(-0.12, 0.12), 1.15 + rr(0, 0.08), -0.66 + rr(-0.09, 0.09)));
+  const bg = mergeGeometries(bq); bg.applyMatrix4(M);
+  out.push([bg, patch(new THREE.MeshStandardMaterial({ color: 0xffd1dc, roughness: 0.8 }))]);
+  return out;
+})();
+
+// ---------- lanterns ----------
+const lanternGeo = (() => {
+  const prof = [];
+  for (let i = 0; i <= 16; i++) { const t = i / 16, y = -0.69 + t * 0.54; prof.push(new THREE.Vector2(Math.max(0.035, Math.sin(t * Math.PI) * 0.2), y)); }
+  const body = new THREE.LatheGeometry(prof, 18);
+  const top = new THREE.CylinderGeometry(0.07, 0.07, 0.05, 12); top.translate(0, -0.14, 0);
+  const bot = new THREE.CylinderGeometry(0.07, 0.07, 0.05, 12); bot.translate(0, -0.7, 0);
+  const str = new THREE.CylinderGeometry(0.005, 0.005, 0.13, 3); str.translate(0, -0.06, 0);
+  const parts = [[body, 0], [top, 1], [bot, 1], [str, 1]].map(([g, p]) => { g.deleteAttribute('uv'); const ng = g.index ? g.toNonIndexed() : g; ng.setAttribute('aPart', new THREE.BufferAttribute(new Float32Array(ng.attributes.position.count).fill(p), 1)); return ng; });
+  return mergeGeometries(parts);
+})();
+const lanternMats = [], lanternCols = [], lanternPh = [];
+{
+  const pal = [[0.75, 0.04, 0.05], [0.95, 0.42, 0.56], [0.95, 0.84, 0.6]];
+  srand(55);
+  for (let k = 0; k < 6; k++) for (let i = 0; i < 9; i++) {
+    const x = -4 + i, z = -3.5 - k * 14;
+    lanternMats.push(new THREE.Matrix4().makeTranslation(x, 4.0 + 0.6 * x * x / 21.16, z));
+    lanternCols.push(...pal[(i + k) % 3]); lanternPh.push(rnd());
+  }
+}
+lanternGeo.setAttribute('aCol', new THREE.InstancedBufferAttribute(new Float32Array(lanternCols), 3));
+lanternGeo.setAttribute('aPh', new THREE.InstancedBufferAttribute(new Float32Array(lanternPh), 1));
+const lanternAttr = (() => { const a = new Float32Array(lanternMats.length * 16); lanternMats.forEach((m, i) => m.toArray(a, i * 16)); return new THREE.InstancedBufferAttribute(a, 16); })();
+const LANTERN_SWAY = /* glsl */`
+  float sw = sin(uTime*1.3 + aPh*6.28)*(0.04 + 0.3*uGust), sw2 = cos(uTime*1.1 + aPh*4.)*(0.03 + 0.2*uGust);
+  mat2 r1 = mat2(cos(sw), -sin(sw), sin(sw), cos(sw)), r2 = mat2(cos(sw2), -sin(sw2), sin(sw2), cos(sw2));`;
+const lanternMat = new THREE.ShaderMaterial({
+  uniforms: { ...fogU(), ...U }, fog: true,
+  vertexShader: COMMON + /* glsl */`
+    attribute vec3 aCol; attribute float aPh; attribute float aPart;
+    varying vec3 vCol, vLp, vW, vN; varying float vPart;
+    #include <fog_pars_vertex>
+    void main(){
+      ${LANTERN_SWAY}
+      vec3 p = position; vec3 n = normal;
+      p.xy = r1 * p.xy; p.zy = r2 * p.zy; n.xy = r1 * n.xy; n.zy = r2 * n.zy;
+      vec4 wp = modelMatrix * instanceMatrix * vec4(p, 1.);
+      vCol = aCol; vLp = position; vW = wp.xyz; vN = normalize(mat3(modelMatrix) * n); vPart = aPart;
+      vec4 mvPosition = viewMatrix * wp; gl_Position = projectionMatrix * mvPosition;
+      #include <fog_vertex>
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uSunDir, uSunCol, uSkyCol, uGroundCol; uniform float uLantern;
+    varying vec3 vCol, vLp, vW, vN; varying float vPart;
+    #include <fog_pars_fragment>
+    void main(){
+      vec3 N = normalize(vN), V = normalize(vW - cameraPosition);
+      float rib = 0.78 + 0.22*smoothstep(0.15, 0.6, abs(sin(vLp.y * 75.)));
+      vec3 col;
+      if (vPart > 0.5) col = vec3(0.02) * (uSkyCol + uSunCol * max(dot(N, uSunDir), 0.));
+      else {
+        vec3 alb = vCol * rib;
+        float wrap = clamp((dot(N, uSunDir) + 0.5)/1.5, 0., 1.);
+        col = alb * (uSunCol * wrap * 0.8 + mix(uGroundCol, uSkyCol, N.y*0.5 + 0.5)) + alb * uSunCol * pow(max(dot(V, uSunDir), 0.), 2.) * 0.6;
+        float core = 1. - smoothstep(0.0, 0.3, abs(vLp.y + 0.42));
+        col += mix(vCol, vec3(1.0, 0.7, 0.4), 0.2) * rib * (0.7 + 2.2*core) * uLantern * 1.7;
+      }
+      gl_FragColor = vec4(col, 1.);
+      #include <fog_fragment>
+    }`,
+});
+const haloMat = new THREE.ShaderMaterial({
+  uniforms: { ...fogU(), ...U }, fog: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`
+    attribute vec3 aCol; varying vec2 vUv; varying vec3 vCol;
+    #include <fog_pars_vertex>
+    void main(){
+      vUv = uv; vCol = aCol;
+      vec4 c = modelMatrix * instanceMatrix * vec4(0., -0.42, 0., 1.);
+      vec4 mvPosition = viewMatrix * c; mvPosition.xy += position.xy * 1.9;
+      gl_Position = projectionMatrix * mvPosition;
+      #include <fog_vertex>
+    }`,
+  fragmentShader: /* glsl */`
+    uniform float uLantern; varying vec2 vUv; varying vec3 vCol;
+    #include <fog_pars_fragment>
+    void main(){
+      float r = length(vUv - 0.5) * 2.;
+      float g = exp(-r*r*5.) * (1. - r);
+      gl_FragColor = vec4(mix(vec3(1.0, 0.5, 0.22), vCol, 0.35) * g * uLantern * 0.55, 1.);
+      #ifdef USE_FOG
+      float fogFactor = 1.0 - exp(-fogDensity * fogDensity * vFogDepth * vFogDepth);
+      gl_FragColor.rgb *= 1. - fogFactor;
+      #endif
+    }`,
+});
+const haloGeo = new THREE.PlaneGeometry(1, 1);
+haloGeo.setAttribute('aCol', lanternGeo.attributes.aCol);
+const wireGeo = (() => {
+  const gs = [];
+  for (let k = 0; k < 6; k++) {
+    const pts = []; for (let i = 0; i <= 12; i++) { const x = -5 + i * 10 / 12; pts.push(new V3(x, 4.0 + 0.6 * x * x / 21.16, -3.5 - k * 14)); }
+    const g = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 30, 0.01, 4); g.deleteAttribute('uv'); gs.push(g);
+  }
+  return mergeGeometries(gs);
+})();
+const wireMat = patch(new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.8 }));
+
+// ---------- stream ----------
+const waterGeo = new THREE.PlaneGeometry(6.7, P, 1, 1); waterGeo.rotateX(-Math.PI / 2); waterGeo.translate(12.66, -0.3, -P / 2);
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: { ...fogU(), ...U }, fog: true,
+  vertexShader: /* glsl */`
+    varying vec3 vW, vL;
+    #include <fog_pars_vertex>
+    void main(){ vL = position; vec4 wp = modelMatrix * vec4(position, 1.); vW = wp.xyz; vec4 mvPosition = viewMatrix * wp; gl_Position = projectionMatrix * mvPosition;
+      #include <fog_vertex>
+    }`,
+  fragmentShader: COMMON + /* glsl */`
+    uniform vec3 uSunDir, uSunCol, uSkyCol, uZen, uHor;
+    varying vec3 vW, vL;
+    #include <fog_pars_fragment>
+    void main(){
+      vec2 p = vL.xz; float t = uTime; const float K = 0.0747998;
+      vec2 g = vec2(0.);
+      vec4 W[5]; W[0] = vec4(1.3, 40.*K, 1.9, 0.02); W[1] = vec4(-2.1, 62.*K, 2.6, 0.012); W[2] = vec4(3.7, 95.*K, 3.3, 0.008); W[3] = vec4(-0.6, 23.*K, 1.2, 0.03); W[4] = vec4(5.3, 150.*K, 4.4, 0.005);
+      for (int i = 0; i < 5; i++){ float ph = W[i].x*p.x + W[i].y*p.y - W[i].z*t; g += W[i].w * vec2(W[i].x, W[i].y) * cos(ph); }
+      vec3 N = normalize(vec3(-g.x, 1., -g.y));
+      vec3 V = normalize(vW - cameraPosition);
+      vec3 R = reflect(V, N);
+      float fres = 0.03 + 0.97*pow(1. - max(dot(-V, N), 0.), 5.);
+      vec3 sky = mix(uHor, uZen, pow(clamp(R.y, 0., 1.), 0.45));
+      float can = smoothstep(0.03, 0.3, R.y) * (0.6 + 0.4*sin(p.y*0.448799*3. + p.x*0.7));
+      vec3 pink = vec3(1.0, 0.72, 0.8) * (uSkyCol*1.5 + uSunCol*0.45);
+      vec3 refl = mix(sky, pink, can*0.8);
+      vec3 deep = vec3(0.03, 0.09, 0.075) * (uSkyCol*2.2 + uSunCol*0.25);
+      vec3 col = mix(deep, refl, fres);
+      col += uSunCol * pow(max(dot(R, uSunDir), 0.), 250.) * 30.;
+      col += lanternLight(vW + vec3(0., 0.6, 0.), vec3(0., 1., 0.)) * 0.12;
+      gl_FragColor = vec4(col, 1.);
+      #include <fog_fragment>
+    }`,
+});
+// petals floating downstream
+const NWP = SMALL ? 2500 : 5500;
+const wpGeo = (() => {
+  const g = new THREE.InstancedBufferGeometry();
+  const b = new THREE.PlaneGeometry(1, 1); g.index = b.index; g.attributes.position = b.attributes.position; g.attributes.uv = b.attributes.uv;
+  srand(77);
+  const a = new Float32Array(NWP * 4), rafts = [];
+  for (let i = 0; i < 9; i++) rafts.push([rnd() < 0.5 ? rr(9.6, 10.6) : rr(14.8, 15.8), -rnd() * P]);
+  for (let i = 0; i < NWP; i++) {
+    let x, z;
+    if (rnd() < 0.62) { const r = rafts[i % rafts.length]; x = r[0] + (rnd() + rnd() - 1) * 0.9; z = r[1] + (rnd() + rnd() + rnd() - 1.5) * 4; }
+    else { x = rr(9.5, 15.9); z = -rnd() * P; }
+    a.set([Math.min(15.9, Math.max(9.45, x)), z, rnd() * TAU, rnd()], i * 4);
+  }
+  g.setAttribute('aB', new THREE.InstancedBufferAttribute(a, 4));
+  g.instanceCount = NWP;
+  return g;
+})();
+const petalFrag = /* glsl */`
+  uniform vec3 uSunDir, uSunCol, uSkyCol, uGroundCol;
+  varying vec2 vUv; varying vec3 vN, vW; varying float vTint;
+  #include <fog_pars_fragment>
+  ${PETAL_SHAPE}
+  void main(){
+    if (petalMask(vUv) < 0.5) discard;
+    vec3 V = normalize(vW - cameraPosition);
+    vec3 N = normalize(vN); if (dot(N, V) > 0.) N = -N;
+    vec3 alb = mix(vec3(0.9, 0.42, 0.58), mix(vec3(1.0, 0.84, 0.89), vec3(0.98, 0.66, 0.78), vTint), smoothstep(0.0, 0.4, vUv.y));
+    float dif = 0.35 + 0.65*abs(dot(N, uSunDir));
+    float back = pow(max(dot(V, uSunDir), 0.), 3.) * 0.8;
+    vec3 col = alb * (uSunCol * (dif + back) * 0.85 + mix(uGroundCol, uSkyCol, N.y*0.5 + 0.5));
+    col += alb * lanternLight(vW, N);
+    gl_FragColor = vec4(col, 1.);
+    #include <fog_fragment>
+  }`;
+const wpMat = new THREE.ShaderMaterial({
+  uniforms: { ...fogU(), ...U }, fog: true, side: THREE.DoubleSide,
+  vertexShader: COMMON + /* glsl */`
+    attribute vec4 aB; varying vec2 vUv; varying vec3 vN, vW; varying float vTint;
+    #include <fog_pars_vertex>
+    void main(){
+      vUv = uv; vTint = fract(aB.w * 7.3);
+      float z = mod(aB.y + uTime*0.32, 84.) - 84.;
+      float x = aB.x + 0.1*sin(uTime*0.4 + aB.w*20.);
+      float r = aB.z + uTime*0.2*(aB.w - 0.5);
+      vec2 lp = position.xy * vec2(0.036, 0.045) * (0.8 + 0.5*aB.w);
+      lp = mat2(cos(r), -sin(r), sin(r), cos(r)) * lp;
+      vec4 wp = modelMatrix * vec4(x + lp.x, -0.295 + aB.w*0.004, z + lp.y, 1.);
+      vN = vec3(0., 1., 0.); vW = wp.xyz;
+      vec4 mvPosition = viewMatrix * wp; gl_Position = projectionMatrix * mvPosition;
+      #include <fog_vertex>
+    }`,
+  fragmentShader: COMMON + petalFrag,
+});
+
+// ---------- sky + hills ----------
+const skyMat = new THREE.ShaderMaterial({
+  uniforms: { ...U }, side: THREE.BackSide, depthWrite: false, depthTest: false,
+  vertexShader: `varying vec3 vDir; void main(){ vDir = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uSunDir, uSunCol, uZen, uHor; uniform float uNight, uTime;
+    varying vec3 vDir;
+    float h13(vec3 p){ p = fract(p*0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y)*p.z); }
+    float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+      float a = h13(vec3(i, 1.)), b = h13(vec3(i + vec2(1,0), 1.)), c = h13(vec3(i + vec2(0,1), 1.)), d = h13(vec3(i + 1., 1.));
+      return mix(mix(a,b,f.x), mix(c,d,f.x), f.y); }
+    void main(){
+      vec3 d = normalize(vDir); float h = d.y;
+      vec3 col = mix(uHor, uZen, pow(clamp(h, 0., 1.), 0.5));
+      float sd = max(dot(d, uSunDir), 0.);
+      col += uSunCol * (pow(sd, 6.)*0.12 + pow(sd, 60.)*0.4);
+      // soft cumulus wisps
+      if (h > 0.0){
+        vec2 cp = d.xz / (h + 0.12) * 1.6 + vec2(uTime*0.01, 0.);
+        float n = vn(cp)*0.5 + vn(cp*2.1)*0.25 + vn(cp*4.3)*0.125 + vn(cp*8.7)*0.0625;
+        float cl = smoothstep(0.5, 0.78, n) * smoothstep(0.0, 0.25, h);
+        vec3 cc = mix(uHor*1.15, uSunCol*0.35 + uHor*0.8, pow(sd, 3.));
+        col = mix(col, cc, cl * (1. - uNight*0.85) * 0.85);
+      }
+      col += uSunCol * smoothstep(0.9993, 0.9996, sd) * mix(14., 6., uNight);
+      if (uNight > 0.01){
+        vec3 sp = d * 260.; float hs = h13(floor(sp));
+        float st = step(0.988, hs) * smoothstep(0.45, 0.0, length(fract(sp) - 0.5));
+        col += vec3(0.9, 0.95, 1.0) * st * uNight * smoothstep(0.02, 0.25, h) * (0.6 + 0.4*sin(uTime*2. + hs*80.)) * 2.;
+      }
+      gl_FragColor = vec4(col, 1.);
+    }`,
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(450, 48, 24), skyMat);
+sky.renderOrder = -10; sky.frustumCulled = false;
+scene.add(sky);
+const hills = (() => {
+  const pos = [], lay = [], idx = [];
+  srand(8);
+  for (let L = 0; L < 3; L++) {
+    const R = 200 + L * 45, base = pos.length / 3, ph = [rnd() * TAU, rnd() * TAU, rnd() * TAU];
+    for (let i = 0; i <= 256; i++) {
+      const a = i / 256 * TAU;
+      const h = 10 + L * 9 + 9 * Math.sin(a * 3 + ph[0]) + 6 * Math.sin(a * 7 + ph[1]) + 3 * Math.sin(a * 17 + ph[2]) + 1.4 * Math.sin(a * 41);
+      pos.push(Math.cos(a) * R, -8, Math.sin(a) * R, Math.cos(a) * R, Math.max(4, h), Math.sin(a) * R);
+      lay.push(L, L);
+    }
+    for (let i = 0; i < 256; i++) { const a = base + i * 2; idx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aLayer', new THREE.Float32BufferAttribute(lay, 1));
+  g.setIndex(idx);
+  const m = new THREE.ShaderMaterial({
+    uniforms: { ...U }, side: THREE.DoubleSide,
+    vertexShader: `attribute float aLayer; varying float vL; varying vec3 vP; void main(){ vL = aLayer; vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`,
+    fragmentShader: /* glsl */`
+      uniform vec3 uHill, uHor, uSunCol; varying float vL; varying vec3 vP;
+      float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+      void main(){
+        vec2 q = vec2(atan(vP.z, vP.x) * 300., vP.y * 1.2);
+        float dots = step(0.82, h(floor(q))) * step(vL, 0.5) * smoothstep(-2., 6., vP.y);
+        vec3 c = mix(uHill * (0.8 + 0.2*smoothstep(-8., 30., vP.y)), vec3(1.0, 0.75, 0.82) * (uHor*0.6 + uSunCol*0.15), dots*0.5);
+        c = mix(c, uHor, 0.5 + vL*0.18);
+        gl_FragColor = vec4(c, 1.);
+      }`,
+  });
+  const mesh = new THREE.Mesh(g, m); mesh.frustumCulled = false; mesh.renderOrder = -5;
+  return mesh;
+})();
+scene.add(hills);
+
+// ---------- assemble periodic copies ----------
+function inst(geo, mat, attr, count, cast, recv, depthMat) {
+  const m = new THREE.InstancedMesh(geo, mat, count);
+  m.instanceMatrix = attr;
+  if (attr.colorAttr) m.instanceColor = attr.colorAttr;
+  m.castShadow = cast; m.receiveShadow = recv;
+  if (depthMat) m.customDepthMaterial = depthMat;
+  m.computeBoundingSphere();
+  return m;
+}
+const trunkAttrs = trunkData.map(list => { const a = new Float32Array(Math.max(1, list.length) * 16); list.forEach((m, i) => m.toArray(a, i * 16)); return new THREE.InstancedBufferAttribute(a, 16); });
+flowerAttr.colorAttr = flowerCol;
+for (const off of [0, -P, P]) {
+  const g = new THREE.Group(); g.position.z = off;
+  variants.forEach((v, i) => { if (trunkData[i].length) g.add(inst(v.geo, barkMat, trunkAttrs[i], trunkData[i].length, true, true)); });
+  g.add(inst(cardGeo, blossomMat, cardMatrixAttr, nCards, true, false, blossomDepthMat));
+  const ground = new THREE.Mesh(groundGeo, groundMat); ground.receiveShadow = true; g.add(ground);
+  g.add(inst(grassGeo, grassMat, grassAttr, NG, false, true));
+  g.add(inst(flowerGeo, flowerMat, flowerAttr, NF, false, true));
+  g.add(inst(rapeGeo, rapeMat, rapeAttr, NR, false, true));
+  g.add(inst(postGeo, woodMat, postAttr, 40, true, true));
+  const rail = new THREE.Mesh(railGeo, woodMat); rail.castShadow = rail.receiveShadow = true; g.add(rail);
+  for (const [bg, bm] of bike) { const b = new THREE.Mesh(bg, bm); b.castShadow = b.receiveShadow = true; g.add(b); }
+  g.add(inst(lanternGeo, lanternMat, lanternAttr, lanternMats.length, true, false));
+  const halo = inst(haloGeo, haloMat, lanternAttr, lanternMats.length, false, false); halo.frustumCulled = false; halo.renderOrder = 5; g.add(halo);
+  const wire = new THREE.Mesh(wireGeo, wireMat); g.add(wire);
+  g.add(new THREE.Mesh(waterGeo, waterMat));
+  const wp = new THREE.Mesh(wpGeo, wpMat); wp.frustumCulled = false; g.add(wp);
+  scene.add(g);
+}
+
+// ---------- petal storm (GPGPU, curl noise) ----------
+const SNOISE = /* glsl */`
+vec3 mod289(vec3 x){ return x - floor(x*(1./289.))*289.; }
+vec4 mod289(vec4 x){ return x - floor(x*(1./289.))*289.; }
+vec4 permute(vec4 x){ return mod289(((x*34.)+1.)*x); }
+vec4 taylorInvSqrt(vec4 r){ return 1.79284291400159 - 0.85373472095314*r; }
+float snoise(vec3 v){
+  const vec2 C = vec2(1./6., 1./3.); const vec4 D = vec4(0., .5, 1., 2.);
+  vec3 i = floor(v + dot(v, C.yyy)); vec3 x0 = v - i + dot(i, C.xxx);
+  vec3 g = step(x0.yzx, x0.xyz); vec3 l = 1. - g; vec3 i1 = min(g.xyz, l.zxy); vec3 i2 = max(g.xyz, l.zxy);
+  vec3 x1 = x0 - i1 + C.xxx; vec3 x2 = x0 - i2 + C.yyy; vec3 x3 = x0 - D.yyy;
+  i = mod289(i);
+  vec4 p = permute(permute(permute(i.z + vec4(0., i1.z, i2.z, 1.)) + i.y + vec4(0., i1.y, i2.y, 1.)) + i.x + vec4(0., i1.x, i2.x, 1.));
+  float n_ = 0.142857142857; vec3 ns = n_*D.wyz - D.xzx;
+  vec4 j = p - 49.*floor(p*ns.z*ns.z);
+  vec4 x_ = floor(j*ns.z); vec4 y_ = floor(j - 7.*x_);
+  vec4 x = x_*ns.x + ns.yyyy; vec4 y = y_*ns.x + ns.yyyy; vec4 h = 1. - abs(x) - abs(y);
+  vec4 b0 = vec4(x.xy, y.xy); vec4 b1 = vec4(x.zw, y.zw);
+  vec4 s0 = floor(b0)*2. + 1.; vec4 s1 = floor(b1)*2. + 1.; vec4 sh = -step(h, vec4(0.));
+  vec4 a0 = b0.xzyw + s0.xzyw*sh.xxyy; vec4 a1 = b1.xzyw + s1.xzyw*sh.zzww;
+  vec3 p0 = vec3(a0.xy, h.x); vec3 p1 = vec3(a0.zw, h.y); vec3 p2 = vec3(a1.xy, h.z); vec3 p3 = vec3(a1.zw, h.w);
+  vec4 norm = taylorInvSqrt(vec4(dot(p0,p0), dot(p1,p1), dot(p2,p2), dot(p3,p3)));
+  p0 *= norm.x; p1 *= norm.y; p2 *= norm.z; p3 *= norm.w;
+  vec4 m = max(0.6 - vec4(dot(x0,x0), dot(x1,x1), dot(x2,x2), dot(x3,x3)), 0.); m = m*m;
+  return 42.*dot(m*m, vec4(dot(p0,x0), dot(p1,x1), dot(p2,x2), dot(p3,x3)));
+}
+vec3 sv3(vec3 x){ return vec3(snoise(x), snoise(vec3(x.y - 19.1, x.z + 33.4, x.x + 47.2)), snoise(vec3(x.z + 74.2, x.x - 124.5, x.y + 99.4))); }
+vec3 curl(vec3 p){
+  const float e = 0.1; vec3 dx = vec3(e,0,0), dy = vec3(0,e,0), dz = vec3(0,0,e);
+  vec3 x0 = sv3(p - dx), x1 = sv3(p + dx), y0 = sv3(p - dy), y1 = sv3(p + dy), z0 = sv3(p - dz), z1 = sv3(p + dz);
+  return vec3(y1.z - y0.z - z1.y + z0.y, z1.x - z0.x - x1.z + x0.z, x1.y - x0.y - y1.x + y0.x) / (2.*e);
+}
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float groundH(float x){ return (x > 9.35 && x < 16.0) ? -0.3 : 0.03; }`;
+const gpu = new GPUComputationRenderer(SIM, SIM, renderer);
+const pos0 = gpu.createTexture(), vel0 = gpu.createTexture();
+{
+  srand(31);
+  const p = pos0.image.data, v = vel0.image.data;
+  for (let i = 0; i < SIM * SIM; i++) {
+    const fly = rnd() < 0.72;
+    p[i * 4] = fly ? rr(-11, 11) : rr(-9.5, 9.5); p[i * 4 + 1] = fly ? rr(0.2, 9) : rr(4.2, 9); p[i * 4 + 2] = rr(-45, 6); p[i * 4 + 3] = rnd();
+    v[i * 4] = 0.5; v[i * 4 + 1] = -0.3; v[i * 4 + 2] = 0.2; v[i * 4 + 3] = fly ? 1 : 0;
+  }
+}
+const velVar = gpu.addVariable('tVel', SNOISE + /* glsl */`
+  uniform float uTime, uDt, uGust, uRelease, uVort; uniform vec3 uVortex, uVortAxis, uGustDir, uWind;
+  void main(){
+    vec2 uv = gl_FragCoord.xy / resolution.xy;
+    vec4 p = texture2D(tPos, uv), v = texture2D(tVel, uv);
+    vec3 x = p.xyz;
+    vec3 d = x - uVortex; float r2 = dot(d, d);
+    float f = exp(-r2 / 5.0) * uVort;
+    if (v.w < 0.5){
+      float h = hash12(uv * 917.3 + fract(uTime * 0.137) * 113.1);
+      if (h < (uRelease + f * 3.0) * uDt) gl_FragColor = vec4(uWind * 0.6 + vec3(0., -0.2, 0.), 1.);
+      else gl_FragColor = vec4(0.);
+      return;
+    }
+    if (x.y + v.y * uDt < groundH(x.x)) { gl_FragColor = vec4(0.); return; }
+    vec3 c = curl(x * 0.11 + vec3(0., 0., uTime * 0.05)) * 1.4 + curl(x * 0.42 + 7.3 + uTime * 0.03) * 0.6;
+    float gn = 0.7 + 0.5 * sin(uTime * 0.23 + x.z * 0.05);
+    vec3 target = uWind * gn + c * (1.0 + 1.6 * uGust) + vec3(0., -0.42, 0.);
+    target += uGustDir * uGust * 3.5;
+    target += (cross(uVortAxis, d) * 3.2 / (0.4 + sqrt(r2)) - d * 0.5 + vec3(0., 0.7, 0.)) * f;
+    v.xyz = mix(v.xyz, target, 1.0 - exp(-uDt * (1.5 + 2.5 * f + uGust)));
+    gl_FragColor = v;
+  }`, vel0);
+const posVar = gpu.addVariable('tPos', SNOISE + /* glsl */`
+  uniform float uTime, uDt, uShift; uniform vec3 uCam;
+  void main(){
+    vec2 uv = gl_FragCoord.xy / resolution.xy;
+    vec4 p = texture2D(tPos, uv), v = texture2D(tVel, uv);
+    p.z += uShift;
+    if (v.w > 0.5){
+      vec3 np = p.xyz + v.xyz * uDt;
+      if (np.y < groundH(np.x)){
+        float h1 = hash12(uv*331.7 + fract(uTime*0.31)*71.), h2 = hash12(uv*719.1 + fract(uTime*0.17)*53.), h3 = hash12(uv*157.3 + fract(uTime*0.23)*97.);
+        np = vec3(mix(-9.5, 9.5, h1), mix(4.2, 9.0, h2), uCam.z + mix(-45., 5., h3));
+      }
+      p.xyz = np;
+    }
+    float rz = p.z - uCam.z;
+    if (rz > 6.0) p.z -= 51.0; else if (rz < -45.0) p.z += 51.0;
+    if (p.x > 15.) p.x -= 30.; else if (p.x < -15.) p.x += 30.;
+    p.y = min(p.y, 14.);
+    gl_FragColor = p;
+  }`, pos0);
+gpu.setVariableDependencies(velVar, [posVar, velVar]);
+gpu.setVariableDependencies(posVar, [posVar, velVar]);
+Object.assign(velVar.material.uniforms, { uTime: { value: 0 }, uDt: { value: 0 }, uGust: { value: 0 }, uRelease: { value: 0.07 }, uVort: { value: 0 }, uVortex: { value: new V3() }, uVortAxis: { value: new V3(0, 0, -1) }, uGustDir: { value: new V3(1, 0, 0) }, uWind: { value: new V3(0.9, 0, 0.45) } });
+Object.assign(posVar.material.uniforms, { uTime: { value: 0 }, uDt: { value: 0 }, uShift: { value: 0 }, uCam: { value: new V3() } });
+const gpuErr = gpu.init();
+if (gpuErr) console.error(gpuErr);
+
+const petalGeo = (() => {
+  const g = new THREE.InstancedBufferGeometry();
+  const b = new THREE.PlaneGeometry(1, 1, 2, 2); g.index = b.index; g.attributes.position = b.attributes.position; g.attributes.uv = b.attributes.uv;
+  const ref = new Float32Array(SIM * SIM * 2), rn = new Float32Array(SIM * SIM * 4);
+  srand(61);
+  for (let i = 0; i < SIM * SIM; i++) { ref[i * 2] = (i % SIM + 0.5) / SIM; ref[i * 2 + 1] = (Math.floor(i / SIM) + 0.5) / SIM; rn.set([rnd(), rnd(), rnd(), rnd()], i * 4); }
+  g.setAttribute('aRef', new THREE.InstancedBufferAttribute(ref, 2));
+  g.setAttribute('aRnd', new THREE.InstancedBufferAttribute(rn, 4));
+  g.instanceCount = SIM * SIM;
+  return g;
+})();
+const petalMat = new THREE.ShaderMaterial({
+  uniforms: { ...fogU(), ...U, tPos: { value: null }, tVel: { value: null } }, fog: true, side: THREE.DoubleSide,
+  vertexShader: COMMON + /* glsl */`
+    uniform sampler2D tPos, tVel;
+    attribute vec2 aRef; attribute vec4 aRnd;
+    varying vec2 vUv; varying vec3 vN, vW; varying float vTint;
+    #include <fog_pars_vertex>
+    mat3 rotA(vec3 a, float t){ float c = cos(t), s = sin(t), C = 1. - c;
+      return mat3(a.x*a.x*C + c, a.y*a.x*C + a.z*s, a.z*a.x*C - a.y*s, a.x*a.y*C - a.z*s, a.y*a.y*C + c, a.z*a.y*C + a.x*s, a.x*a.z*C + a.y*s, a.y*a.z*C - a.x*s, a.z*a.z*C + c); }
+    void main(){
+      vec4 Pp = texture2D(tPos, aRef), Vv = texture2D(tVel, aRef);
+      vUv = uv; vTint = aRnd.z;
+      if (Vv.w < 0.5) { gl_Position = vec4(0., 0., -2., 1.); return; }
+      vec3 ax = normalize(aRnd.xyz * 2. - 1. + 1e-3);
+      float sp = 1.5 + aRnd.w * 3.5 + length(Vv.xyz) * 0.7;
+      mat3 R = rotA(ax, uTime * sp + aRnd.w * 30.) * rotA(vec3(0., 1., 0.), aRnd.x * 6.28);
+      vec3 lp = vec3(position.xy * vec2(0.038, 0.047), position.x * position.x * 0.03);
+      float near = smoothstep(0.8, 2.2, distance(Pp.xyz, cameraPosition));
+      vec3 wp = Pp.xyz + R * (lp * (0.85 + aRnd.y * 0.5) * near);
+      vN = R * vec3(0., 0., 1.); vW = wp;
+      vec4 mvPosition = viewMatrix * vec4(wp, 1.); gl_Position = projectionMatrix * mvPosition;
+      #include <fog_vertex>
+    }`,
+  fragmentShader: COMMON + petalFrag,
+});
+const petals = new THREE.Mesh(petalGeo, petalMat); petals.frustumCulled = false;
+scene.add(petals);
+
+// ---------- post-processing ----------
+const rtMain = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+rtMain.depthTexture = new THREE.DepthTexture(1, 1);
+const mkRT = () => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+const rtS1 = mkRT(), rtS2 = mkRT(), b1a = mkRT(), b1b = mkRT(), b2a = mkRT(), b2b = mkRT(), b3a = mkRT(), b3b = mkRT();
+const VS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }`;
+const shaftMaskMat = new THREE.ShaderMaterial({
+  uniforms: { tColor: { value: null }, tDepth: { value: null }, uSun: { value: new THREE.Vector2() }, uAspect: { value: 1 } },
+  vertexShader: VS, fragmentShader: /* glsl */`
+    uniform sampler2D tColor, tDepth; uniform vec2 uSun; uniform float uAspect; varying vec2 vUv;
+    void main(){
+      float d = texture2D(tDepth, vUv).x;
+      float sky = step(0.99999, d);
+      vec2 dv = (vUv - uSun) * vec2(uAspect, 1.);
+      vec3 c = min(texture2D(tColor, vUv).rgb, vec3(4.));
+      gl_FragColor = vec4(c * sky * exp(-length(dv) * 2.2), 1.);
+    }`,
+});
+const radialMat = new THREE.ShaderMaterial({
+  uniforms: { tIn: { value: null }, uSun: { value: new THREE.Vector2() }, uStep: { value: 1 } },
+  vertexShader: VS, fragmentShader: /* glsl */`
+    uniform sampler2D tIn; uniform vec2 uSun; uniform float uStep; varying vec2 vUv;
+    void main(){
+      vec2 delta = (uSun - vUv) * uStep / 40.;
+      vec2 uv = vUv; vec3 acc = vec3(0.); float w = 1., ws = 0.;
+      for (int i = 0; i < 40; i++){ acc += texture2D(tIn, uv).rgb * w; ws += w; w *= 0.965; uv += delta; }
+      gl_FragColor = vec4(acc / ws, 1.);
+    }`,
+});
+const brightMat = new THREE.ShaderMaterial({
+  uniforms: { tIn: { value: null }, uThr: { value: 1.4 } },
+  vertexShader: VS, fragmentShader: /* glsl */`
+    uniform sampler2D tIn; uniform float uThr; varying vec2 vUv;
+    void main(){ vec3 c = min(texture2D(tIn, vUv).rgb, vec3(20.)); float l = max(c.r, max(c.g, c.b));
+      gl_FragColor = vec4(c * max(l - uThr, 0.) / max(l, 1e-4), 1.); }`,
+});
+const blurMat = new THREE.ShaderMaterial({
+  uniforms: { tIn: { value: null }, uDir: { value: new THREE.Vector2() } },
+  vertexShader: VS, fragmentShader: /* glsl */`
+    uniform sampler2D tIn; uniform vec2 uDir; varying vec2 vUv;
+    void main(){
+      vec3 c = texture2D(tIn, vUv).rgb * 0.227027;
+      c += (texture2D(tIn, vUv + uDir*1.3846).rgb + texture2D(tIn, vUv - uDir*1.3846).rgb) * 0.316216;
+      c += (texture2D(tIn, vUv + uDir*3.2308).rgb + texture2D(tIn, vUv - uDir*3.2308).rgb) * 0.070270;
+      gl_FragColor = vec4(c, 1.);
+    }`,
+});
+const compMat = new THREE.ShaderMaterial({
+  uniforms: {
+    tColor: { value: null }, tDepth: { value: null }, tB1: { value: null }, tB2: { value: null }, tB3: { value: null }, tShaft: { value: null },
+    uRes: { value: new THREE.Vector2() }, uNear: { value: 0.1 }, uFar: { value: 600 }, uFocus: { value: 11 }, uAperture: { value: 3 }, uMaxR: { value: 8 },
+    uExposure: { value: 1 }, uBloom: { value: 0.3 }, uShaft: { value: 0.5 }, uShaftCol: { value: new THREE.Color() }, uTime: { value: 0 },
+  },
+  vertexShader: VS, fragmentShader: /* glsl */`
+    #include <packing>
+    uniform sampler2D tColor, tDepth, tB1, tB2, tB3, tShaft;
+    uniform vec2 uRes; uniform float uNear, uFar, uFocus, uAperture, uMaxR, uExposure, uBloom, uShaft, uTime; uniform vec3 uShaftCol;
+    varying vec2 vUv;
+    float linD(vec2 uv){ return -perspectiveDepthToViewZ(texture2D(tDepth, uv).x, uNear, uFar); }
+    float coc(float d){ return clamp(abs(d - uFocus) / d * uAperture, 0., uMaxR); }
+    vec3 aces(vec3 c){
+      const mat3 I = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
+      const mat3 O = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
+      c = I * c; c = (c*(c + 0.0245786) - 0.000090537) / (c*(0.983729*c + 0.4329510) + 0.238081); return clamp(O * c, 0., 1.);
+    }
+    void main(){
+      vec2 px = 1. / uRes;
+      float d0 = linD(vUv), c0 = coc(d0);
+      vec3 col = texture2D(tColor, vUv).rgb; float ws = 1.;
+      for (int i = 0; i < 28; i++){
+        float fi = float(i) + 0.5, r = sqrt(fi / 28.) * uMaxR, a = fi * 2.39996323;
+        vec2 uv = vUv + vec2(cos(a), sin(a)) * r * px;
+        float d = linD(uv), c = coc(d);
+        float cs = d > d0 ? min(c, c0) : c;
+        float w = smoothstep(r - 1.0, r + 0.5, cs);
+        col += texture2D(tColor, uv).rgb * w; ws += w;
+      }
+      col /= ws;
+      col += (texture2D(tB1, vUv).rgb * 0.5 + texture2D(tB2, vUv).rgb * 0.8 + texture2D(tB3, vUv).rgb * 1.2) * uBloom;
+      col += texture2D(tShaft, vUv).rgb * uShaftCol * uShaft;
+      col = aces(col * uExposure);
+      col = pow(col, vec3(1. / 2.2));
+      float l = dot(col, vec3(0.299, 0.587, 0.114));
+      col = mix(vec3(l), col, 1.18);
+      vec2 q = vUv - 0.5; col *= 1. - dot(q, q) * 0.55;
+      col += (fract(sin(dot(vUv * uRes + uTime, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.;
+      gl_FragColor = vec4(col, 1.);
+    }`,
+});
+const quad = new FullScreenQuad(null);
+const pass = (mat, target) => { quad.material = mat; renderer.setRenderTarget(target); quad.render(renderer); };
+
+let RW = 1, RH = 1;
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  RW = Math.floor(innerWidth * DPR); RH = Math.floor(innerHeight * DPR);
+  rtMain.setSize(RW, RH);
+  rtS1.setSize(RW >> 2, RH >> 2); rtS2.setSize(RW >> 2, RH >> 2);
+  b1a.setSize(RW >> 1, RH >> 1); b1b.setSize(RW >> 1, RH >> 1);
+  b2a.setSize(RW >> 2, RH >> 2); b2b.setSize(RW >> 2, RH >> 2);
+  b3a.setSize(RW >> 3, RH >> 3); b3b.setSize(RW >> 3, RH >> 3);
+  compMat.uniforms.uRes.value.set(RW, RH);
+  compMat.uniforms.uMaxR.value = 8 * RH / 720;
+  compMat.uniforms.uAperture.value = 2.6 * RH / 720;
+  shaftMaskMat.uniforms.uAspect.value = camera.aspect;
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- time of day ----------
+const C = (r, g, b) => new THREE.Color().setRGB(r, g, b);
+const PRE = [
+  { name: 'Day', sun: new V3(-0.62, 0.66, -1).normalize(), sunCol: C(1, 0.9, 0.78), sunI: 3.3, sky: C(0.66, 0.68, 0.86), gnd: C(0.5, 0.38, 0.26), hemiI: 1.6,
+    zen: C(0.09, 0.26, 0.78), hor: C(0.62, 0.72, 0.9), fog: C(0.66, 0.6, 0.72), fogD: 0.016, hill: C(0.12, 0.24, 0.24), lantern: 0, night: 0, exp: 0.95, shaft: 0.6, shaftCol: C(1, 0.85, 0.65) },
+  { name: 'Sunset', sun: new V3(-0.3, 0.1, -1).normalize(), sunCol: C(1, 0.48, 0.22), sunI: 3.0, sky: C(0.42, 0.34, 0.6), gnd: C(0.3, 0.18, 0.13), hemiI: 1.3,
+    zen: C(0.08, 0.1, 0.34), hor: C(1.0, 0.44, 0.22), fog: C(0.72, 0.4, 0.38), fogD: 0.021, hill: C(0.2, 0.12, 0.22), lantern: 0.45, night: 0.15, exp: 1.05, shaft: 1.0, shaftCol: C(1, 0.6, 0.35) },
+  { name: 'Night', sun: new V3(0.35, 0.55, -1).normalize(), sunCol: C(0.5, 0.62, 1.0), sunI: 0.35, sky: C(0.06, 0.08, 0.18), gnd: C(0.05, 0.04, 0.04), hemiI: 0.9,
+    zen: C(0.003, 0.006, 0.025), hor: C(0.025, 0.035, 0.08), fog: C(0.02, 0.022, 0.045), fogD: 0.024, hill: C(0.008, 0.012, 0.025), lantern: 1, night: 1, exp: 1.3, shaft: 0.3, shaftCol: C(0.6, 0.7, 1) },
+];
+let tod = 0, todTarget = 0;
+const todEl = document.getElementById('tod');
+todEl.addEventListener('pointerdown', e => { e.stopPropagation(); todTarget = (todTarget + 1) % 3; todEl.textContent = PRE[todTarget].name; });
+const tmpC = new THREE.Color(), tmpC2 = new THREE.Color();
+function applyTod() {
+  const i = Math.min(1, Math.floor(tod)), f = THREE.MathUtils.smoothstep(tod - i, 0, 1), a = PRE[i], b = PRE[i + 1];
+  const lc = (k, out) => out.copy(a[k]).lerp(b[k], f);
+  const ln = k => a[k] + (b[k] - a[k]) * f;
+  const sd = a.sun.clone().lerp(b.sun, f).normalize();
+  U.uSunDir.value.copy(sd);
+  lc('sunCol', tmpC); const sI = ln('sunI');
+  sun.color.copy(tmpC); sun.intensity = sI;
+  U.uSunCol.value.copy(tmpC).multiplyScalar(sI / Math.PI);
+  lc('sky', tmpC); lc('gnd', tmpC2); const hI = ln('hemiI');
+  hemi.color.copy(tmpC); hemi.groundColor.copy(tmpC2); hemi.intensity = hI;
+  U.uSkyCol.value.copy(tmpC).multiplyScalar(hI / Math.PI); U.uGroundCol.value.copy(tmpC2).multiplyScalar(hI / Math.PI);
+  lc('zen', U.uZen.value); lc('hor', U.uHor.value); lc('hill', U.uHill.value); lc('fog', scene.fog.color);
+  scene.fog.density = ln('fogD');
+  U.uLantern.value = ln('lantern'); U.uNight.value = ln('night');
+  compMat.uniforms.uExposure.value = ln('exp'); compMat.uniforms.uShaft.value = ln('shaft'); lc('shaftCol', compMat.uniforms.uShaftCol.value);
+}
+
+// ---------- interaction ----------
+let yaw = 0, pitch = 0, dragging = false, downX = 0, downY = 0, lastX = 0, lastY = 0, moved = 0, lastDrag = -10;
+let vort = 0, vortTarget = 0, lastMove = -10, gustT = 0, gust = 0, nextGust = 2.5;
+const ndc = new THREE.Vector2(), ray = new V3(), gustDir = new V3(1, 0.3, 0);
+const canvas = renderer.domElement;
+canvas.addEventListener('pointerdown', e => { dragging = true; downX = lastX = e.clientX; downY = lastY = e.clientY; moved = 0; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  if (dragging) {
+    moved = Math.max(moved, Math.hypot(e.clientX - downX, e.clientY - downY));
+    if (moved >= 5) {
+      yaw -= (e.clientX - lastX) * 0.004; pitch += (e.clientY - lastY) * 0.003;
+      pitch = Math.max(-0.5, Math.min(0.8, pitch)); yaw = Math.max(-1.3, Math.min(1.3, yaw)); lastDrag = time;
+    }
+    lastX = e.clientX; lastY = e.clientY;
+  }
+  if (!dragging || e.pointerType !== 'mouse') { vortTarget = 1; lastMove = time; }
+});
+const endDrag = e => {
+  if (!dragging) return; dragging = false;
+  if (moved < 5) {
+    ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+    ray.set(ndc.x, ndc.y, 0.5).unproject(camera).sub(camera.position).normalize();
+    gustDir.copy(ray).add(new V3(0, 0.35, 0)).normalize();
+    gustT = 1.25;
+  }
+};
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', () => { dragging = false; });
+
+// ---------- loop ----------
+let time = 0, camZ = 0, last = performance.now();
+const fwd = new V3(), look = new V3(), sunScreen = new V3();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now; time += dt;
+  tod += Math.sign(todTarget - tod) * Math.min(Math.abs(todTarget - tod), dt * 0.5);
+  applyTod();
+
+  // camera glide
+  camZ -= 1.25 * dt;
+  let shift = 0;
+  if (camZ < -P) { camZ += P; shift = P; }
+  if (!dragging && time - lastDrag > 3) { yaw *= Math.exp(-dt * 0.4); pitch *= Math.exp(-dt * 0.4); }
+  camera.position.set(0.35 * Math.sin(time * 0.07), 1.62 + 0.02 * Math.sin(time * 0.5), camZ);
+  const ya = yaw + 0.05 * Math.sin(time * 0.05), pa = 0.13 + pitch;
+  fwd.set(-Math.sin(ya) * Math.cos(pa), Math.sin(pa), -Math.cos(ya) * Math.cos(pa));
+  camera.lookAt(look.copy(camera.position).add(fwd));
+  camera.updateMatrixWorld();
+
+  // wind / gusts
+  if (time > nextGust) { gustT = Math.max(gustT, 0.55); gustDir.copy(U.uWindDir.value).add(new V3(0, 0.4, 0)).normalize(); nextGust = time + 10 + Math.random() * 6; }
+  gustT = Math.max(0, gustT - dt * 0.33);
+  gust += (gustT - gust) * Math.min(1, dt * 5);
+  U.uGust.value = Math.min(1.2, gust);
+  U.uTime.value = time;
+  if (time - lastMove > 1.2) vortTarget = 0;
+  vort += (vortTarget - vort) * Math.min(1, dt * 3);
+
+  // petal sim
+  ray.set(ndc.x, ndc.y, 0.5).unproject(camera).sub(camera.position).normalize();
+  const vu = velVar.material.uniforms, pu = posVar.material.uniforms;
+  vu.uTime.value = pu.uTime.value = time; vu.uDt.value = pu.uDt.value = dt;
+  vu.uGust.value = gust; vu.uRelease.value = 0.07 + gust * 2.5; vu.uVort.value = vort;
+  vu.uVortex.value.copy(camera.position).addScaledVector(ray, 5.5); vu.uVortAxis.value.copy(ray);
+  vu.uGustDir.value.copy(gustDir);
+  pu.uShift.value = shift; pu.uCam.value.copy(camera.position);
+  gpu.compute();
+  petalMat.uniforms.tPos.value = gpu.getCurrentRenderTarget(posVar).texture;
+  petalMat.uniforms.tVel.value = gpu.getCurrentRenderTarget(velVar).texture;
+
+  // sky follows camera; shadow box follows camera
+  sky.position.copy(camera.position); hills.position.set(camera.position.x, 0, camera.position.z);
+  const tgt = new V3(camera.position.x, 0, Math.round((camZ - 18) * 2) / 2);
+  sun.target.position.copy(tgt); sun.position.copy(tgt).addScaledVector(U.uSunDir.value, 80);
+
+  // render
+  renderer.setRenderTarget(rtMain); renderer.render(scene, camera);
+
+  // god rays from the sun through gaps in the canopy
+  sunScreen.copy(camera.position).addScaledVector(U.uSunDir.value, 400).project(camera);
+  const sx = sunScreen.x * 0.5 + 0.5, sy = sunScreen.y * 0.5 + 0.5;
+  const facing = U.uSunDir.value.dot(fwd);
+  const vis = THREE.MathUtils.smoothstep(facing, 0.1, 0.6) * (1 - THREE.MathUtils.smoothstep(Math.hypot(sx - 0.5, sy - 0.5), 0.6, 1.3));
+  shaftMaskMat.uniforms.tColor.value = rtMain.texture; shaftMaskMat.uniforms.tDepth.value = rtMain.depthTexture;
+  shaftMaskMat.uniforms.uSun.value.set(sx, sy); radialMat.uniforms.uSun.value.set(sx, sy);
+  pass(shaftMaskMat, rtS1);
+  radialMat.uniforms.tIn.value = rtS1.texture; radialMat.uniforms.uStep.value = 1.0; pass(radialMat, rtS2);
+  radialMat.uniforms.tIn.value = rtS2.texture; radialMat.uniforms.uStep.value = 0.3; pass(radialMat, rtS1);
+
+  // bloom
+  brightMat.uniforms.tIn.value = rtMain.texture; pass(brightMat, b1a);
+  const blur = (src, dst, w, h, dx, dy) => { blurMat.uniforms.tIn.value = src.texture; blurMat.uniforms.uDir.value.set(dx / w, dy / h); pass(blurMat, dst); };
+  blur(b1a, b1b, b1a.width, b1a.height, 1, 0); blur(b1b, b1a, b1a.width, b1a.height, 0, 1);
+  blur(b1a, b2b, b2a.width, b2a.height, 1, 0); blur(b2b, b2a, b2a.width, b2a.height, 0, 1);
+  blur(b2a, b3b, b3a.width, b3a.height, 1, 0); blur(b3b, b3a, b3a.width, b3a.height, 0, 1);
+
+  const cu = compMat.uniforms;
+  cu.tColor.value = rtMain.texture; cu.tDepth.value = rtMain.depthTexture;
+  cu.tB1.value = b1a.texture; cu.tB2.value = b2a.texture; cu.tB3.value = b3a.texture; cu.tShaft.value = rtS1.texture;
+  cu.uShaft.value *= vis; cu.uTime.value = time % 10;
+  pass(compMat, null);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

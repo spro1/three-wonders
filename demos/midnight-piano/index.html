@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Midnight Piano — Three Wonders</title>
+<meta name="demo:title" content="Midnight Piano">
+<meta name="demo:description" content="A grand piano plays itself on an empty stage while notes rise as ribbons of light.">
+<meta name="demo:tags" content="Generative Music, Light Ribbons">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; z-index: 2; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5.6vw, 60px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .2em; opacity: .55; text-transform: uppercase; }
+  .chips { right: 24px; bottom: 30px; display: flex; gap: 10px; flex-direction: column; align-items: flex-end; }
+  .chip { pointer-events: auto; cursor: pointer; user-select: none; -webkit-user-select: none; font-size: 11px; letter-spacing: .22em; text-transform: uppercase; padding: 8px 14px; border: 1px solid rgba(255,255,255,.22); border-radius: 999px; background: rgba(10,8,14,.35); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); color: rgba(255,255,255,.78); transition: border-color .3s, color .3s; }
+  @media (max-width: 700px) { .chips { top: 18px; bottom: auto; right: 16px; gap: 8px; } .chip { padding: 6px 11px; font-size: 10px; } }
+  .chip:hover { border-color: rgba(255,255,255,.5); color: #fff; }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Midnight Piano</h1><p>Drag to orbit · click the keys to play</p></div>
+<div class="ui chips"><div class="chip" id="mood">Mood · Nocturne</div><div class="chip" id="snd">Sound · off</div></div>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const small = innerWidth < 700;
+const PR = Math.min(devicePixelRatio, small ? 1.5 : 1.75);
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(PR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false; // rendered once per frame, not again inside the floor mirror pass
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020103);
+scene.fog = new THREE.FogExp2(0x040206, 0.045);
+
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.05, 60);
+const TARGET = new THREE.Vector3(-0.15, 1.08, -1.05);
+const CAM0 = new THREE.Vector3(3.05, 2.3, 1.25);
+function frameCamera() {
+  const a = innerWidth / innerHeight;
+  const k = a < 0.75 ? 2.05 : a < 1 ? 1.7 : a < 1.4 ? 1.25 : 1;
+  camera.position.copy(TARGET).add(CAM0.clone().sub(TARGET).multiplyScalar(k));
+}
+frameCamera();
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(TARGET);
+controls.enableDamping = true;
+controls.enablePan = false;
+controls.minDistance = 2.2;
+controls.maxDistance = 10;
+controls.maxPolarAngle = 1.48;
+controls.autoRotateSpeed = 0.35;
+let lastInteract = -1e9;
+controls.addEventListener('start', () => { controls.autoRotate = false; lastInteract = 1e12; });
+controls.addEventListener('end', () => { lastInteract = performance.now() / 1000; });
+
+// ---------- procedural environment for lacquer reflections ----------
+{
+  const env = new THREE.Scene();
+  env.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.MeshBasicMaterial({ color: 0x030204, side: THREE.BackSide })));
+  const panel = (w, h, col, pos, look) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide }));
+    m.position.copy(pos); m.lookAt(look); env.add(m);
+  };
+  const O = new THREE.Vector3();
+  panel(3.5, 3.5, new THREE.Color(1.0, 0.82, 0.6).multiplyScalar(5), new THREE.Vector3(1.2, 8, 1.5), O);
+  panel(0.5, 9, new THREE.Color(0.7, 0.75, 1.0).multiplyScalar(1.0), new THREE.Vector3(-7, 3, -4), O);
+  panel(6, 4, new THREE.Color(0.6, 0.55, 0.7).multiplyScalar(0.35), new THREE.Vector3(-5, 6.5, -1), O);
+  panel(12, 2.2, new THREE.Color(0.5, 0.03, 0.06).multiplyScalar(0.8), new THREE.Vector3(0, 1.2, -8), O);
+  panel(12, 2.2, new THREE.Color(0.4, 0.02, 0.05).multiplyScalar(0.6), new THREE.Vector3(8, 1.2, 0), O);
+  panel(0.35, 6, new THREE.Color(1, 0.9, 0.8).multiplyScalar(1.6), new THREE.Vector3(6, 4, 5), O);
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromScene(env, 0.02).texture;
+  scene.environmentIntensity = 0.9;
+}
+
+// ---------- canvas textures ----------
+function canvasTex(w, h, draw, srgb = true) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 8;
+  return t;
+}
+const rnd = (a, b) => a + Math.random() * (b - a);
+const spruceTex = canvasTex(512, 512, (g, w, h) => {
+  g.fillStyle = '#e0c48c'; g.fillRect(0, 0, w, h);
+  for (let x = 0; x < w; x += rnd(2, 7)) {
+    g.fillStyle = `rgba(${90 + rnd(0, 40) | 0},${55 + rnd(0, 25) | 0},20,${rnd(0.08, 0.35)})`;
+    g.fillRect(x, 0, rnd(1, 2.5), h);
+  }
+  for (let i = 0; i < 6; i++) { g.fillStyle = 'rgba(60,35,10,0.25)'; g.fillRect(i * w / 6, 0, 1.5, h); }
+});
+spruceTex.rotation = 0.55;
+const floorTex = canvasTex(1024, 1024, (g, w, h) => {
+  const n = 8, pw = w / n;
+  for (let i = 0; i < n; i++) {
+    let y = -rnd(0, h);
+    while (y < h) {
+      const L = rnd(h * 0.35, h * 0.8), l = rnd(7, 13);
+      g.fillStyle = `hsl(${rnd(18, 28)},${rnd(35, 50)}%,${l}%)`;
+      g.fillRect(i * pw, y, pw, L);
+      for (let k = 0; k < 40; k++) {
+        g.fillStyle = `rgba(0,0,0,${rnd(0.05, 0.25)})`;
+        g.fillRect(i * pw + rnd(0, pw), y, rnd(0.6, 2), L);
+      }
+      g.fillStyle = 'rgba(0,0,0,0.85)'; g.fillRect(i * pw, y, pw, 2);
+      y += L;
+    }
+    g.fillStyle = 'rgba(0,0,0,0.9)'; g.fillRect(i * pw, 0, 2, h);
+  }
+});
+floorTex.repeat.set(10, 10);
+const hammerTone = canvasTex(256, 256, (g, w, h) => {
+  g.fillStyle = '#808080'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 900; i++) {
+    const r = rnd(2, 7), v = rnd(90, 170) | 0;
+    g.fillStyle = `rgba(${v},${v},${v},0.5)`;
+    g.beginPath(); g.arc(rnd(0, w), rnd(0, h), r, 0, 7); g.fill();
+  }
+}, false);
+hammerTone.repeat.set(5, 5);
+
+// ---------- materials ----------
+const lacquer = new THREE.MeshPhysicalMaterial({ color: 0x040404, roughness: 0.14, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.035 });
+const satinBlack = new THREE.MeshStandardMaterial({ color: 0x050505, roughness: 0.6 });
+const gold = new THREE.MeshStandardMaterial({ color: 0xb07a22, metalness: 1, roughness: 0.3, bumpMap: hammerTone, bumpScale: 0.6 });
+const brass = new THREE.MeshStandardMaterial({ color: 0xc89a50, metalness: 1, roughness: 0.38 });
+const chrome = new THREE.MeshStandardMaterial({ color: 0xd8dde4, metalness: 1, roughness: 0.25 });
+const spruce = new THREE.MeshStandardMaterial({ map: spruceTex, roughness: 0.6 });
+const ivory = new THREE.MeshPhysicalMaterial({ color: 0xd8d0bd, roughness: 0.38, clearcoat: 0.25, clearcoatRoughness: 0.3 });
+const ebony = new THREE.MeshPhysicalMaterial({ color: 0x080808, roughness: 0.32, clearcoat: 0.7, clearcoatRoughness: 0.15 });
+const felt = new THREE.MeshStandardMaterial({ color: 0xd8d0be, roughness: 0.95 });
+const damperFelt = new THREE.MeshStandardMaterial({ color: 0x1b1612, roughness: 0.85 });
+const leather = new THREE.MeshPhysicalMaterial({ color: 0x0b0b0c, roughness: 0.48, clearcoat: 0.3, clearcoatRoughness: 0.5 });
+
+// ---------- piano outline (top view: x right, b = distance back from the case front) ----------
+const CTRL = [[-0.78, 0], [-0.78, 0.7], [-0.78, 1.5], [-0.78, 2.22], [-0.755, 2.46], [-0.65, 2.6], [-0.47, 2.67], [-0.25, 2.645],
+  [-0.05, 2.55], [0.09, 2.38], [0.18, 2.14], [0.245, 1.9], [0.305, 1.64], [0.39, 1.37], [0.52, 1.08], [0.665, 0.78], [0.755, 0.49], [0.78, 0.22], [0.78, 0]];
+const curve = new THREE.CatmullRomCurve3(CTRL.map(p => new THREE.Vector3(p[0], p[1], 0)), false, 'centripetal');
+const OUTP = curve.getSpacedPoints(300).map(v => [v.x, v.y]);
+for (let i = 1; i < 16; i++) OUTP.push([0.78 - i * 1.56 / 16, 0]);
+
+function polyArea(P) { let a = 0; for (let i = 0; i < P.length; i++) { const p = P[i], q = P[(i + 1) % P.length]; a += p[0] * q[1] - q[0] * p[1]; } return a / 2; }
+function offsetPoly(P, d) {
+  const s = polyArea(P) > 0 ? 1 : -1, n = P.length;
+  return P.map((p, i) => {
+    const a = P[(i - 1 + n) % n], c = P[(i + 1) % n];
+    const tx = c[0] - a[0], ty = c[1] - a[1], L = Math.hypot(tx, ty) || 1;
+    return [p[0] - ty / L * d * s, p[1] + tx / L * d * s];
+  });
+}
+function clipPoly(P, keep) { // Sutherland-Hodgman against one half-plane; keep(p) => signed distance >= 0 kept
+  const out = [];
+  for (let i = 0; i < P.length; i++) {
+    const a = P[i], c = P[(i + 1) % P.length], da = keep(a), dc = keep(c);
+    if (da >= 0) out.push(a);
+    if ((da >= 0) !== (dc >= 0)) { const t = da / (da - dc); out.push([a[0] + (c[0] - a[0]) * t, a[1] + (c[1] - a[1]) * t]); }
+  }
+  return out;
+}
+function spanAt(b) {
+  let mn = 1e9, mx = -1e9;
+  for (let i = 0; i < OUTP.length; i++) {
+    const a = OUTP[i], c = OUTP[(i + 1) % OUTP.length];
+    if ((a[1] <= b && c[1] > b) || (c[1] <= b && a[1] > b)) {
+      const x = a[0] + (b - a[1]) / (c[1] - a[1]) * (c[0] - a[0]);
+      if (x < mn) mn = x; if (x > mx) mx = x;
+    }
+  }
+  return mx < mn ? null : [mn, mx];
+}
+const MAXB = 2.67, BT = 160, bentTab = new Float32Array(BT + 1);
+for (let i = 0; i <= BT; i++) { const s = spanAt(Math.min(MAXB - 0.001, Math.max(0.001, i / BT * MAXB))); bentTab[i] = s ? s[1] : -0.78; }
+const bentX = b => b <= 0 ? 0.78 : b >= MAXB ? -0.78 : bentTab[Math.round(b / MAXB * BT)];
+
+const toV2 = P => P.map(p => new THREE.Vector2(p[0], p[1]));
+const shapeOf = (P, holes = []) => { const s = new THREE.Shape(toV2(P)); holes.forEach(h => s.holes.push(new THREE.Path(toV2(h)))); return s; };
+const flat = g => { g.rotateX(-Math.PI / 2); return g; }; // shape y (b) -> world -z, extrude depth -> +y
+
+const piano = new THREE.Group();
+scene.add(piano);
+const add = (geo, mat, x = 0, y = 0, z = 0, parent = piano, shadow = true) => {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = shadow; m.receiveShadow = true; parent.add(m); return m;
+};
+
+const RIM_Y = 0.62, RIM_H = 0.38, RIM_TOP = RIM_Y + RIM_H + 0.006;
+const INNER = offsetPoly(OUTP, 0.045);
+add(flat(new THREE.ExtrudeGeometry(shapeOf(OUTP, [INNER]), { depth: RIM_H, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.006, bevelSegments: 3, curveSegments: 1 })), lacquer, 0, RIM_Y);
+add(flat(new THREE.ShapeGeometry(shapeOf(INNER))), spruce, 0, 0.80, 0);
+add(flat(new THREE.ShapeGeometry(shapeOf(OUTP))), new THREE.MeshStandardMaterial({ color: 0x050505, roughness: 0.6, side: THREE.DoubleSide }), 0, RIM_Y - 0.004, 0, piano, false);
+
+// cast-iron harp plate with cut-outs
+const INNER2 = offsetPoly(OUTP, 0.075);
+const plateOutline = clipPoly(INNER2, p => p[1] - 0.46);
+const holes = [
+  [[-0.60, 0.56], [-0.37, 0.56], [-0.35, 2.15], [-0.47, 2.34], [-0.60, 2.2]],
+  [[-0.29, 0.56], [0.0, 0.56], [0.035, 1.55], [0.0, 2.15], [-0.12, 2.36], [-0.26, 2.22]],
+  [[0.09, 0.56], [0.6, 0.56], [0.51, 0.87], [0.335, 1.24], [0.22, 1.53], [0.09, 1.6]],
+];
+const plateGeo = o => flat(new THREE.ExtrudeGeometry(o, { depth: 0.012, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.008, bevelSegments: 3, curveSegments: 24 }));
+const plateShape = shapeOf(plateOutline, holes);
+[[-0.45, 1.9], [-0.15, 1.85], [0.18, 1.2], [-0.48, 1.0]].forEach(([x, b]) => { const h = new THREE.Path(); h.absarc(x, b, 0.035, 0, Math.PI * 2, true); plateShape.holes.push(h); });
+add(plateGeo(plateShape), gold, 0, 0.852);
+add(plateGeo(shapeOf(clipPoly(clipPoly(INNER2, p => p[1] - 0.06), p => 0.30 - p[1]))), gold, 0, 0.852);
+add(new THREE.BoxGeometry(1.42, 0.03, 0.16), satinBlack, -0.03, 0.815, -0.38, piano, false); // action shadow under the hammer gap
+
+// ---------- keyboard ----------
+const NOTES = 88, KB = 1.226, WW = KB / 52;
+const isBlack = n => [1, 3, 6, 8, 10].includes((n + 21) % 12);
+const keyX = new Float32Array(NOTES), keyIdx = new Int16Array(NOTES);
+{
+  let wc = 0, bc = 0;
+  const off = { 1: -0.12, 3: 0.12, 6: -0.15, 8: 0, 10: 0.15 };
+  for (let n = 0; n < NOTES; n++) {
+    if (isBlack(n)) { keyX[n] = -KB / 2 + wc * WW + off[(n + 21) % 12] * WW; keyIdx[n] = bc++; }
+    else { keyX[n] = -KB / 2 + (wc + 0.5) * WW; keyIdx[n] = wc++; }
+  }
+}
+const KEY_TOP = 0.722, PIVOT_Z = -0.32;
+const whiteGeo = new RoundedBoxGeometry(WW - 0.0013, 0.022, 0.205, 2, 0.0018);
+const blackGeo = new RoundedBoxGeometry(0.0128, 0.024, 0.145, 2, 0.002);
+{ // taper black key tops
+  const p = blackGeo.attributes.position;
+  for (let i = 0; i < p.count; i++) if (p.getY(i) > 0) { p.setX(i, p.getX(i) * 0.78); if (p.getZ(i) > 0) p.setZ(i, p.getZ(i) - 0.006); }
+  blackGeo.computeVertexNormals();
+}
+const whiteKeys = new THREE.InstancedMesh(whiteGeo, ivory, 52);
+const blackKeys = new THREE.InstancedMesh(blackGeo, ebony, 36);
+[whiteKeys, blackKeys].forEach(m => { m.castShadow = true; m.receiveShadow = true; piano.add(m); });
+const keyDepth = new Float32Array(NOTES), keyHold = new Float32Array(NOTES);
+const _m = new THREE.Matrix4(), _r = new THREE.Matrix4(), _t = new THREE.Matrix4(), _p = new THREE.Vector3();
+function keyMatrix(n) {
+  const bl = isBlack(n);
+  const y = bl ? KEY_TOP + 0.007 : KEY_TOP - 0.011, z = bl ? 0.083 : 0.1075;
+  _t.makeTranslation(keyX[n], y, z - PIVOT_Z);
+  _r.makeRotationX(keyDepth[n] * 0.02);
+  _m.makeTranslation(0, 0, PIVOT_Z).multiply(_r).multiply(_t);
+  (bl ? blackKeys : whiteKeys).setMatrixAt(keyIdx[n], _m);
+}
+for (let n = 0; n < NOTES; n++) keyMatrix(n);
+
+// keybed, key slip, cheeks, fallboard
+add(new THREE.BoxGeometry(1.56, 0.05, 0.24), lacquer, 0, 0.645, 0.118);
+add(new RoundedBoxGeometry(KB + 0.01, 0.045, 0.022, 3, 0.006), lacquer, 0, 0.684, 0.222);
+for (const s of [-1, 1]) add(new RoundedBoxGeometry(0.165, 0.15, 0.245, 4, 0.03), lacquer, s * 0.6955, 0.695, 0.115);
+add(new RoundedBoxGeometry(KB + 0.01, 0.085, 0.03, 3, 0.008), lacquer, 0, 0.775, 0.012).rotation.x = -0.28;
+
+// ---------- strings, pins, hammers, dampers ----------
+const strings = []; // {n, x0,b0,x1,b1,y}
+const hammerX = new Float32Array(NOTES), hammerB = 0.38;
+for (let n = 0; n < NOTES; n++) {
+  let x0, x1, b1, y;
+  if (n < 20) { x0 = -0.64 + n * 0.0155; x1 = -0.46 + n * 0.021; b1 = 2.38 - n * 0.0045; y = 0.905; }
+  else {
+    x0 = x1 = -0.30 + (n - 20) / 67 * 0.90; y = 0.89;
+    b1 = 2.3; while (b1 > 0.72 && bentX(b1) - 0.09 < x0) b1 -= 0.01;
+  }
+  const cnt = n < 8 ? 1 : n < 28 ? 2 : 3;
+  for (let k = 0; k < cnt; k++) {
+    const o = (k - (cnt - 1) / 2) * 0.0026;
+    strings.push({ n, x0: x0 + o, b0: 0.11 + (strings.length % 2) * 0.045, x1: x1 + o, b1, y, bass: n < 20 });
+  }
+  hammerX[n] = x0 + (x1 - x0) * (hammerB - 0.11) / (b1 - 0.11);
+}
+const sPos = new Float32Array(strings.length * 6), sCol = new Float32Array(strings.length * 6), sBase = new Float32Array(strings.length * 3);
+strings.forEach((s, i) => {
+  sPos.set([s.x0, s.y, -s.b0, s.x1, s.y, -s.b1], i * 6);
+  const c = s.bass ? [0.13, 0.065, 0.03] : [0.075, 0.078, 0.085];
+  sBase.set(c, i * 3); sCol.set([...c, ...c], i * 6);
+});
+const stringGeo = new THREE.BufferGeometry();
+stringGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+stringGeo.setAttribute('color', new THREE.BufferAttribute(sCol, 3));
+piano.add(new THREE.LineSegments(stringGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.7 })));
+
+const pins = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.0034, 0.0034, 0.034, 8), chrome, strings.length);
+strings.forEach((s, i) => { _m.makeTranslation(s.x0, 0.885, -s.b0); pins.setMatrixAt(i, _m); });
+piano.add(pins);
+
+const hammerGeo = mergeGeometries([
+  new RoundedBoxGeometry(0.0105, 0.032, 0.024, 2, 0.004).translate(0, -0.016, 0),
+  new THREE.BoxGeometry(0.003, 0.003, 0.11).translate(0, -0.03, 0.06),
+].map(g => g.index ? g.toNonIndexed() : g));
+const hammers = new THREE.InstancedMesh(hammerGeo, felt, NOTES);
+hammers.castShadow = true; piano.add(hammers);
+const hammerT = new Float32Array(NOTES).fill(9);
+const DAMP = 66;
+const dampers = new THREE.InstancedMesh(new RoundedBoxGeometry(0.0085, 0.026, 0.03, 2, 0.003), damperFelt, DAMP);
+dampers.castShadow = true; piano.add(dampers);
+
+// ---------- lid and prop stick ----------
+const LID_A = 0.6, cosA = Math.cos(LID_A), sinA = Math.sin(LID_A), tanA = Math.tan(LID_A);
+const lidPivot = new THREE.Group();
+lidPivot.position.set(-0.78, RIM_TOP + 0.006, 0);
+lidPivot.rotation.z = LID_A;
+piano.add(lidPivot);
+add(flat(new THREE.ExtrudeGeometry(shapeOf(OUTP), { depth: 0.024, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.006, bevelSegments: 3, curveSegments: 1 })), lacquer, 0.78, 0, 0, lidPivot);
+{
+  const b0 = 1.05, w = bentX(b0) + 0.78, xl = w - 0.09;
+  const B = new THREE.Vector3(bentX(b0) - 0.05, RIM_TOP, -b0);
+  const T = new THREE.Vector3(-0.78 + xl * cosA, RIM_TOP + 0.006 + xl * sinA, -b0);
+  const len = B.distanceTo(T);
+  const stick = add(new THREE.CylinderGeometry(0.011, 0.013, len, 12), lacquer);
+  stick.position.copy(B).add(T).multiplyScalar(0.5);
+  stick.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), T.clone().sub(B).normalize());
+}
+
+// ---------- legs, lyre, pedals ----------
+const legProfile = [[0.001, 0], [0.04, 0], [0.047, 0.02], [0.04, 0.045], [0.034, 0.07], [0.037, 0.25], [0.043, 0.39], [0.05, 0.46], [0.06, 0.48], [0.06, 0.5], [0.05, 0.51], [0.064, 0.52], [0.064, 0.55], [0.001, 0.55]];
+const legGeo = new THREE.LatheGeometry(legProfile.map(p => new THREE.Vector2(p[0], p[1])), 32);
+const casterGeo = new THREE.CylinderGeometry(0.03, 0.03, 0.026, 20).rotateZ(Math.PI / 2);
+for (const [x, b] of [[-0.62, 0.02], [0.62, 0.02], [-0.36, 2.38]]) {
+  add(legGeo, lacquer, x, 0.07, -b);
+  add(casterGeo, brass, x, 0.032, -b);
+  add(new THREE.BoxGeometry(0.05, 0.03, 0.04), brass, x, 0.06, -b);
+}
+for (const s of [-1, 1]) add(new THREE.BoxGeometry(0.026, 0.5, 0.032), lacquer, s * 0.075, 0.37, 0.05);
+add(new THREE.BoxGeometry(0.11, 0.44, 0.012), lacquer, 0, 0.38, 0.05);
+add(new RoundedBoxGeometry(0.38, 0.075, 0.13, 3, 0.02), lacquer, 0, 0.095, 0.05);
+const brace = add(new THREE.CylinderGeometry(0.008, 0.008, 0.62, 8), lacquer, 0, 0.36, -0.2);
+brace.rotation.x = 0.85;
+const pedals = [-0.068, 0, 0.068].map(x => {
+  const g = new THREE.Group(); g.position.set(x, 0.085, 0.1); piano.add(g);
+  add(new RoundedBoxGeometry(0.03, 0.012, 0.13, 2, 0.005), brass, 0, 0, 0.055, g).rotation.x = -0.12;
+  return g;
+});
+
+// bench
+{
+  const bz = 0.8;
+  add(new RoundedBoxGeometry(0.84, 0.06, 0.38, 4, 0.018), lacquer, 0, 0.47, bz);
+  add(new RoundedBoxGeometry(0.8, 0.06, 0.35, 5, 0.026), leather, 0, 0.53, bz);
+  const bl = new THREE.LatheGeometry(legProfile.map(p => new THREE.Vector2(p[0] * 0.55, p[1] * 0.8)), 20);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) add(bl, lacquer, sx * 0.37, 0.0, bz + sz * 0.15);
+}
+
+// ---------- stage: mirror floor, planks, curtain ----------
+const mirror = new Reflector(new THREE.CircleGeometry(16, 64), {
+  textureWidth: innerWidth * PR * 0.5, textureHeight: innerHeight * PR * 0.5, color: 0x8a8a8a, clipBias: 0.003,
+});
+mirror.rotation.x = -Math.PI / 2;
+scene.add(mirror);
+const floor = new THREE.Mesh(new THREE.CircleGeometry(16, 64).rotateX(-Math.PI / 2),
+  new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.42, metalness: 0, transparent: true, opacity: 0.66 }));
+floorTex.repeat.set(12, 12);
+floor.position.y = 0.002; floor.receiveShadow = true;
+scene.add(floor);
+
+{
+  const R = 7.5, H = 9, seg = small ? 640 : 1100;
+  const g = new THREE.CylinderGeometry(R, R, H, seg, 12, true);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i), y = p.getY(i) + H / 2, th = Math.atan2(z, x);
+    const pleat = 0.13 * Math.sin(th * 150 + 0.9 * Math.sin(th * 9) + 0.25 * Math.sin(th * 31)) * (1 + 0.35 * (1 - y / H));
+    const r = R + pleat;
+    p.setX(i, Math.cos(th) * r); p.setZ(i, Math.sin(th) * r);
+  }
+  g.computeVertexNormals();
+  const curtain = new THREE.Mesh(g, new THREE.MeshPhysicalMaterial({
+    color: 0x5a0712, roughness: 0.75, sheen: 1, sheenColor: new THREE.Color(0xff4058), sheenRoughness: 0.45, side: THREE.BackSide,
+  }));
+  curtain.position.y = H / 2;
+  curtain.receiveShadow = true;
+  scene.add(curtain);
+}
+
+// ---------- lights ----------
+scene.add(new THREE.AmbientLight(0x1a1020, 0.25));
+const LIGHT_P = new THREE.Vector3(0.9, 6.4, 1.3), LIGHT_T = new THREE.Vector3(-0.05, 0.6, -0.95);
+const spot = new THREE.SpotLight(0xffd6a6, 95, 0, 0.36, 0.55, 2);
+spot.position.copy(LIGHT_P); spot.target.position.copy(LIGHT_T);
+spot.castShadow = true;
+spot.shadow.mapSize.set(small ? 1024 : 2048, small ? 1024 : 2048);
+spot.shadow.camera.near = 3; spot.shadow.camera.far = 9;
+spot.shadow.bias = -0.0004; spot.shadow.normalBias = 0.015;
+scene.add(spot, spot.target);
+const wash = new THREE.SpotLight(0x4060ff, 60, 0, 0.75, 1, 1.6);
+wash.position.set(2.5, 6.5, 2.5); wash.target.position.set(-5.5, 3.2, -5);
+scene.add(wash, wash.target);
+const wash2 = new THREE.SpotLight(0xff3050, 40, 0, 0.7, 1, 1.6);
+wash2.position.set(-2.5, 6.5, 1.5); wash2.target.position.set(5.5, 3.2, -5);
+scene.add(wash2, wash2.target);
+const rim = new THREE.SpotLight(0x8aa0ff, 40, 0, 0.32, 0.8, 2);
+rim.position.set(-3.5, 4.5, -5.5); rim.target.position.set(0, 1.4, -1);
+scene.add(rim, rim.target);
+
+// haze cone along the spotlight
+const hazeMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uCol: { value: new THREE.Color(1.0, 0.75, 0.5) }, uH: { value: 1 }, uTime: { value: 0 } },
+  vertexShader: `varying vec3 vN; varying vec3 vV; varying float vT; varying float vWy; uniform float uH;
+    void main(){ vec4 wp = modelMatrix*vec4(position,1.); vWy = wp.y; vT = (uH*0.5 - position.y)/uH;
+      vec4 mv = viewMatrix*wp; vV = -mv.xyz; vN = normalize(normalMatrix*normal); gl_Position = projectionMatrix*mv; }`,
+  fragmentShader: `varying vec3 vN; varying vec3 vV; varying float vT; varying float vWy; uniform vec3 uCol; uniform float uTime;
+    void main(){ float f = clamp(abs(dot(normalize(vN), normalize(vV))), 0.0, 1.0); f = f*f*f; f *= f;
+      float a = f * smoothstep(0.0, 0.25, vT) * (1.0 - 0.55*vT) * smoothstep(0.0, 1.2, vWy);
+      a *= 0.9 + 0.1*sin(vT*20.0 - uTime*0.7);
+      gl_FragColor = vec4(uCol * a * 0.12, 1.0); }`,
+});
+{
+  const dir = LIGHT_T.clone().sub(LIGHT_P), h = dir.length() * 1.05;
+  const g = new THREE.ConeGeometry(Math.tan(0.34) * h, h, 64, 1, true);
+  hazeMat.uniforms.uH.value = h;
+  const cone = new THREE.Mesh(g, hazeMat);
+  cone.position.copy(LIGHT_P).addScaledVector(dir.normalize(), h / 2);
+  cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+  cone.renderOrder = 5;
+  scene.add(cone);
+}
+
+// dust motes inside the beam
+const dustMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime: { value: 0 }, uLP: { value: LIGHT_P }, uLD: { value: LIGHT_T.clone().sub(LIGHT_P).normalize() }, uScale: { value: innerHeight * PR * 0.5 } },
+  vertexShader: `uniform float uTime; uniform vec3 uLP; uniform vec3 uLD; uniform float uScale; attribute float aSeed; varying float vA;
+    void main(){ vec3 p = position + vec3(sin(uTime*0.11+aSeed*6.0), sin(uTime*0.07+aSeed*9.0)*1.4, cos(uTime*0.09+aSeed*4.0))*0.25;
+      vec3 d = p - uLP; float t = dot(d, uLD); float r = length(d - uLD*t); float rad = t*tan(0.34);
+      vA = smoothstep(rad, rad*0.6, r) * smoothstep(0.0, 1.0, p.y) * (0.5+0.5*sin(uTime*1.3+aSeed*40.0));
+      vec4 mv = modelViewMatrix*vec4(p,1.); gl_PointSize = uScale*0.012/(-mv.z); gl_Position = projectionMatrix*mv; }`,
+  fragmentShader: `varying float vA; void main(){ float d = length(gl_PointCoord-0.5); float a = smoothstep(0.5,0.0,d)*vA; gl_FragColor = vec4(vec3(1.0,0.8,0.6)*a*0.7,1.0); }`,
+});
+{
+  const N = small ? 250 : 600, pos = new Float32Array(N * 3), seed = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const t = Math.random(), p = LIGHT_P.clone().lerp(LIGHT_T, t * 1.05), r = Math.sqrt(Math.random()) * Math.tan(0.34) * LIGHT_P.distanceTo(LIGHT_T) * t, a = Math.random() * 7;
+    pos.set([p.x + Math.cos(a) * r, p.y, p.z + Math.sin(a) * r], i * 3); seed[i] = Math.random();
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1));
+  const pts = new THREE.Points(g, dustMat); pts.frustumCulled = false; scene.add(pts);
+}
+
+// ---------- moods ----------
+const MOODS = [
+  { name: 'Nocturne', scale: [0, 2, 3, 5, 7, 8, 10], root: 50, bpm: 68, hueLo: 0.80, hueHi: 0.44, wash: 0x6a58ff, wash2: 0xd02a78, rim: 0x7a90ff, spot: 0xffd9b0, turb: 1, washK: 1.7, haze: [0.85, 0.8, 0.95] },
+  { name: 'Amber', scale: [0, 2, 4, 6, 7, 9, 11], root: 53, bpm: 76, hueLo: 0.94, hueHi: 1.15, wash: 0xff7a28, wash2: 0xff2a40, rim: 0xffc070, spot: 0xffcf95, turb: 0.8, washK: 1, haze: [1.0, 0.72, 0.45] },
+  { name: 'Storm', scale: [0, 2, 3, 5, 7, 8, 11], root: 52, bpm: 104, hueLo: 0.56, hueHi: 0.93, washK: 1.2, wash: 0x6a3cff, wash2: 0x9a40ff, rim: 0xa8c0ff, spot: 0xe8e4ff, turb: 1.9, haze: [0.75, 0.8, 1.0] },
+];
+let mood = 0;
+const moodBtn = document.getElementById('mood');
+function applyMood() {
+  const m = MOODS[mood];
+  wash.color.set(m.wash); wash2.color.set(m.wash2); rim.color.set(m.rim); spot.color.set(m.spot);
+  hazeMat.uniforms.uCol.value.setRGB(...m.haze);
+  moodBtn.textContent = 'Mood · ' + m.name;
+}
+applyMood();
+moodBtn.addEventListener('click', () => { mood = (mood + 1) % MOODS.length; applyMood(); });
+const _c = new THREE.Color();
+function noteColor(n, out) {
+  const m = MOODS[mood], t = n / 87;
+  return out.setHSL(((m.hueLo + (m.hueHi - m.hueLo) * t) % 1 + 1) % 1, 0.9, 0.55);
+}
+
+// ---------- light ribbons ----------
+const NR = small ? 70 : 160, L = small ? 36 : 64, SAMPLE = 0.06;
+const rib = [];
+const rPos = new Float32Array(NR * L * 2 * 3), rUV = new Float32Array(NR * L * 2 * 2), rCA = new Float32Array(NR * L * 2 * 3), rCB = new Float32Array(NR * L * 2 * 3), rLife = new Float32Array(NR * L * 2);
+const rIdx = [];
+for (let r = 0; r < NR; r++) {
+  rib.push({ on: false, pos: new THREE.Vector3(), vel: new THREE.Vector3(), age: 0, life: 10, hist: new Float32Array(L * 3), acc: 0, w: 1, seed: 0 });
+  for (let k = 0; k < L; k++) {
+    const v = (r * L + k) * 2;
+    rUV.set([k / (L - 1), 0, k / (L - 1), 1], v * 2);
+    if (k < L - 1) rIdx.push(v, v + 1, v + 2, v + 1, v + 3, v + 2);
+  }
+}
+const ribGeo = new THREE.BufferGeometry();
+ribGeo.setAttribute('position', new THREE.BufferAttribute(rPos, 3).setUsage(THREE.DynamicDrawUsage));
+ribGeo.setAttribute('aUv', new THREE.BufferAttribute(rUV, 2));
+ribGeo.setAttribute('aCA', new THREE.BufferAttribute(rCA, 3));
+ribGeo.setAttribute('aCB', new THREE.BufferAttribute(rCB, 3));
+ribGeo.setAttribute('aLife', new THREE.BufferAttribute(rLife, 1).setUsage(THREE.DynamicDrawUsage));
+ribGeo.setIndex(rIdx);
+const ribMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  uniforms: { uTime: { value: 0 } },
+  vertexShader: `attribute vec2 aUv; attribute vec3 aCA; attribute vec3 aCB; attribute float aLife; varying vec2 vUv; varying vec3 vCol; varying float vLife;
+    void main(){ vUv = aUv; vCol = mix(aCA, aCB, aUv.x); vLife = aLife; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `varying vec2 vUv; varying vec3 vCol; varying float vLife; uniform float uTime;
+    void main(){ float u = vUv.x, v = vUv.y;
+      float edge = smoothstep(0.0, 0.2, v) * pow(clamp(1.0 - v, 0.0, 1.0), 1.6);
+      float len = pow(clamp(1.0 - u, 0.0, 1.0), 1.4) * smoothstep(0.0, 0.04, u);
+      float rays = 0.8 + 0.2*sin(u*22.0 - uTime*1.6);
+      float a = edge * len * rays * vLife;
+      gl_FragColor = vec4(max(vCol * a * 1.25, 0.0), 1.0); }`,
+});
+const ribMesh = new THREE.Mesh(ribGeo, ribMat);
+ribMesh.frustumCulled = false; ribMesh.renderOrder = 6;
+scene.add(ribMesh);
+let ribNext = 0;
+function spawnRibbon(n, vel) {
+  let r = rib.findIndex(o => !o.on);
+  if (r < 0) { r = ribNext; ribNext = (ribNext + 1) % NR; }
+  const o = rib[r];
+  const ss = strings.find(s => s.n === n);
+  const t = rnd(0.12, 0.45);
+  o.pos.set(ss.x0 + (ss.x1 - ss.x0) * t, ss.y + 0.01, -(ss.b0 + (ss.b1 - ss.b0) * t));
+  o.vel.set(0, 0.35, 0); o.age = 0; o.life = rnd(12, 16); o.acc = 0; o.on = true; o.seed = Math.random() * 10;
+  o.w = 0.6 + vel * 0.8;
+  for (let k = 0; k < L; k++) o.hist.set([o.pos.x, o.pos.y, o.pos.z], k * 3);
+  noteColor(n, _c);
+  const cb = _c.clone().offsetHSL(0.09, 0, 0.05);
+  for (let k = 0; k < L * 2; k++) { const v = r * L * 2 + k; rCA.set([_c.r, _c.g, _c.b], v * 3); rCB.set([cb.r, cb.g, cb.b], v * 3); }
+  ribGeo.attributes.aCA.needsUpdate = ribGeo.attributes.aCB.needsUpdate = true;
+}
+const _tgt = new THREE.Vector3();
+function flow(p, t, turb, o) {
+  const b = -p.z;
+  let under = false;
+  if (b > 0.03 && b < MAXB - 0.03) {
+    const w = bentX(b) + 0.78, ex = -0.78 + w * cosA, ly = RIM_TOP + (p.x + 0.78) * tanA;
+    if (p.x < ex && p.y < ly && p.x > -0.78) {
+      under = true;
+      const gap = ly - p.y;
+      if (gap < 0.12) o.set(cosA * 0.75, sinA * 0.75, 0); else o.set(0.25, 0.3, 0);
+    }
+  }
+  const n1 = Math.sin(p.y * 1.9 + p.z * 1.3 + t * 0.35), n2 = Math.sin(p.z * 1.7 - p.x * 1.1 + t * 0.29 + 1.7), n3 = Math.sin(p.x * 1.4 + p.y * 1.2 - t * 0.31 + 4.1);
+  if (!under) {
+    // swirl around a vertical axis above the piano: rising helices that settle into a slow aurora ring
+    const dx = p.x + 0.1, dz = p.z + 1.2, r = Math.hypot(dx, dz) + 1e-4;
+    const hi = Math.min(1, Math.max(0, (p.y - 1.4) / 0.72));
+    const sw = (0.48 + 0.1 * n1) * Math.min(1, r / 0.6);
+    o.set(-dz / r * sw + dx / r * (0.03 - 0.12 * (r - 1.1)) + n1 * 0.12 * turb, 0.36 * (1 - hi) + 0.015 + n3 * 0.07 * turb, dx / r * sw + dz / r * (0.03 - 0.12 * (r - 1.1)) + n2 * 0.12 * turb);
+  }
+}
+const up = new THREE.Vector3(0, 1, 0), _a = new THREE.Vector3(), _b = new THREE.Vector3(), _s = new THREE.Vector3(), _cam = new THREE.Vector3(), _prev = new THREE.Vector3();
+function updateRibbons(dt, t) {
+  const turb = MOODS[mood].turb;
+  _cam.copy(camera.position);
+  for (let r = 0; r < NR; r++) {
+    const o = rib[r], base = r * L * 2;
+    if (!o.on) continue;
+    o.age += dt;
+    if (o.age > o.life) {
+      o.on = false;
+      rPos.fill(0, base * 3, (base + L * 2) * 3); rLife.fill(0, base, base + L * 2);
+      continue;
+    }
+    flow(o.pos, t + o.seed, turb, _tgt);
+    o.vel.lerp(_tgt, 1 - Math.exp(-dt * 1.6));
+    o.pos.addScaledVector(o.vel, dt);
+    o.acc += dt;
+    if (o.acc > SAMPLE) { o.acc = 0; o.hist.copyWithin(3, 0, (L - 1) * 3); }
+    o.hist[0] = o.pos.x; o.hist[1] = o.pos.y; o.hist[2] = o.pos.z;
+    const life = Math.min(1, o.age / 0.3) * Math.min(1, (o.life - o.age) / 3);
+    const sheet = Math.min(1, Math.max(0, (o.age - 1.5) / 4)) * 0.5;
+    const H = o.hist;
+    for (let k = 0; k < L; k++) {
+      const k0 = Math.max(0, k - 1), k1 = Math.min(L - 1, k + 1);
+      _a.set(H[k0 * 3] - H[k1 * 3], H[k0 * 3 + 1] - H[k1 * 3 + 1], H[k0 * 3 + 2] - H[k1 * 3 + 2]);
+      _b.set(H[k * 3], H[k * 3 + 1], H[k * 3 + 2]);
+      _s.subVectors(_cam, _b).cross(_a);
+      if (_s.lengthSq() < 1e-12) _s.copy(up);
+      _s.normalize();
+      if (k === 0) { if (_s.y < 0) _s.negate(); } else if (_s.dot(_prev) < 0) _s.negate(); // keep the strip from flipping
+      _s.lerp(up, sheet).normalize();
+      _prev.copy(_s);
+      const ageK = o.age - k * SAMPLE;
+      const w = (0.008 + 0.09 * Math.min(1, Math.max(0, ageK) / 5)) * o.w * Math.min(1, (k + 1) / 8);
+      const v = (base + k * 2) * 3;
+      rPos[v] = _b.x - _s.x * w * 0.15; rPos[v + 1] = _b.y - _s.y * w * 0.15; rPos[v + 2] = _b.z - _s.z * w * 0.15;
+      rPos[v + 3] = _b.x + _s.x * w * 0.85; rPos[v + 4] = _b.y + _s.y * w * 0.85; rPos[v + 5] = _b.z + _s.z * w * 0.85;
+      rLife[base + k * 2] = rLife[base + k * 2 + 1] = life;
+    }
+  }
+  ribGeo.attributes.position.needsUpdate = true;
+  ribGeo.attributes.aLife.needsUpdate = true;
+}
+
+// sparkles
+const NS = small ? 500 : 1400;
+const spPos = new Float32Array(NS * 3), spCol = new Float32Array(NS * 3), spA = new Float32Array(NS), spVel = new Float32Array(NS * 3), spAge = new Float32Array(NS).fill(99), spLife = new Float32Array(NS);
+const spGeo = new THREE.BufferGeometry();
+spGeo.setAttribute('position', new THREE.BufferAttribute(spPos, 3).setUsage(THREE.DynamicDrawUsage));
+spGeo.setAttribute('color', new THREE.BufferAttribute(spCol, 3));
+spGeo.setAttribute('aA', new THREE.BufferAttribute(spA, 1).setUsage(THREE.DynamicDrawUsage));
+const spMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, vertexColors: true,
+  uniforms: { uScale: { value: innerHeight * PR * 0.5 } },
+  vertexShader: `attribute float aA; varying float vA; varying vec3 vC; uniform float uScale;
+    void main(){ vA = aA; vC = color; vec4 mv = modelViewMatrix*vec4(position,1.); gl_PointSize = uScale*0.016/(-mv.z); gl_Position = projectionMatrix*mv; }`,
+  fragmentShader: `varying float vA; varying vec3 vC; void main(){ float d = length(gl_PointCoord-0.5); float a = pow(smoothstep(0.5,0.0,d),2.0)*vA; gl_FragColor = vec4(vC*a*2.2,1.0); }`,
+});
+const sparkPts = new THREE.Points(spGeo, spMat); sparkPts.frustumCulled = false; sparkPts.renderOrder = 7; scene.add(sparkPts);
+let spNext = 0;
+function spawnSparks(x, y, z, n, count) {
+  noteColor(n, _c);
+  for (let i = 0; i < count; i++) {
+    const j = spNext; spNext = (spNext + 1) % NS;
+    spPos.set([x + rnd(-0.03, 0.03), y, z + rnd(-0.08, 0.08)], j * 3);
+    spVel.set([rnd(-0.1, 0.25), rnd(0.25, 0.7), rnd(-0.1, 0.1)], j * 3);
+    spCol.set([_c.r, _c.g, _c.b], j * 3); spAge[j] = 0; spLife[j] = rnd(1.5, 3.5);
+  }
+  spGeo.attributes.color.needsUpdate = true;
+}
+function updateSparks(dt, t) {
+  for (let j = 0; j < NS; j++) {
+    if (spAge[j] > spLife[j]) { spA[j] = 0; continue; }
+    spAge[j] += dt;
+    const i = j * 3;
+    spVel[i] += Math.sin(t * 1.3 + j) * 0.12 * dt;
+    spPos[i] += spVel[i] * dt; spPos[i + 1] += spVel[i + 1] * dt; spPos[i + 2] += spVel[i + 2] * dt;
+    const k = spAge[j] / spLife[j];
+    spA[j] = Math.min(1, spAge[j] * 8) * Math.max(0, 1 - k) * (0.6 + 0.4 * Math.sin(t * 12 + j * 3.1));
+  }
+  spGeo.attributes.position.needsUpdate = spGeo.attributes.aA.needsUpdate = true;
+}
+
+// ---------- notes: visuals ----------
+const glow = new Float32Array(NOTES), glowCol = [];
+for (let n = 0; n < NOTES; n++) glowCol.push(new THREE.Color());
+let sustain = 0;
+function noteVisual(n, vel, dur, now) {
+  keyHold[n] = Math.max(keyHold[n], now + Math.max(0.1, dur));
+  keyDepth[n] = Math.max(keyDepth[n], 0.35);
+  hammerT[n] = 0;
+  glow[n] = Math.min(1.4, glow[n] + vel);
+  noteColor(n, glowCol[n]);
+  spawnRibbon(n, vel);
+  const ss = strings.find(s => s.n === n);
+  spawnSparks(hammerX[n], ss.y + 0.01, -hammerB - 0.1, n, small ? 4 : 9);
+}
+
+// ---------- notes: audio ----------
+let actx = null, master = null, soundOn = false, noiseBuf = null;
+const sndBtn = document.getElementById('snd');
+function initAudio() {
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+  const comp = actx.createDynamicsCompressor();
+  comp.threshold.value = -18; comp.ratio.value = 4;
+  master = actx.createGain(); master.gain.value = 0;
+  const rev = actx.createConvolver();
+  const T = 2.8, sr = actx.sampleRate, ir = actx.createBuffer(2, T * sr, sr);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3.2); }
+  rev.buffer = ir;
+  const wet = actx.createGain(); wet.gain.value = 0.32;
+  master.connect(comp); master.connect(rev); rev.connect(wet); wet.connect(comp);
+  comp.connect(actx.destination);
+  noiseBuf = actx.createBuffer(1, sr * 0.05, sr);
+  const nd = noiseBuf.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+}
+function setSound(on) {
+  soundOn = on;
+  if (actx) { actx.resume(); master.gain.setTargetAtTime(on ? 0.5 : 0, actx.currentTime, 0.08); }
+  sndBtn.textContent = 'Sound · ' + (on ? 'on' : 'off');
+}
+function playTone(n, vel, dur, delay) {
+  if (!actx || !soundOn) return;
+  const midi = n + 21, f = 440 * Math.pow(2, (midi - 69) / 12), when = actx.currentTime + Math.max(0, delay);
+  const env = actx.createGain(), lp = actx.createBiquadFilter();
+  lp.type = 'lowpass'; lp.frequency.value = Math.min(15000, f * (2.5 + vel * 7)); lp.Q.value = 0.4;
+  env.connect(lp); lp.connect(master);
+  const peak = 0.16 * vel * Math.pow(2, -(midi - 60) / 48);
+  const tau = 1.4 * Math.pow(2, -(midi - 60) / 22) + 0.25;
+  const rel = when + dur + (sustain > 0.5 ? 0.5 : 0.08);
+  env.gain.setValueAtTime(1, when); env.gain.setTargetAtTime(0, rel, 0.14);
+  const stopAt = Math.min(rel + 0.9, when + 6);
+  const amps = [1, 0.5, 0.3, 0.16, 0.09];
+  amps.forEach((a, i) => {
+    const k = i + 1; if (f * k > 9000) return;
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = f * k * Math.sqrt(1 + 0.0003 * k * k);
+    if (k === 1) o.detune.value = 1.5;
+    g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(a * peak, when + 0.004);
+    g.gain.setTargetAtTime(0, when + 0.004, tau / Math.pow(k, 0.7));
+    o.connect(g); g.connect(env); o.start(when); o.stop(stopAt);
+  });
+  const nz = actx.createBufferSource(), bp = actx.createBiquadFilter(), ng = actx.createGain();
+  nz.buffer = noiseBuf; bp.type = 'bandpass'; bp.frequency.value = Math.min(8000, f * 3); bp.Q.value = 1.2;
+  ng.gain.setValueAtTime(0.05 * vel, when); ng.gain.exponentialRampToValueAtTime(0.0001, when + 0.04);
+  nz.connect(bp); bp.connect(ng); ng.connect(env); nz.start(when); nz.stop(when + 0.05);
+}
+
+// ---------- generative composer ----------
+const PROGS = [[0, 5, 3, 4], [0, 3, 5, 4], [5, 3, 0, 4], [0, 4, 5, 3], [3, 4, 2, 5], [0, 6, 5, 4], [0, 2, 3, 4], [5, 4, 3, 4]];
+const RHY = [[2, 1, 1, 2, 2], [3, 1, 2, 2], [1, 1, 1, 1, 4], [2, 2, 2, 2], [2, 1, 1, 4], [4, 2, 2], [3, 3, 2]];
+const LHP = [[0, 1, 2, 3, 4, 3, 2, 1], [0, 2, 1, 3, 2, 4, 3, 2], [0, 1, 2, 1, 3, 2, 4, 2], [0, 2, 3, 4, 5, 4, 3, 2]];
+const music = { next: 0, bar: 0, prog: PROGS[0], prev: 7, shift: 0 };
+const events = [];
+const pick = a => a[Math.random() * a.length | 0];
+function genBar(t0) {
+  const m = MOODS[mood], spb = 60 / m.bpm, e = spb / 2;
+  const deg = (d, oct) => m.root + music.shift + 12 * (oct + Math.floor(d / 7)) + m.scale[((d % 7) + 7) % 7];
+  const push = (t, midi, vel, dur) => { const n = midi - 21; if (n >= 0 && n < NOTES) events.push({ t, n, vel: Math.min(1, vel), dur, aud: false }); };
+  if (music.bar % 4 === 0) music.prog = pick(PROGS);
+  if (music.bar % 16 === 0 && music.bar > 0) music.shift = pick([0, 0, 5, -2, 3, -5, 2]);
+  const c = music.prog[music.bar % 4], phraseEnd = music.bar % 4 === 3;
+  const dyn = 0.75 + 0.25 * Math.sin(music.bar * 0.7);
+  events.push({ t: t0, pedal: true });
+  // left hand
+  const ladder = [0, 4, 7, 9, 11, 14].map(k => deg(c + k, -1));
+  if (m.turb > 1.5) {
+    for (let i = 0; i < 16; i++) push(t0 + i * e / 2, i % 2 ? ladder[2] : ladder[0], (0.38 + (i % 4 === 0 ? 0.2 : 0)) * dyn, e * 0.45);
+    push(t0, deg(c, -2), 0.75 * dyn, spb * 3);
+  } else {
+    const pat = pick(LHP);
+    for (let i = 0; i < 8; i++) push(t0 + i * e, ladder[pat[i]], (0.3 + (i === 0 ? 0.18 : 0) + Math.random() * 0.08) * dyn, e * 1.8);
+    if (Math.random() < 0.6) push(t0, deg(c, -2), 0.45 * dyn, spb * 3.5);
+  }
+  // right hand
+  const rhy = phraseEnd ? pick([[3, 1, 4], [2, 2, 4], [6, 2]]) : m.turb > 1.5 ? pick([[1, 1, 1, 1, 2, 2], [2, 1, 1, 1, 1, 2], [1, 1, 2, 1, 1, 2]]) : pick(RHY);
+  let pos = 0;
+  for (const r of rhy) {
+    const strong = pos % 4 === 0;
+    if (strong) {
+      const cand = [];
+      for (const k of [0, 2, 4]) for (const o of [-7, 0, 7, 14]) cand.push(c + k + o);
+      cand.sort((a, b) => Math.abs(a - music.prev) - Math.abs(b - music.prev));
+      music.prev = cand[Math.random() < 0.7 ? 0 : 1];
+    } else music.prev += pick([-2, -1, -1, 1, 1, 2]);
+    music.prev = Math.max(0, Math.min(13, music.prev));
+    if (Math.random() > 0.07 || strong) {
+      const midi = deg(music.prev, 1), v = (0.5 + Math.random() * 0.2 + (strong ? 0.12 : 0)) * dyn;
+      push(t0 + pos * e, midi, v, r * e * 1.05);
+      if (strong && Math.random() < 0.3) push(t0 + pos * e, deg(music.prev - 2, 1), v * 0.7, r * e);
+      if (m.turb > 1.5) push(t0 + pos * e, midi - 12, v * 0.8, r * e);
+    }
+    pos += r;
+  }
+  if (phraseEnd && Math.random() < 0.35) { // flourish: a run up the scale in the last beat
+    const start = music.prev;
+    for (let i = 0; i < 8; i++) push(t0 + 6 * e + i * e / 4, deg(start + i, 1), 0.4 + i * 0.04, e / 3);
+    music.prev = Math.min(13, start + 7);
+  }
+  music.next = t0 + 8 * e;
+  music.bar++;
+}
+function updateMusic(now) {
+  if (music.next < now - 0.5) music.next = now + 0.05;
+  while (music.next < now + 0.6) genBar(music.next);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.pedal) { if (ev.t <= now) { sustain = 1; events.splice(i, 1); } continue; }
+    if (!ev.aud && ev.t <= now + 0.12) { ev.aud = true; playTone(ev.n, ev.vel, ev.dur, ev.t - now); }
+    if (ev.t <= now) { if (now - ev.t < 0.3) noteVisual(ev.n, ev.vel, ev.dur, now); events.splice(i, 1); }
+  }
+}
+
+// ---------- per-frame mechanics ----------
+function updateMechanics(dt, now) {
+  for (let n = 0; n < NOTES; n++) {
+    const held = now < keyHold[n];
+    keyDepth[n] += ((held ? 1 : 0) - keyDepth[n]) * (1 - Math.exp(-dt * (held ? 40 : 14)));
+    keyMatrix(n);
+    hammerT[n] += dt;
+    const h = hammerT[n], lift = h < 0.045 ? h / 0.045 : Math.exp(-(h - 0.045) * 14);
+    _m.makeRotationX(-lift * 0.25).setPosition(hammerX[n], 0.868 + lift * 0.02, -hammerB);
+    hammers.setMatrixAt(n, _m);
+    glow[n] *= Math.exp(-dt * (held ? 0.9 : 2.6));
+    if (n < DAMP) {
+      const up = Math.max(held ? 1 : 0, sustain * 0.85);
+      _m.makeTranslation(hammerX[n], 0.91 + 0.016 + up * 0.012, -0.52);
+      dampers.setMatrixAt(n, _m);
+    }
+  }
+  whiteKeys.instanceMatrix.needsUpdate = blackKeys.instanceMatrix.needsUpdate = hammers.instanceMatrix.needsUpdate = dampers.instanceMatrix.needsUpdate = true;
+  strings.forEach((s, i) => {
+    const g = glow[s.n], c = glowCol[s.n];
+    for (let e = 0; e < 2; e++) {
+      const j = i * 6 + e * 3, fall = e ? 0.55 : 1;
+      sCol[j] = sBase[i * 3] + c.r * g * 2.4 * fall; sCol[j + 1] = sBase[i * 3 + 1] + c.g * g * 2.4 * fall; sCol[j + 2] = sBase[i * 3 + 2] + c.b * g * 2.4 * fall;
+    }
+  });
+  stringGeo.attributes.color.needsUpdate = true;
+  sustain = Math.max(0, sustain - dt * 0.6);
+  pedals[2].rotation.x = sustain * 0.12;
+}
+
+// ---------- post ----------
+const rt = new THREE.WebGLRenderTarget(innerWidth * PR, innerHeight * PR, { type: THREE.HalfFloatType, samples: 4 });
+const composer = new EffectComposer(renderer, rt);
+composer.setPixelRatio(PR);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.55, 0.55, 0.78);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------- interaction ----------
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+let downX = 0, downY = 0;
+addEventListener('pointerdown', e => {
+  if (!actx && e.target !== sndBtn && e.target !== moodBtn) { initAudio(); setSound(true); }
+}, true);
+sndBtn.addEventListener('click', () => { if (!actx) initAudio(); setSound(!soundOn || !actx); });
+renderer.domElement.addEventListener('pointerdown', e => { downX = e.clientX; downY = e.clientY; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (Math.hypot(e.clientX - downX, e.clientY - downY) >= 5) return;
+  ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const hit = ray.intersectObjects([blackKeys, whiteKeys], false)[0];
+  if (!hit) return;
+  const bl = hit.object === blackKeys;
+  let n = 0; for (; n < NOTES; n++) if (isBlack(n) === bl && keyIdx[n] === hit.instanceId) break;
+  if (n >= NOTES) return;
+  const now = performance.now() / 1000;
+  noteVisual(n, 0.8, 0.5, now);
+  playTone(n, 0.8, 0.5, 0);
+});
+
+// ---------- loop ----------
+let lightning = 0, nextBolt = 6;
+function step(now, dt) {
+  updateMusic(now);
+  updateMechanics(dt, now);
+  updateRibbons(dt, now);
+  updateSparks(dt, now);
+}
+{ // pre-roll a few seconds so the first frame already has an aurora
+  const t1 = performance.now() / 1000;
+  music.next = t1 - 7;
+  for (let t = t1 - 7; t < t1; t += 1 / 30) step(t, 1 / 30);
+}
+const startT = performance.now() / 1000;
+let prevT = startT;
+renderer.setAnimationLoop(() => {
+  const now = performance.now() / 1000, dt = Math.min(0.05, now - prevT); prevT = now;
+  step(now, dt);
+  if (!controls.autoRotate && now - startT > 6 && now - lastInteract > 10) controls.autoRotate = true;
+  const m = MOODS[mood];
+  if (m.turb > 1.5) { // storm: occasional lightning through the curtains
+    if (now - startT > nextBolt) { lightning = 1; nextBolt = now - startT + rnd(3, 8); }
+    lightning *= Math.exp(-dt * 7);
+  } else lightning = 0;
+  const flick = lightning * (0.6 + 0.4 * Math.sin(now * 90));
+  wash.intensity = 60 * m.washK + flick * 260; wash2.intensity = 40 * m.washK; rim.intensity = 40 + flick * 160;
+  hazeMat.uniforms.uTime.value = now - startT;
+  dustMat.uniforms.uTime.value = now - startT;
+  ribMat.uniforms.uTime.value = now - startT;
+  controls.update();
+  renderer.shadowMap.needsUpdate = true;
+  composer.render();
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  mirror.getRenderTarget().setSize(innerWidth * PR * 0.5, innerHeight * PR * 0.5);
+  spMat.uniforms.uScale.value = dustMat.uniforms.uScale.value = innerHeight * PR * 0.5;
+});
+</script>
+</body>
+</html>

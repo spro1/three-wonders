@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Field Lines — Three Wonders</title>
+<meta name="demo:title" content="Field Lines">
+<meta name="demo:description" content="A million charged particles trace the invisible field between orbiting magnetic poles.">
+<meta name="demo:tags" content="Compute shaders, Vector fields">
+<meta name="demo:engine" content="webgpu">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: crosshair; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; color: rgba(255,255,255,.85); opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; right: 28px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5.5vw, 60px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .14em; opacity: .55; line-height: 1.6; }
+  .msg { inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; }
+  .msg div { max-width: 460px; font-size: 18px; line-height: 1.6; letter-spacing: .08em; padding: 28px 34px; border: 1px solid rgba(255,255,255,.18); border-radius: 14px; background: rgba(255,255,255,.04); }
+  .msg small { display: block; margin-top: 10px; font-size: 12px; opacity: .5; letter-spacing: .18em; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Field Lines</h1><p>Drag a pole to move it · tap a pole to flip it, double-tap to remove · tap empty space to add · drag or right-drag to orbit · scroll or pinch to zoom</p></div>
+<div class="ui msg" id="msg"><div id="msgText"></div></div>
+<script type="module">
+const msg = (html) => { document.getElementById('msgText').innerHTML = html; document.getElementById('msg').style.display = 'flex'; };
+const NO_GPU = 'This demo needs WebGPU (recent Chrome, Edge or Safari)<small>No compatible GPU adapter was found</small>';
+
+const small = innerWidth < 700;
+const N = small ? 300000 : 1000000;
+const NSTARS = small ? 4000 : 9000;
+const MAXP = 8, FLOOR_Y = -3.1, REFL_STRIDE = 6;
+
+const canvas = document.getElementById('c');
+let device;
+try {
+  if (!navigator.gpu) throw 0;
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw 0;
+  device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 128 * 1024 * 1024), maxBufferSize: Math.min(adapter.limits.maxBufferSize, 128 * 1024 * 1024) } });
+} catch (e) { msg(NO_GPU); throw new Error('no webgpu'); }
+device.lost.then(info => { if (info.reason !== 'destroyed') msg('The GPU device was lost<small>Reload the page to restart</small>'); });
+const ctx = canvas.getContext('webgpu');
+const format = navigator.gpu.getPreferredCanvasFormat();
+ctx.configure({ device, format, alphaMode: 'opaque' });
+const HDR = 'rgba16float';
+
+// ------------------------------------------------------------------ WGSL
+const common = /* wgsl */`
+struct P { a: vec4f, b: vec4f, c: vec4f, d: vec4f };
+// a: guiding centre xyz, age | b: drawn pos xyz, life | c: previous drawn pos xyz, gyro phase | d: sign, potential, |B|, gyro scale
+struct U { vp: mat4x4f, cam: vec4f, right: vec4f, up: vec4f, fwd: vec4f, res: vec4f, prm: vec4f, sim: vec4f, poles: array<vec4f, 8> };
+fn hash(x0: u32) -> u32 { var x = x0 * 747796405u + 2891336453u; x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u; return (x >> 22u) ^ x; }
+fn h01(x: u32) -> f32 { return f32(hash(x)) / 4294967296.0; }
+fn field(p: vec3f) -> vec3f {
+  var e = vec3f(0.0);
+  let n = u32(u.sim.z);
+  for (var k = 0u; k < n; k++) { let c = u.poles[k]; let d = p - c.xyz; let r2 = dot(d, d) + 0.003; e += c.w * d * inverseSqrt(r2 * r2 * r2); }
+  return e;
+}
+`;
+
+const computeWGSL = /* wgsl */`
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read_write> ps: array<P>;
+${common}
+var<private> seed: u32;
+fn rnd() -> f32 { seed = hash(seed); return f32(seed) / 4294967296.0; }
+
+fn spawn(p: ptr<function, P>) {
+  let n = u32(u.sim.z);
+  var k = min(u32(rnd() * f32(n)), n - 1u);
+  for (var t = 0u; t < 8u; t++) { if (abs(u.poles[k].w) > 0.15) { break; } k = (k + 1u) % n; }
+  let c = u.poles[k];
+  // most particles share a discrete set of seed directions (Fibonacci sphere) so they bundle into crisp lines
+  var dir: vec3f;
+  let jit = vec3f(rnd(), rnd(), rnd()) * 2.0 - 1.0;
+  if (rnd() < 0.95) {
+    let NL = u.prm.w * 0.0 + ${small ? 60 : 84}.0;
+    let L = floor(rnd() * NL);
+    let z = 1.0 - (L + 0.5) * 2.0 / NL;
+    let a = L * 2.3999632 + f32(k) * 1.7 + u.cam.w * 0.03;
+    let r = sqrt(max(0.0, 1.0 - z * z));
+    let thick = 0.006 + 0.05 * pow(h01(u32(L) * 31u + k * 7u), 3.0);
+    dir = normalize(vec3f(r * cos(a), z, r * sin(a)) + jit * thick);
+  } else {
+    dir = normalize(jit + vec3f(1e-4));
+  }
+  let g = c.xyz + dir * 0.13;
+  let gs = select(0.002 + 0.006 * rnd(), 0.02 + 0.04 * rnd(), rnd() < 0.07);
+  (*p).a = vec4f(g, 0.0);
+  (*p).b = vec4f(g, 2.2 + 6.0 * pow(rnd(), 0.8));
+  (*p).c = vec4f(g, rnd() * 6.2831853);
+  (*p).d = vec4f(select(-1.0, 1.0, c.w > 0.0), 0.0, 1.0, gs);
+}
+
+@compute @workgroup_size(256) fn sim(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= u32(u.prm.z)) { return; }
+  seed = hash(i ^ hash(u32(u.sim.y) * 7919u + 13u));
+  var p = ps[i];
+  let dt = u.sim.x;
+  let n = u32(u.sim.z);
+  var prev = p.b.xyz;
+  for (var s = 0u; s < u32(u.sim.w); s++) {
+    p.a.w += dt;
+    var g = p.a.xyz;
+    let sg = p.d.x;
+    var dead = p.a.w > p.b.w || dot(g, g) > 110.0 || sg == 0.0;
+    for (var k = 0u; k < n; k++) {
+      let c = u.poles[k];
+      if (c.w * sg < -0.05 && distance(g, c.xyz) < 0.11) { dead = true; }
+    }
+    if (dead) { spawn(&p); prev = p.b.xyz; continue; }
+    let sp = 1.25 * dt;
+    let e1 = field(g);
+    let mid = g + normalize(e1) * sg * sp * 0.5;
+    let e2 = field(mid);
+    g += normalize(e2) * sg * sp;
+    let bm = length(e2);
+    let bh = e2 / bm;
+    var ax = cross(bh, vec3f(0.36, 0.80, 0.48));
+    if (dot(ax, ax) < 1e-3) { ax = cross(bh, vec3f(1.0, 0.0, 0.0)); }
+    ax = normalize(ax);
+    let ay = cross(bh, ax);
+    p.c.w += clamp(bm * 7.0, 5.0, 38.0) * dt;
+    let rg = p.d.w * clamp(1.0 / sqrt(bm), 0.25, 1.6);
+    p.a = vec4f(g, p.a.w);
+    p.b = vec4f(g + rg * (cos(p.c.w) * ax + sin(p.c.w) * ay), p.b.w);
+  }
+  var phi = 0.0;
+  let g = p.a.xyz;
+  for (var k = 0u; k < n; k++) { let c = u.poles[k]; let d = g - c.xyz; phi += c.w * inverseSqrt(dot(d, d) + 0.02); }
+  p.c = vec4f(prev, p.c.w);
+  p.d = vec4f(p.d.x, phi, length(field(g)), p.d.w);
+  ps[i] = p;
+}
+`;
+
+const renderWGSL = /* wgsl */`
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> ps: array<P>;
+${common}
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) col: vec3f };
+
+fn pal(t0: f32) -> vec3f {
+  let x = clamp(t0 * 0.5 + 0.5, 0.0, 1.0) * 4.0;
+  let c0 = vec3f(0.06, 0.78, 1.00); // cyan      (negative)
+  let c1 = vec3f(0.30, 0.34, 1.00); // indigo
+  let c2 = vec3f(0.78, 0.20, 1.00); // violet-magenta
+  let c3 = vec3f(1.00, 0.22, 0.42); // rose
+  let c4 = vec3f(1.00, 0.64, 0.16); // gold      (positive)
+  if (x < 1.0) { return mix(c0, c1, x); }
+  if (x < 2.0) { return mix(c1, c2, x - 1.0); }
+  if (x < 3.0) { return mix(c2, c3, x - 2.0); }
+  return mix(c3, c4, x - 3.0);
+}
+fn poleCol(q: f32) -> vec3f { return mix(vec3f(0.25, 0.7, 1.0), vec3f(1.0, 0.62, 0.25), clamp(q * 0.5 + 0.5, 0.0, 1.0)); }
+
+fn streak(cur: vec3f, prv: vec3f, vi: u32, width: f32, col: vec3f) -> VO {
+  var o: VO;
+  // skip invisible particles: avoids huge blended overdraw where streams converge on the poles
+  if (max(col.r, max(col.g, col.b)) < 0.0012) { o.pos = vec4f(2.0, 2.0, 2.0, 1.0); return o; }
+  let c0 = u.vp * vec4f(cur, 1.0);
+  let c1 = u.vp * vec4f(prv, 1.0);
+  if (c0.w < 0.1 || c1.w < 0.1) { o.pos = vec4f(2.0, 2.0, 2.0, 1.0); return o; }
+  let hr = u.res.xy * 0.5;
+  let s0 = c0.xy / c0.w * hr;
+  let s1 = c1.xy / c1.w * hr;
+  var d = (s0 - s1) * u.prm.x;
+  let ln = length(d);
+  if (ln > 90.0) { d *= 90.0 / ln; }
+  let l2 = min(ln, 90.0);
+  let dir = select(vec2f(1.0, 0.0), d / max(l2, 1e-4), l2 > 1e-3);
+  let nr = vec2f(-dir.y, dir.x);
+  let t = f32(vi & 1u);
+  let sd = f32(vi >> 1u) * 2.0 - 1.0;
+  let sp = s0 - d * t + dir * width * 0.5 * (1.0 - 2.0 * t) + nr * sd * width;
+  o.pos = vec4f(sp / hr * c0.w, c0.z, c0.w);
+  o.uv = vec2f(t, sd);
+  o.col = col / (1.0 + l2 / (width * 6.0));
+  return o;
+}
+
+fn particleCol(p: P) -> vec3f {
+  let sd = f32(hash(bitcast<u32>(p.b.w)) & 1023u) / 1023.0;
+  let t0 = tanh(p.d.y * 0.9);
+  let t = sign(t0) * pow(abs(t0), 0.6) + (sd - 0.5) * 0.2;
+  var col = pal(t);
+  let bm = p.d.z;
+  let fade = smoothstep(0.0, 0.35, p.a.w) * smoothstep(p.b.w, p.b.w - 0.9, p.a.w) * (1.0 - smoothstep(3.0, 12.0, bm));
+  let lift = mix(0.75, 1.25, smoothstep(0.1, 1.5, bm));
+  let dc = distance(p.b.xyz, u.cam.xyz);
+  return col * fade * lift * u.res.w * clamp(1.6 - dc * 0.06, 0.5, 1.3);
+}
+
+@vertex fn vsP(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  let p = ps[ii];
+  return streak(p.b.xyz, p.c.xyz, vi, 0.62 * u.res.z, particleCol(p));
+}
+@vertex fn vsR(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii0: u32) -> VO {
+  let p = ps[ii0 * u32(u.prm.w)];
+  let F = u.prm.y;
+  let m = vec3f(1.0, -1.0, 1.0);
+  let cur = p.b.xyz * m + vec3f(0.0, 2.0 * F, 0.0);
+  let prv = p.c.xyz * m + vec3f(0.0, 2.0 * F, 0.0);
+  let h = p.b.y - F;
+  var c = particleCol(p) * 0.55 * exp(-h * 0.45) * select(1.0, 0.0, h < 0.0);
+  return streak(cur, prv, vi, 1.1 * u.res.z, c);
+}
+@fragment fn fsP(i: VO) -> @location(0) vec4f {
+  let a = exp(-i.uv.y * i.uv.y * 2.2) * mix(1.0, 0.25, i.uv.x);
+  return vec4f(i.col * a, 1.0);
+}
+
+// stars & drifting dust
+@vertex fn vsS(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  var o: VO;
+  let h = ii * 4u;
+  let z = h01(h) * 2.0 - 1.0; let a = h01(h + 1u) * 6.2831853; let r = sqrt(1.0 - z * z);
+  let dust = (ii % 3u) == 0u;
+  var wp: vec3f;
+  var b = pow(h01(h + 2u), 7.0) * 2.2 + 0.05;
+  let tint = h01(h + 3u);
+  var col = mix(vec3f(0.55, 0.65, 1.0), vec3f(1.0, 0.8, 0.6), tint);
+  if (dust) {
+    let q = vec3f(h01(h + 5u), h01(h + 6u), h01(h + 7u)) * 2.0 - 1.0;
+    wp = q * vec3f(14.0, 6.0, 14.0) + vec3f(sin(u.cam.w * 0.05 + f32(ii)), u.cam.w * 0.04, cos(u.cam.w * 0.04 + f32(ii))) * 0.6;
+    wp.y = (fract((wp.y + 6.0) / 12.0) * 12.0 - 6.0);
+    b = 0.06 + 0.12 * h01(h + 8u);
+    col = pal(h01(h + 9u) * 2.0 - 1.0) * 0.8 + 0.2;
+  } else {
+    wp = u.cam.xyz + vec3f(r * cos(a), z, r * sin(a)) * 70.0;
+  }
+  let c = u.vp * vec4f(wp, 1.0);
+  let corner = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
+  let sz = (1.0 + 1.2 * h01(h + 4u)) * u.res.z;
+  o.pos = vec4f(c.xy + corner * sz / (u.res.xy * 0.5) * c.w, c.z, c.w);
+  if (c.w < 0.1) { o.pos = vec4f(2.0, 2.0, 2.0, 1.0); }
+  o.uv = corner;
+  o.col = col * b * (0.75 + 0.25 * sin(u.cam.w * (1.0 + 2.0 * tint) + f32(ii)));
+  return o;
+}
+@fragment fn fsS(i: VO) -> @location(0) vec4f {
+  return vec4f(i.col * max(0.0, 1.0 - dot(i.uv, i.uv)), 1.0);
+}
+
+// poles: glowing core + corona
+struct PO { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) q: f32, @location(2) k: f32 };
+@vertex fn vsPole(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PO {
+  var o: PO;
+  let c = u.poles[ii];
+  let corner = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
+  let S = 0.9;
+  let wp = c.xyz + (u.right.xyz * corner.x + u.up.xyz * corner.y) * S;
+  o.pos = u.vp * vec4f(wp, 1.0);
+  o.uv = corner;
+  o.q = c.w;
+  o.k = f32(ii);
+  return o;
+}
+@fragment fn fsPole(i: PO) -> @location(0) vec4f {
+  let r = length(i.uv);
+  let rc = 0.1;
+  let col = poleCol(i.q);
+  let aq = clamp(abs(i.q), 0.0, 1.5);
+  let x = clamp(r / rc, 0.0, 1.0);
+  let n = sqrt(1.0 - x * x);
+  let edge = 1.0 - smoothstep(rc - fwidth(r) * 1.5, rc, r);
+  let core = mix(col, vec3f(1.0), 0.25 + 0.55 * n * n) * (1.0 + 2.6 * n) * edge;
+  let a = atan2(i.uv.y, i.uv.x);
+  let tt = u.cam.w;
+  let rays = pow(0.5 + 0.5 * sin(a * 9.0 + tt * 0.7 + i.k * 2.0), 6.0) * 0.6 + pow(0.5 + 0.5 * sin(a * 5.0 - tt * 0.5 + i.k), 10.0) * 0.6;
+  let rr = max(r - rc, 0.0);
+  let corona = col * (0.9 * exp(-rr * 22.0) + 0.22 * exp(-rr * 5.5) * (0.6 + rays)) * (1.0 - smoothstep(0.75, 1.0, r));
+  return vec4f((core + corona * (1.0 - edge * 0.6)) * aq, 1.0);
+}
+
+// background + reflective grid floor
+struct FO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vsFull(@builtin(vertex_index) i: u32) -> FO {
+  var o: FO;
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = p * 2.0 - 1.0;
+  return o;
+}
+@fragment fn fsBg(i: FO) -> @location(0) vec4f {
+  let rd = normalize(u.fwd.xyz + i.uv.x * u.right.w * u.right.xyz + i.uv.y * u.up.w * u.up.xyz);
+  let F = u.prm.y;
+  var col = vec3f(0.0006, 0.0005, 0.002) + vec3f(0.002, 0.0014, 0.006) * exp(-abs(rd.y) * 6.0);
+  let below = rd.y < -0.001;
+  let t = (F - u.cam.y) / select(-0.001, rd.y, below);
+  let hp = u.cam.xyz + rd * max(t, 0.0);
+  let gc = hp.xz / 0.5;
+  let fw = fwidth(gc);
+  let gl = abs(fract(gc - 0.5) - 0.5) / max(fw, vec2f(1e-4));
+  var line = 1.0 - clamp(min(gl.x, gl.y), 0.0, 1.0);
+  let gc2 = hp.xz / 2.5;
+  let gl2 = abs(fract(gc2 - 0.5) - 0.5) / max(fwidth(gc2), vec2f(1e-4));
+  line = max(line * 0.5, 1.0 - clamp(min(gl2.x, gl2.y), 0.0, 1.0));
+  if (below) {
+    var pool = vec3f(0.0);
+    let n = u32(u.sim.z);
+    for (var k = 0u; k < n; k++) {
+      let c = u.poles[k];
+      let h = max(c.y - F, 0.2);
+      let d = hp - c.xyz;
+      let dd = dot(d, d);
+      pool += poleCol(c.w) * abs(c.w) * h * inverseSqrt(dd * dd * dd + 1e-4);
+    }
+    let dist = length(hp.xz);
+    let fade = exp(-dist * 0.09) * smoothstep(0.0, 0.08, -rd.y);
+    let lineFade = 1.0 / (1.0 + fw.x * fw.y * 400.0);
+    col = col + (pool * (0.008 + 0.45 * line * lineFade) + vec3f(0.006, 0.007, 0.016) * line * lineFade) * fade;
+  }
+  return vec4f(col, 1.0);
+}
+`;
+
+const postWGSL = /* wgsl */`
+struct FO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vsFull(@builtin(vertex_index) i: u32) -> FO {
+  var o: FO;
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = vec2f(p.x, 1.0 - p.y);
+  return o;
+}
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+fn S(uv: vec2f) -> vec3f { return min(textureSampleLevel(src, smp, uv, 0.0).rgb, vec3f(24.0)); }
+@fragment fn fsDown(i: FO) -> @location(0) vec4f {
+  let t = 1.0 / vec2f(textureDimensions(src));
+  let uv = i.uv;
+  let a = S(uv + t * vec2f(-2.0, -2.0)); let b = S(uv + t * vec2f(0.0, -2.0)); let c = S(uv + t * vec2f(2.0, -2.0));
+  let d = S(uv + t * vec2f(-1.0, -1.0)); let e = S(uv + t * vec2f(1.0, -1.0));
+  let f = S(uv + t * vec2f(-2.0, 0.0)); let g = S(uv); let h = S(uv + t * vec2f(2.0, 0.0));
+  let j = S(uv + t * vec2f(-1.0, 1.0)); let k = S(uv + t * vec2f(1.0, 1.0));
+  let l = S(uv + t * vec2f(-2.0, 2.0)); let m = S(uv + t * vec2f(0.0, 2.0)); let n = S(uv + t * vec2f(2.0, 2.0));
+  let o = (d + e + j + k) * 0.125 + (a + c + l + n) * 0.03125 + (b + f + h + m) * 0.0625 + g * 0.125;
+  return vec4f(o, 1.0);
+}
+@fragment fn fsUp(i: FO) -> @location(0) vec4f {
+  let t = 1.0 / vec2f(textureDimensions(src));
+  let uv = i.uv;
+  var o = S(uv) * 4.0;
+  o += (S(uv + vec2f(t.x, 0.0)) + S(uv - vec2f(t.x, 0.0)) + S(uv + vec2f(0.0, t.y)) + S(uv - vec2f(0.0, t.y))) * 2.0;
+  o += S(uv + t) + S(uv - t) + S(uv + vec2f(t.x, -t.y)) + S(uv + vec2f(-t.x, t.y));
+  return vec4f(o / 16.0, 1.0);
+}
+@group(0) @binding(2) var bloom: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> pp: vec4f;
+@fragment fn fsComp(i: FO) -> @location(0) vec4f {
+  let px = vec2i(i.pos.xy);
+  var c = textureLoad(src, px, 0).rgb + textureSampleLevel(bloom, smp, i.uv, 0.0).rgb * pp.x;
+  c *= pp.y;
+  let m = max(max(c.r, c.g), c.b) + 1e-5;
+  let W = 7.0;
+  let tm = m * (1.0 + m / (W * W)) / (1.0 + m);
+  var o = c * (tm / m);
+  o = mix(o, vec3f(tm), smoothstep(0.82, 1.0, tm) * 0.4);
+  let v = i.uv - 0.5;
+  o *= 1.0 - 0.45 * dot(v, v) * 1.6;
+  o = pow(max(o, vec3f(0.0)), vec3f(1.0 / 2.2));
+  let n = fract(sin(dot(i.pos.xy + pp.z, vec2f(12.9898, 78.233))) * 43758.5453);
+  o += (n - 0.5) / 255.0;
+  return vec4f(o, 1.0);
+}
+`;
+
+// ------------------------------------------------------------------ GPU objects
+const check = async (mod, name) => { const info = await mod.getCompilationInfo(); for (const m of info.messages) if (m.type === 'error') console.error(name, m.lineNum, m.message); };
+const cMod = device.createShaderModule({ code: computeWGSL }); check(cMod, 'compute');
+const rMod = device.createShaderModule({ code: renderWGSL }); check(rMod, 'render');
+const pMod = device.createShaderModule({ code: postWGSL }); check(pMod, 'post');
+
+const UFLOATS = 16 + 4 * 7 + 4 * MAXP;
+const ubuf = device.createBuffer({ size: UFLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const udata = new Float32Array(UFLOATS);
+const pbuf = device.createBuffer({ size: N * 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+{ // initial: staggered lifetimes so the warm-up respawns everybody at different moments
+  const init = new Float32Array(N * 16);
+  for (let i = 0; i < N; i++) { init[i * 16 + 7] = Math.random() * 3.2; init[i * 16 + 12] = 1; init[i * 16 + 14] = 1; }
+  device.queue.writeBuffer(pbuf, 0, init);
+}
+const ppbuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+const cLayout = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+  { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }] });
+const rLayout = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+  { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] });
+const cPipe = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [cLayout] }), compute: { module: cMod, entryPoint: 'sim' } });
+const cBG = device.createBindGroup({ layout: cLayout, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: { buffer: pbuf } }] });
+const rBG = device.createBindGroup({ layout: rLayout, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: { buffer: pbuf } }] });
+const rPL = device.createPipelineLayout({ bindGroupLayouts: [rLayout] });
+const add = { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } };
+const rpipe = (vs, fs, topo = 'triangle-strip') => device.createRenderPipeline({ layout: rPL,
+  vertex: { module: rMod, entryPoint: vs }, fragment: { module: rMod, entryPoint: fs, targets: [{ format: HDR, blend: add }] }, primitive: { topology: topo } });
+const bgPipe = rpipe('vsFull', 'fsBg', 'triangle-list');
+const starPipe = rpipe('vsS', 'fsS');
+const reflPipe = rpipe('vsR', 'fsP');
+const partPipe = rpipe('vsP', 'fsP');
+const polePipe = rpipe('vsPole', 'fsPole');
+const ppipe = (fs, fmt, blend) => device.createRenderPipeline({ layout: 'auto',
+  vertex: { module: pMod, entryPoint: 'vsFull' }, fragment: { module: pMod, entryPoint: fs, targets: [{ format: fmt, blend }] }, primitive: { topology: 'triangle-list' } });
+const downPipe = ppipe('fsDown', HDR), upPipe = ppipe('fsUp', HDR, add), compPipe = ppipe('fsComp', format);
+const samp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+
+const LEVELS = 6;
+let W, H, dpr, hdr, mips, downBG, upBG, compBG;
+function resize() {
+  dpr = Math.min(devicePixelRatio || 1, 1.5); // shortcut: capped below 2 for fill-rate with 1M streaks
+  W = Math.max(1, Math.floor(innerWidth * dpr)); H = Math.max(1, Math.floor(innerHeight * dpr));
+  canvas.width = W; canvas.height = H;
+  hdr?.destroy(); mips?.forEach(t => t.destroy());
+  const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+  hdr = device.createTexture({ size: [W, H], format: HDR, usage });
+  mips = [];
+  for (let i = 1; i <= LEVELS; i++) mips.push(device.createTexture({ size: [Math.max(1, W >> i), Math.max(1, H >> i)], format: HDR, usage }));
+  const tex = [hdr, ...mips];
+  downBG = mips.map((_, i) => device.createBindGroup({ layout: downPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: tex[i].createView() }, { binding: 1, resource: samp }] }));
+  upBG = mips.slice(1).map((m) => device.createBindGroup({ layout: upPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: m.createView() }, { binding: 1, resource: samp }] }));
+  compBG = device.createBindGroup({ layout: compPipe.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: hdr.createView() }, { binding: 1, resource: samp }, { binding: 2, resource: mips[0].createView() }, { binding: 3, resource: { buffer: ppbuf } }] });
+}
+resize();
+addEventListener('resize', resize);
+
+// ------------------------------------------------------------------ poles & choreography
+// Six base poles: three positive and three negative on counter-rotating, breathing, tilting rings that pass through each other.
+function choreo(i, t) {
+  const k = i >> 1, pos = (i & 1) === 0, sgn = pos ? 1 : -1;
+  const a = sgn * 0.16 * t + k * 2.0944 + (pos ? 0 : 1.0472);
+  const R = 2.05 + 0.5 * Math.sin(0.23 * t + k * 2.1 + (pos ? 0 : 1.3));
+  const y = 0.85 * Math.cos(0.105 * t) * sgn + 0.4 * Math.sin(0.29 * t + k * 2.0 + (pos ? 0 : 2.5));
+  const x = R * Math.cos(a), z = R * Math.sin(a);
+  const tilt = sgn * 0.38 * Math.cos(0.07 * t);
+  return [x, y * Math.cos(tilt) - z * Math.sin(tilt), y * Math.sin(tilt) + z * Math.cos(tilt)];
+}
+let poles = [];
+for (let i = 0; i < 6; i++) poles.push({ base: i, q: i & 1 ? -1 : 1, qT: i & 1 ? -1 : 1, off: [0, 0, 0], pos: [0, 0, 0], born: 0 });
+const basePos = (p, t) => p.base >= 0 ? choreo(p.base, t) : [p.home[0], p.home[1] + 0.12 * Math.sin(t * 0.6 + p.born), p.home[2]];
+
+// ------------------------------------------------------------------ camera
+const cam = { az: 0.55, el: 0.3, dist: 7.8, tAz: 0.55, tEl: 0.3, tDist: 7.8 };
+const FOV = 45 * Math.PI / 180;
+let eye, fwd, right, up, vp, lastInteract = -10;
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+function camDist() { const asp = innerWidth / innerHeight; return cam.dist * (asp < 1.1 ? Math.min(1.9, 1.1 / asp) : 1); }
+function updateCamera() {
+  const d = camDist(), ce = Math.cos(cam.el);
+  eye = [d * ce * Math.sin(cam.az), d * Math.sin(cam.el) + 0.15, d * ce * Math.cos(cam.az)];
+  fwd = norm(sub([0, 0.15, 0], eye)); right = norm(cross(fwd, [0, 1, 0])); up = cross(right, fwd);
+  const f = 1 / Math.tan(FOV / 2), asp = W / H, n = 0.05, fa = 200;
+  const view = [right[0], up[0], -fwd[0], 0, right[1], up[1], -fwd[1], 0, right[2], up[2], -fwd[2], 0, -dot(right, eye), -dot(up, eye), dot(fwd, eye), 1];
+  const proj = [f / asp, 0, 0, 0, 0, f, 0, 0, 0, 0, fa / (n - fa), -1, 0, 0, n * fa / (n - fa), 0];
+  vp = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += proj[k * 4 + r] * view[c * 4 + k]; vp[c * 4 + r] = s; }
+}
+function project(p) {
+  const x = vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12], y = vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13], w = vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15];
+  return w > 0.05 ? [(x / w * 0.5 + 0.5) * innerWidth, (0.5 - y / w * 0.5) * innerHeight] : null;
+}
+function rayAt(sx, sy) {
+  const th = Math.tan(FOV / 2), nx = (sx / innerWidth) * 2 - 1, ny = 1 - (sy / innerHeight) * 2;
+  return norm([0, 1, 2].map(i => fwd[i] + nx * th * (W / H) * right[i] + ny * th * up[i]));
+}
+function planePoint(sx, sy, through) { // ray hit on the camera-facing plane through a point
+  const rd = rayAt(sx, sy), t = dot(sub(through, eye), fwd) / dot(rd, fwd);
+  return [eye[0] + rd[0] * t, eye[1] + rd[1] * t, eye[2] + rd[2] * t];
+}
+function nearestPole(sx, sy, maxPx) {
+  let best = null, bd = maxPx;
+  for (const p of poles) { if (p.removing) continue; const s = project(p.pos); if (!s) continue; const d = Math.hypot(s[0] - sx, s[1] - sy); if (d < bd) { bd = d; best = p; } }
+  return best;
+}
+
+// ------------------------------------------------------------------ input
+const ptrs = new Map();
+let mode = null, drag = null, downAt = null, moved = false, pinch0 = null, lastTap = { p: null, t: 0 };
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  lastInteract = now;
+  if (ptrs.size === 1) {
+    downAt = { x: e.clientX, y: e.clientY, button: e.button }; moved = false;
+    const p = e.button === 0 ? nearestPole(e.clientX, e.clientY, e.pointerType === 'touch' ? 56 : 40) : null;
+    if (p) { mode = 'pole'; drag = p; } else mode = 'orbit';
+  } else if (ptrs.size === 2) {
+    mode = 'pinch'; drag = null; moved = true;
+    const [a, b] = [...ptrs.values()];
+    pinch0 = { d: Math.hypot(a.x - b.x, a.y - b.y), dist: cam.tDist, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  const pt = ptrs.get(e.pointerId); if (!pt) return;
+  const dx = e.clientX - pt.x, dy = e.clientY - pt.y;
+  pt.x = e.clientX; pt.y = e.clientY; lastInteract = now;
+  if (downAt && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) >= 5) moved = true;
+  if (mode === 'pole' && moved) drag.target = planePoint(e.clientX, e.clientY, drag.pos);
+  else if (mode === 'orbit' && moved) { cam.tAz -= dx * 0.006; cam.tEl = Math.min(1.25, Math.max(-0.05, cam.tEl + dy * 0.005)); }
+  else if (mode === 'pinch' && ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    cam.tDist = Math.min(18, Math.max(4.5, pinch0.dist * pinch0.d / Math.max(d, 1)));
+    cam.tAz -= (mx - pinch0.mx) * 0.006; cam.tEl = Math.min(1.25, Math.max(-0.05, cam.tEl + (my - pinch0.my) * 0.005));
+    pinch0.mx = mx; pinch0.my = my;
+  }
+});
+function endPtr(e) {
+  if (!ptrs.has(e.pointerId)) return;
+  ptrs.delete(e.pointerId);
+  if (ptrs.size > 0) return;
+  if (!moved && downAt && downAt.button === 0 && e.type === 'pointerup') click(e.clientX, e.clientY, mode === 'pole' ? drag : null);
+  if (drag) drag.target = null;
+  mode = null; drag = null; downAt = null;
+}
+canvas.addEventListener('pointerup', endPtr);
+canvas.addEventListener('pointercancel', endPtr);
+canvas.addEventListener('wheel', e => { e.preventDefault(); lastInteract = now; cam.tDist = Math.min(18, Math.max(4.5, cam.tDist * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+
+function click(x, y, p) {
+  if (p) {
+    if (lastTap.p === p && now - lastTap.t < 0.4) { // double-tap: undo the first flip and remove
+      p.qT = -p.qT;
+      if (poles.filter(o => !o.removing).length > 2) { p.removing = true; p.qT = 0; }
+      lastTap = { p: null, t: 0 };
+    } else { p.qT = -p.qT; lastTap = { p, t: now }; }
+    return;
+  }
+  const net = poles.reduce((s, o) => s + o.qT, 0);
+  if (poles.length >= MAXP) {
+    const old = poles.find(o => o.base < 0) || poles.find(o => !o.removing);
+    poles.splice(poles.indexOf(old), 1);
+  }
+  let home = planePoint(x, y, [0, 0, 0]);
+  const l = Math.hypot(...home); if (l > 5) home = home.map(v => v * 5 / l);
+  poles.push({ base: -1, home, q: 0, qT: net > 0 ? -1 : 1, off: [0, 0, 0], pos: home, born: now });
+}
+
+// ------------------------------------------------------------------ frame
+let now = 0, frame = 0, last = performance.now();
+// adaptive draw count: all N particles are simulated, but a slow GPU draws a (random, representative) subset
+let drawFrac = 1, perfT = 0, perfN = 0;
+function writeUniforms(dt, steps) {
+  udata.set(vp, 0);
+  udata.set([...eye, now], 16);
+  const th = Math.tan(FOV / 2);
+  udata.set([...right, th * W / H], 20);
+  udata.set([...up, th], 24);
+  udata.set([...fwd, 0], 28);
+  udata.set([W, H, dpr, 0.062 / Math.sqrt(drawFrac)], 32);
+  udata.set([3.0 / Math.max(dt * 60, 0.25), FLOOR_Y, N, REFL_STRIDE], 36);
+  udata.set([dt, frame, poles.length, steps], 40);
+  udata.fill(0, 44);
+  poles.forEach((p, i) => udata.set([...p.pos, p.q], 44 + i * 4));
+  device.queue.writeBuffer(ubuf, 0, udata);
+}
+function updatePoles(dt) {
+  for (const p of poles) {
+    const b = basePos(p, now);
+    if (p.target) p.off = sub(p.target, b);
+    else { const k = Math.exp(-dt / 9); p.off = p.off.map(v => v * k); }
+    p.pos = [b[0] + p.off[0], b[1] + p.off[1], b[2] + p.off[2]];
+    p.q += (p.qT - p.q) * (1 - Math.exp(-dt * 3.5));
+  }
+  poles = poles.filter(p => !(p.removing && Math.abs(p.q) < 0.02));
+}
+function compute(enc) {
+  const pass = enc.beginComputePass();
+  pass.setPipeline(cPipe); pass.setBindGroup(0, cBG); pass.dispatchWorkgroups(Math.ceil(N / 256));
+  pass.end();
+}
+
+// warm-up: let the particles find their field lines before the first visible frame
+updateCamera(); updatePoles(0);
+for (let w = 0; w < 10; w++) {
+  frame++; writeUniforms(1 / 60, 20);
+  const enc = device.createCommandEncoder(); compute(enc); device.queue.submit([enc.finish()]);
+}
+
+function tick() {
+  const t1 = performance.now();
+  const dt = Math.min(0.05, (t1 - last) / 1000); last = t1;
+  now += dt; frame++;
+  perfT += dt; perfN++;
+  if (perfT > 1.5) { const avg = perfT / perfN; if (avg > 1 / 42 && drawFrac > 0.35) drawFrac *= 0.82; else if (avg < 1 / 56 && drawFrac < 1) drawFrac = Math.min(1, drawFrac * 1.1); perfT = perfN = 0; }
+  if (now - lastInteract > 4) cam.tAz += dt * 0.045;
+  const k = 1 - Math.exp(-dt * 7);
+  cam.az += (cam.tAz - cam.az) * k; cam.el += (cam.tEl - cam.el) * k; cam.dist += (cam.tDist - cam.dist) * k;
+  updateCamera(); updatePoles(dt);
+  writeUniforms(dt, 1);
+  device.queue.writeBuffer(ppbuf, 0, new Float32Array([0.1, 1.0, (frame % 97) * 1.7, 0]));
+
+  const enc = device.createCommandEncoder();
+  compute(enc);
+  const rp = enc.beginRenderPass({ colorAttachments: [{ view: hdr.createView(), clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }] });
+  rp.setBindGroup(0, rBG);
+  rp.setPipeline(bgPipe); rp.draw(3);
+  rp.setPipeline(starPipe); rp.draw(4, NSTARS);
+  rp.setPipeline(reflPipe); rp.draw(4, Math.floor(N * drawFrac / REFL_STRIDE));
+  rp.setPipeline(partPipe); rp.draw(4, Math.floor(N * drawFrac));
+  rp.setPipeline(polePipe); rp.draw(4, poles.length);
+  rp.end();
+  for (let i = 0; i < LEVELS; i++) {
+    const p = enc.beginRenderPass({ colorAttachments: [{ view: mips[i].createView(), clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }] });
+    p.setPipeline(downPipe); p.setBindGroup(0, downBG[i]); p.draw(3); p.end();
+  }
+  for (let i = LEVELS - 1; i >= 1; i--) {
+    const p = enc.beginRenderPass({ colorAttachments: [{ view: mips[i - 1].createView(), loadOp: 'load', storeOp: 'store' }] });
+    p.setPipeline(upPipe); p.setBindGroup(0, upBG[i - 1]); p.draw(3); p.end();
+  }
+  const cp = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }] });
+  cp.setPipeline(compPipe); cp.setBindGroup(0, compBG); cp.draw(3); cp.end();
+  device.queue.submit([enc.finish()]);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

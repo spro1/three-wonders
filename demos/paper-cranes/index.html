@@ -1,0 +1,888 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A Thousand Cranes — Three Wonders</title>
+<meta name="demo:title" content="A Thousand Cranes">
+<meta name="demo:description" content="A sheet of paper folds itself into an origami crane, then a thousand take flight.">
+<meta name="demo:tags" content="Origami Folding, Instancing">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5.4vw, 60px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>A Thousand Cranes</h1><p>Tap to fold again · move to lead the flock · drag to orbit</p></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const V3 = THREE.Vector3, M4 = THREE.Matrix4;
+const small = innerWidth < 700;
+const DPR = Math.min(devicePixelRatio, small ? 1.25 : 1.5);
+
+// ---------------------------------------------------------------- renderer
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(DPR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+const canvas = renderer.domElement;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.05, 1500);
+
+// ---------------------------------------------------------------- utilities
+let seed = (Math.random() * 1e9) | 0;
+function rng() { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+const R = (a, b) => a + (b - a) * rng();
+const clamp01 = x => Math.min(1, Math.max(0, x));
+const smooth = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const ease = p => p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+function hash2(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y) { const ix = Math.floor(x), iy = Math.floor(y); let fx = x - ix, fy = y - iy; fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const a = hash2(ix, iy), b = hash2(ix + 1, iy), c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1); return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy; }
+function fbm(x, y, o = 4) { let s = 0, a = .5; for (let i = 0; i < o; i++) { s += a * vnoise(x, y); x *= 2.03; y *= 2.03; a *= .5; } return s; }
+const maxAniso = renderer.capabilities.getMaxAnisotropy();
+
+// ---------------------------------------------------------------- paper textures
+const PALETTES = [
+  ['#c8372d', '#f4e6d0', '#1f2a44', '#e8a33d'],
+  ['#1d2d5c', '#ece4cf', '#6f9bd1', '#d9a843'],
+  ['#efb9c6', '#b8304f', '#ffffff', '#7a2e48'],
+  ['#56763a', '#f0e7c8', '#24341c', '#e3b64a'],
+  ['#5b2246', '#eab6cd', '#f4e3c3', '#cf9440'],
+  ['#1d6b70', '#f2e8d3', '#0d3539', '#e8a75a'],
+  ['#d99a2b', '#7a2a1d', '#fff1d6', '#26345a'],
+  ['#14213d', '#d04a35', '#f5e9d7', '#e3b04b'],
+  ['#e4775b', '#fff4e0', '#2b3a67', '#f6c650'],
+  ['#4b3a78', '#e9d8f4', '#f2a9bf', '#dcb65e'],
+  ['#9e1b32', '#f7d9a8', '#2d1b2e', '#f2c14e'],
+  ['#2f5d8a', '#f3ead8', '#e0566a', '#f0c35a']
+];
+const fibreCanvas = (() => {
+  const S = 512, c = document.createElement('canvas'); c.width = c.height = S; const g = c.getContext('2d');
+  g.fillStyle = '#808080'; g.fillRect(0, 0, S, S);
+  const id = g.getImageData(0, 0, S, S), d = id.data;
+  for (let i = 0; i < d.length; i += 4) { const v = 128 + (Math.random() - .5) * 26; d[i] = d[i + 1] = d[i + 2] = v; }
+  g.putImageData(id, 0, 0);
+  g.lineCap = 'round';
+  for (let i = 0; i < 2600; i++) {
+    const x = Math.random() * S, y = Math.random() * S, a = Math.random() * 6.283, l = 6 + Math.random() * 30, b = (Math.random() - .5) * 18;
+    const light = Math.random() < .6;
+    g.strokeStyle = light ? `rgba(255,255,255,${.08 + Math.random() * .22})` : `rgba(0,0,0,${.05 + Math.random() * .14})`;
+    g.lineWidth = .4 + Math.random() * 1.1;
+    g.beginPath(); g.moveTo(x, y);
+    g.quadraticCurveTo(x + Math.cos(a) * l * .5 - Math.sin(a) * b, y + Math.sin(a) * l * .5 + Math.cos(a) * b, x + Math.cos(a) * l, y + Math.sin(a) * l);
+    g.stroke();
+  }
+  return c;
+})();
+const fibreTex = new THREE.CanvasTexture(fibreCanvas);
+fibreTex.wrapS = fibreTex.wrapT = THREE.RepeatWrapping; fibreTex.repeat.set(3, 3); fibreTex.anisotropy = maxAniso;
+
+function petalPath(g, r) { // one sakura petal pointing up, notched tip
+  g.beginPath(); g.moveTo(0, 0);
+  g.bezierCurveTo(-r * .55, -r * .25, -r * .5, -r * .85, -r * .14, -r);
+  g.lineTo(0, -r * .86); g.lineTo(r * .14, -r);
+  g.bezierCurveTo(r * .5, -r * .85, r * .55, -r * .25, 0, 0); g.closePath();
+}
+function flower(g, x, y, r, rot, col, centre) {
+  g.save(); g.translate(x, y); g.rotate(rot); g.fillStyle = col;
+  for (let k = 0; k < 5; k++) { petalPath(g, r); g.fill(); g.rotate(Math.PI * 2 / 5); }
+  g.fillStyle = centre; g.beginPath(); g.arc(0, 0, r * .16, 0, 7); g.fill();
+  for (let k = 0; k < 5; k++) { const a = k * 1.2566 + .6; g.beginPath(); g.arc(Math.cos(a) * r * .32, Math.sin(a) * r * .32, r * .045, 0, 7); g.fill(); }
+  g.restore();
+}
+const PATTERNS = [
+  function seigaiha(g, S, [bg, a, b, gold]) {
+    const r = S / 7;
+    for (let j = 0, y = -r; y < S + r * 1.2; j++, y += r * .5) {
+      for (let x = -r * 2 + (j % 2) * r; x < S + r * 2; x += r * 2) {
+        for (let k = 0; k < 5; k++) { g.fillStyle = k % 2 ? bg : (k === 0 ? a : (j % 4 < 2 ? b : a)); g.beginPath(); g.arc(x, y, r * (1 - k * .19), 0, 7); g.fill(); }
+        g.fillStyle = gold; g.beginPath(); g.arc(x, y, r * .1, 0, 7); g.fill();
+      }
+    }
+  },
+  function asanoha(g, S, [bg, a, b, gold]) {
+    const s = S / 6, h = s * Math.sqrt(3) / 2;
+    g.lineWidth = S / 340; g.strokeStyle = a;
+    for (let j = -1; j < S / h + 1; j++) for (let i = -1; i < S / s + 2; i++) {
+      const ox = i * s + (j % 2 ? s / 2 : 0), oy = j * h;
+      const tris = [[[ox, oy], [ox + s, oy], [ox + s / 2, oy + h]], [[ox + s, oy], [ox + s * 1.5, oy + h], [ox + s / 2, oy + h]]];
+      tris.forEach((t, ti) => {
+        const cx = (t[0][0] + t[1][0] + t[2][0]) / 3, cy = (t[0][1] + t[1][1] + t[2][1]) / 3;
+        if (((i + j * 3 + ti) % 5) === 0) { g.fillStyle = b; g.globalAlpha = .55; g.beginPath(); g.moveTo(...t[0]); g.lineTo(...t[1]); g.lineTo(...t[2]); g.fill(); g.globalAlpha = 1; }
+        g.beginPath(); g.moveTo(...t[0]); g.lineTo(...t[1]); g.lineTo(...t[2]); g.closePath();
+        for (const v of t) { g.moveTo(cx, cy); g.lineTo(v[0], v[1]); }
+        g.stroke();
+      });
+    }
+    g.fillStyle = gold; for (let k = 0; k < 26; k++) flower(g, rng() * S, rng() * S, S * R(.02, .035), rng() * 6, gold, bg);
+  },
+  function sakura(g, S, [bg, a, b, gold]) {
+    g.globalAlpha = .18; g.strokeStyle = b; g.lineWidth = S / 120;
+    for (let k = 0; k < 7; k++) { g.beginPath(); const y0 = rng() * S; for (let x = -20; x <= S + 20; x += 8) g.lineTo(x, y0 + Math.sin(x / S * 9 + k) * S * .04); g.stroke(); }
+    g.globalAlpha = 1;
+    for (let k = 0; k < 34; k++) { const r = S * R(.04, .085); flower(g, rng() * S, rng() * S, r, rng() * 6, k % 3 ? a : b, gold); }
+    for (let k = 0; k < 40; k++) { g.save(); g.translate(rng() * S, rng() * S); g.rotate(rng() * 6); g.fillStyle = k % 2 ? a : b; petalPath(g, S * .025); g.fill(); g.restore(); }
+  },
+  function kikko(g, S, [bg, a, b, gold]) {
+    const r = S / 10, w = r * Math.sqrt(3);
+    const hex = (x, y, rr) => { g.beginPath(); for (let k = 0; k < 6; k++) { const an = k * Math.PI / 3 + Math.PI / 6; g.lineTo(x + Math.cos(an) * rr, y + Math.sin(an) * rr); } g.closePath(); };
+    for (let j = -1; j < S / (r * 1.5) + 1; j++) for (let i = -1; i < S / w + 1; i++) {
+      const x = i * w + (j % 2 ? w / 2 : 0), y = j * r * 1.5;
+      g.lineWidth = S / 170; g.strokeStyle = a; hex(x, y, r * .96); g.stroke();
+      g.lineWidth = S / 500; hex(x, y, r * .78); g.stroke();
+      if ((i + j) % 3 === 0) flower(g, x, y, r * .5, 0, b, gold); else { g.fillStyle = gold; hex(x, y, r * .22); g.fill(); }
+    }
+  },
+  function shippo(g, S, [bg, a, b, gold]) {
+    const d = S / 6, rr = d * Math.SQRT1_2;
+    for (let j = -1; j < 8; j++) for (let i = -1; i < 8; i++) if ((i + j) % 2 === 0) { g.fillStyle = b; g.globalAlpha = .35; g.beginPath(); g.arc(i * d + d / 2, j * d + d / 2, rr * .55, 0, 7); g.fill(); g.globalAlpha = 1; }
+    g.lineWidth = S / 150; g.strokeStyle = a;
+    for (let j = -1; j < 8; j++) for (let i = -1; i < 8; i++) { g.beginPath(); g.arc(i * d, j * d, rr, 0, 7); g.stroke(); }
+    g.fillStyle = gold; for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) { g.beginPath(); g.arc(i * d + d / 2, j * d + d / 2, S / 90, 0, 7); g.fill(); }
+  },
+  function yagasuri(g, S, [bg, a, b, gold]) {
+    const w = S / 6, h = w * .9;
+    for (let i = 0; i < 6; i++) for (let j = -1; j < S / h + 1; j++) {
+      const x = i * w, y = j * h + (i % 2) * h * .5, c1 = i % 2 ? a : b;
+      g.fillStyle = c1; g.beginPath(); g.moveTo(x, y); g.lineTo(x + w / 2, y + h * .35); g.lineTo(x + w / 2, y + h * .35 + h * .5); g.lineTo(x, y + h * .5); g.fill();
+      g.fillStyle = j % 2 ? bg : gold; g.globalAlpha = j % 2 ? 1 : .85; g.beginPath(); g.moveTo(x + w, y); g.lineTo(x + w / 2, y + h * .35); g.lineTo(x + w / 2, y + h * .35 + h * .5); g.lineTo(x + w, y + h * .5); g.fill(); g.globalAlpha = 1;
+    }
+    g.fillStyle = 'rgba(0,0,0,.25)'; for (let i = 1; i < 6; i++) g.fillRect(i * w - S / 700, 0, S / 350, S);
+  },
+  function uroko(g, S, [bg, a, b, gold]) {
+    const s = S / 8, h = s * .9;
+    for (let j = 0; j < S / h + 1; j++) for (let i = -1; i < 9; i++) {
+      const x = i * s + (j % 2) * s / 2, y = j * h;
+      g.fillStyle = (i + j) % 3 === 0 ? b : a; g.beginPath(); g.moveTo(x, y + h); g.lineTo(x + s / 2, y); g.lineTo(x + s, y + h); g.fill();
+    }
+    g.fillStyle = gold; for (let k = 0; k < 16; k++) flower(g, rng() * S, rng() * S, S * R(.03, .05), rng() * 6, gold, bg);
+  },
+  function tatewaku(g, S, [bg, a, b, gold]) {
+    const n = 6, w = S / n;
+    for (let i = 0; i <= n; i++) for (const side of [-1, 1]) {
+      g.strokeStyle = a; g.lineWidth = S / 160; g.beginPath();
+      for (let y = -10; y <= S + 10; y += 6) { const x = i * w + side * (w * .28 * Math.cos(y / S * Math.PI * 6)); g.lineTo(x, y); }
+      g.stroke();
+    }
+    for (let i = 0; i < n; i++) for (let j = 0; j < 6; j++) {
+      const y = (j + .5) * S / 6;
+      if (Math.abs(Math.cos(y / S * Math.PI * 6)) > .6) flower(g, (i + .5) * w + (Math.cos(y / S * Math.PI * 6) > 0 ? 0 : 0), y, w * .17, rng() * 6, (i + j) % 2 ? b : gold, gold);
+    }
+  },
+  function ume(g, S, [bg, a, b, gold]) {
+    g.globalAlpha = .22; g.fillStyle = b;
+    for (let k = 0; k < 22; k++) { const x = rng() * S, y = rng() * S, r = S * R(.06, .14); g.beginPath(); for (let t = 0; t < 7; t += .3) { const rr = r * (.8 + .2 * Math.sin(t * 5)); g.lineTo(x + Math.cos(t) * rr * 1.6, y + Math.sin(t) * rr * .6); } g.fill(); }
+    g.globalAlpha = 1;
+    for (let k = 0; k < 42; k++) {
+      const x = rng() * S, y = rng() * S, r = S * R(.022, .05), c = k % 3 ? a : (k % 2 ? b : gold);
+      g.fillStyle = c; for (let p = 0; p < 5; p++) { const an = p * 1.2566 + k; g.beginPath(); g.arc(x + Math.cos(an) * r, y + Math.sin(an) * r, r * .72, 0, 7); g.fill(); }
+      g.fillStyle = gold; g.beginPath(); g.arc(x, y, r * .35, 0, 7); g.fill();
+    }
+  }
+];
+function paintPaper(g, S, x0, y0, type, pal) {
+  g.save(); g.translate(x0, y0); g.beginPath(); g.rect(0, 0, S, S); g.clip();
+  g.fillStyle = pal[0]; g.fillRect(0, 0, S, S);
+  PATTERNS[type](g, S, pal);
+  g.globalAlpha = .55; g.globalCompositeOperation = 'overlay'; g.drawImage(fibreCanvas, 0, 0, S, S);
+  g.globalCompositeOperation = 'source-over'; g.globalAlpha = .1; g.drawImage(fibreCanvas, 0, 0, S, S); g.globalAlpha = 1;
+  g.restore();
+}
+function backColor(pal) { // pale washi tint of the print's ground colour
+  const c = new THREE.Color(pal[0]); const hsl = {}; c.getHSL(hsl);
+  return new THREE.Color().setHSL(hsl.h, Math.min(.45, hsl.s * .6), .84);
+}
+
+// hero sheet texture
+const HS = small ? 768 : 1024;
+const heroCanvas = document.createElement('canvas'); heroCanvas.width = heroCanvas.height = HS;
+const heroTex = new THREE.CanvasTexture(heroCanvas); heroTex.colorSpace = THREE.SRGBColorSpace; heroTex.anisotropy = maxAniso;
+let lastType = -1, lastPal = -1;
+const heroBack = { value: new THREE.Color(1, 1, 1) };
+function newHeroPaper() {
+  let t, p; do { t = (rng() * PATTERNS.length) | 0; } while (t === lastType); do { p = (rng() * PALETTES.length) | 0; } while (p === lastPal);
+  lastType = t; lastPal = p;
+  paintPaper(heroCanvas.getContext('2d'), HS, 0, 0, t, PALETTES[p]);
+  heroTex.needsUpdate = true; heroBack.value.copy(backColor(PALETTES[p]));
+}
+
+// atlas for the flock: 4x4 prints
+const CELLS = 4, AS = small ? 1024 : 2048, CS = AS / CELLS;
+const atlasCanvas = document.createElement('canvas'); atlasCanvas.width = atlasCanvas.height = AS;
+const cellBack = [];
+{ const g = atlasCanvas.getContext('2d');
+  for (let i = 0; i < CELLS * CELLS; i++) { const t = i % PATTERNS.length, p = (i * 5 + 3) % PALETTES.length; paintPaper(g, CS, (i % CELLS) * CS, Math.floor(i / CELLS) * CS, t, PALETTES[p]); cellBack.push(backColor(PALETTES[p])); } }
+const atlasTex = new THREE.CanvasTexture(atlasCanvas); atlasTex.colorSpace = THREE.SRGBColorSpace; atlasTex.anisotropy = maxAniso;
+
+// ---------------------------------------------------------------- shared uniforms + paper material
+const U = { time: { value: 0 }, sunV: { value: new V3() }, sunCol: { value: new THREE.Color(1.0, .62, .36).multiplyScalar(1.15) } };
+function paperMaterial(map, inst, back) {
+  const m = new THREE.MeshStandardMaterial({ map, roughness: .78, metalness: 0, side: THREE.DoubleSide, flatShading: true, bumpMap: fibreTex, bumpScale: .9, envMapIntensity: .55 });
+  if (inst) m.defines = { INST: '' };
+  m.onBeforeCompile = sh => {
+    sh.uniforms.uTime = U.time; sh.uniforms.uSunV = U.sunV; sh.uniforms.uSunCol = U.sunCol;
+    sh.uniforms.uBack = back; sh.uniforms.uFibre = { value: fibreTex }; sh.uniforms.uCells = { value: inst ? CELLS : 1 };
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>
+      attribute vec3 bary; varying vec3 vBary; varying vec2 vPUv; varying vec3 vBackCol; uniform float uTime; uniform float uCells;
+      #ifdef INST
+      attribute float aWing; attribute vec4 iFlap; attribute float iCell; attribute vec3 iBack;
+      #endif`).replace('#include <begin_vertex>', `#include <begin_vertex>
+      vBary = bary; vPUv = uv; vBackCol = vec3(1.0);
+      #ifdef INST
+        float fa = (iFlap.w + iFlap.z * sin(uTime * iFlap.y + iFlap.x)) * aWing;
+        float cs = cos(fa), sn = sin(fa);
+        transformed.xy = mat2(cs, sn, -sn, cs) * transformed.xy;
+        vec2 cl = vec2(mod(iCell, uCells), floor(iCell / uCells)), lu = 0.015 + uv * 0.97;
+        vPUv = vec2((cl.x + lu.x) / uCells, 1.0 - (cl.y + 1.0 - lu.y) / uCells);
+        vBackCol = iBack;
+      #endif`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+      varying vec3 vBary; varying vec2 vPUv; varying vec3 vBackCol; uniform vec3 uBack; uniform sampler2D uFibre; uniform vec3 uSunV; uniform vec3 uSunCol;`)
+      .replace('#include <map_fragment>', `
+      float fib = texture2D(uFibre, vPUv * 3.0).r;
+      vec3 frontC = texture2D(map, vPUv).rgb;
+      vec3 backC = mix(frontC, uBack * vBackCol, 0.5) * (0.88 + 0.22 * fib);
+      diffuseColor.rgb *= gl_FrontFacing ? frontC : backC;
+      float ce = min(min(vBary.x, vBary.y), vBary.z);
+      float cw = fwidth(ce);
+      diffuseColor.rgb *= 1.0 - 0.25 * (1.0 - smoothstep(0.0, cw * 1.5, ce));`)
+      .replace('#include <opaque_fragment>', `
+      {
+        vec3 Ld = normalize(uSunV);
+        float bt = max(dot(-normal, Ld), 0.0);
+        float fw = pow(max(-dot(normalize(vViewPosition), Ld), 0.0), 3.0);
+        outgoingLight += diffuseColor.rgb * uSunCol * bt * (0.25 + 0.75 * fw) * 0.85;
+      }
+      #include <opaque_fragment>`);
+  };
+  return m;
+}
+
+// ================================================================ ORIGAMI ENGINE
+// Square sheet [-1,1]^2 with the bird-base crease pattern; faces are rigid polygons with a paper->model matrix.
+const G2 = 2 - Math.SQRT2, H2 = G2 / 2;
+const P = { O: [0, 0], A: [1, 1], B: [-1, 1], C: [-1, -1], D: [1, -1], E: [1, 0], N: [0, 1], W: [-1, 0], S: [0, -1],
+  PE: [G2, 0], PN: [0, G2], PW: [-G2, 0], PS: [0, -G2], QA: [H2, H2], QB: [-H2, H2], QC: [-H2, -H2], QD: [H2, -H2] };
+const QUADS = { A: ['E', 'A', 'N', 'PE', 'PN', 'QA'], B: ['N', 'B', 'W', 'PN', 'PW', 'QB'], C: ['W', 'C', 'S', 'PW', 'PS', 'QC'], D: ['S', 'D', 'E', 'PS', 'PE', 'QD'] };
+const SPR = Math.PI - 0.022, SPR2 = Math.PI - 0.01; // folds spring back a few degrees, like real paper
+let faces = [], topoDirty = true;
+function resetFaces() {
+  faces = [];
+  for (const q of 'ABCD') {
+    const [M1, K, M2, P1, P2, Q] = QUADS[q];
+    [['O', P1, Q], ['O', Q, P2], [P1, K, Q], [Q, K, P2], [P1, M1, K], [P2, K, M2]].forEach((l, i) =>
+      faces.push({ name: q + (i + 1), quad: q, n: i + 1, poly: l.map(k => P[k].slice()), M: new M4(), Mc: new M4() }));
+  }
+  topoDirty = true;
+}
+const F = (...names) => faces.filter(f => names.includes(f.name));
+const wp = (f, p) => new V3(p[0], p[1], 0).applyMatrix4(f.M);
+const W = (name, pt) => wp(F(name)[0], P[pt]);
+const nrm = f => new V3(0, 0, 1).transformDirection(f.M);
+function centroid(list, useC) { const c = new V3(); let n = 0; for (const f of list) for (const p of f.poly) { c.add(new V3(p[0], p[1], 0).applyMatrix4(useC ? f.Mc : f.M)); n++; } return c.divideScalar(Math.max(1, n)); }
+function rotAbout(p, axis, ang) { return new M4().makeTranslation(p.x, p.y, p.z).multiply(new M4().makeRotationAxis(axis, ang)).multiply(new M4().makeTranslation(-p.x, -p.y, -p.z)); }
+function fold(list, p1, p2, want, ang = SPR) {
+  const axis = p2.clone().sub(p1).normalize(), c = centroid(list).sub(p1);
+  return { faces: list, p: p1.clone(), axis, ang: new V3().crossVectors(axis, c).dot(want) >= 0 ? ang : -ang };
+}
+function cut(list, pp, pn) { // split faces by a plane (model space); returns resulting pieces
+  const out = [];
+  for (const f of list) {
+    const inv = f.M.clone().invert(), lp = pp.clone().applyMatrix4(inv), ln = pn.clone().transformDirection(inv);
+    const d = q => (q[0] - lp.x) * ln.x + (q[1] - lp.y) * ln.y - lp.z * ln.z;
+    const ds = f.poly.map(d);
+    if (ds.every(v => v >= -1e-7) || ds.every(v => v <= 1e-7)) { out.push(f); continue; }
+    const A = [], B = [], n = f.poly.length;
+    for (let i = 0; i < n; i++) {
+      const p = f.poly[i], q = f.poly[(i + 1) % n], dp = ds[i], dq = ds[(i + 1) % n];
+      if (dp >= 0) A.push(p); if (dp <= 0) B.push(p);
+      if ((dp > 0 && dq < 0) || (dp < 0 && dq > 0)) { const t = dp / (dp - dq), x = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]; A.push(x); B.push(x.slice()); }
+    }
+    const idx = faces.indexOf(f);
+    const fa = { ...f, poly: A, M: f.M.clone(), Mc: f.M.clone() }, fb = { ...f, poly: B, M: f.M.clone(), Mc: f.M.clone() };
+    faces.splice(idx, 1, fa, fb); out.push(fa, fb);
+  }
+  topoDirty = true; return out;
+}
+const sideOf = (f, pp, pn) => centroid([f]).sub(pp).dot(pn);
+
+// collapse into the preliminary base: exact rigid motion of the 8-sector vertex at the centre
+function rays(phi) {
+  const c = Math.cos(phi), s = Math.sin(phi), b = 2 * Math.atan(s), cb = Math.cos(b), sb = Math.sin(b), r = Math.SQRT1_2;
+  return [new V3(-r, r * c, r * s), new V3(0, c, s), new V3(r, r * c, r * s), new V3(cb, 0, sb), new V3(r, -r * c, r * s), new V3(0, -c, s), new V3(-r, -r * c, r * s), new V3(-cb, 0, sb)];
+}
+function basisOf(a, b) { const x = a.clone().normalize(), y = b.clone().addScaledVector(x, -x.dot(b)).normalize(); return new M4().makeBasis(x, y, new V3().crossVectors(x, y)); }
+function sectorRot(k, phi) {
+  const rs = rays(phi), u = a => new V3(Math.cos(a), Math.sin(a), 0);
+  const Bp = basisOf(u(k * Math.PI / 4), u((k + 1) * Math.PI / 4)), Bt = basisOf(rs[k], rs[(k + 1) % 8]);
+  return Bt.multiply(Bp.transpose());
+}
+const G0 = sectorRot(0, 0).invert();
+const PHI_END = 89.2 * Math.PI / 180;
+
+let frame = null, pivots = {};
+const sub2 = (x, y) => frame.Mid.clone().addScaledVector(frame.ex, x).addScaledVector(frame.ey, y);
+const quadFaces = (q, ns) => faces.filter(f => f.quad === q && ns.includes(f.n));
+const LEGS = { D: { front: ['D6', 'D4'], back: ['D5', 'D3'], K: 'D' }, B: { front: ['B5', 'B3'], back: ['B6', 'B4'], K: 'B' } };
+const SIM = {}; // values recorded during the dry run
+
+const STEPS = [
+  { t0: 0.35, dur: 0.85, start() { // preliminary base
+    faces.forEach(f => { const c = centroid([f]); let a = Math.atan2(c.y, c.x); if (a < 0) a += Math.PI * 2; f.sector = Math.floor(a / (Math.PI / 4)) % 8; });
+    return [{ custom: (f, e) => G0.clone().multiply(sectorRot(f.sector, e * PHI_END)) }];
+  } },
+  { t0: 1.2, dur: 0.42, start() { // kite folds, front
+    const nA = nrm(F('A1')[0]);
+    return [fold(F('A5', 'D6'), W('A5', 'PE'), W('A5', 'A'), nA), fold(F('A6', 'B5'), W('A6', 'PN'), W('A6', 'A'), nA)];
+  } },
+  { t0: 1.62, dur: 0.45, start() { // petal fold, front
+    return [fold(F('A3', 'A4', 'A5', 'A6'), W('A1', 'PE'), W('A2', 'PN'), nrm(F('A1')[0]))];
+  } },
+  { t0: 2.07, dur: 0.4, start() { // kite folds, back
+    const nC = nrm(F('C1')[0]);
+    return [fold(F('C6', 'D5'), W('C6', 'PS'), W('C6', 'C'), nC), fold(F('C5', 'B6'), W('C5', 'PW'), W('C5', 'C'), nC)];
+  } },
+  { t0: 2.47, dur: 0.45, start() { // petal fold, back -> bird base
+    return [fold(F('C3', 'C4', 'C5', 'C6'), W('C1', 'PW'), W('C2', 'PS'), nrm(F('C1')[0]))];
+  } },
+  { t0: 2.92, dur: 0.42, start() { // narrow the legs (front and back)
+    const KL = W('A1', 'PE'), KR = W('A2', 'PN'), Ow = W('A1', 'O'), Mid = KL.clone().add(KR).multiplyScalar(.5);
+    let ex = KR.clone().sub(KL).normalize(); const ey = Ow.clone().sub(Mid); ey.addScaledVector(ex, -ex.dot(ey)).normalize();
+    let en = new V3().crossVectors(ex, ey); if (en.dot(nrm(F('A1')[0])) < 0) { ex.negate(); en.negate(); }
+    frame = { Mid, ex, ey, en };
+    const moves = [];
+    for (const q of 'DB') {
+      const L = LEGS[q], s = Math.sign(W(q === 'D' ? 'D2' : 'B1', q === 'D' ? 'PE' : 'PN').sub(Mid).dot(ex));
+      L.s = s;
+      const bot = W(L.front[1], L.K), X = sub2(s * 0.1989, 0), d = X.clone().sub(bot).normalize(), pn = new V3().crossVectors(d, en).normalize();
+      const ref = Math.sign(sub2(s * 0.4142, -0.3).sub(bot).dot(pn));
+      for (const [names, want] of [[L.front, en], [L.back, en.clone().negate()]]) {
+        const pieces = cut(F(...names), bot, pn).filter(f => Math.sign(sideOf(f, bot, pn)) === ref);
+        moves.push(fold(pieces, bot, X, want, SPR2));
+      }
+    }
+    return moves;
+  } },
+  { t0: 3.34, dur: 0.5, start() { // wings part slightly, legs swing up between them (neck and tail)
+    const { en, ex, ey } = frame, KL = W('A1', 'PE'), KR = W('A2', 'PN');
+    const moves = [fold(quadFaces('A', [3, 4, 5, 6]), KL, KR, en, 0.42), fold(quadFaces('C', [3, 4, 5, 6]), KL, KR, en.clone().negate(), 0.42)];
+    for (const q of 'DB') {
+      const s = LEGS[q].s, yc = -0.12, pivot = sub2(s * 0.085, yc);
+      const pieces = cut(quadFaces(q, [3, 4, 5, 6]), pivot, ey).filter(f => sideOf(f, pivot, ey) < 0);
+      if (s < 0) pieces.forEach(f => f.neck = true);
+      pivots[q] = pivot;
+      // swing up between the wings; mirroring through the body plane flips the layers like a real inside-reverse fold
+      moves.push({ faces: pieces, p: pivot, axis: en.clone(), ang: s < 0 ? -150 * Math.PI / 180 : 146 * Math.PI / 180 });
+    }
+    return moves;
+  } },
+  { t0: 3.84, dur: 0.34, start() { // head: reverse fold at the neck tip
+    const { en, ex, ey } = frame, q = LEGS.D.s < 0 ? 'D' : 'B', L = LEGS[q];
+    const neck = faces.filter(f => f.neck), kp = P[L.K];
+    const tip = new V3(); let n = 0;
+    neck.forEach(f => f.poly.forEach(p => { if (Math.hypot(p[0] - kp[0], p[1] - kp[1]) < 1e-6) { tip.add(wp(f, p)); n++; } }));
+    tip.divideScalar(n);
+    const dir = tip.clone().sub(pivots[q]).normalize(), thn = Math.atan2(dir.dot(ey), dir.dot(ex)), ph = thn + 42 * Math.PI / 180;
+    const pc = tip.clone().addScaledVector(dir, -0.22), L3 = ex.clone().multiplyScalar(Math.cos(ph)).addScaledVector(ey, Math.sin(ph));
+    const pn = new V3().crossVectors(L3, en).normalize(), ts = Math.sign(tip.clone().sub(pc).dot(pn));
+    const pieces = cut(neck, pc, pn).filter(f => Math.sign(sideOf(f, pc, pn)) === ts);
+    const fr = pieces.filter(f => L.front.includes(f.name)), bk = pieces.filter(f => !L.front.includes(f.name));
+    const out = g => centroid(g).sub(pc).dot(en) >= 0 ? en.clone() : en.clone().negate();
+    return [fold(fr, pc, pc.clone().add(L3), out(fr), SPR2), fold(bk, pc, pc.clone().add(L3), out(bk), SPR2)];
+  } },
+  { t0: 4.18, dur: 0.5, start() { // wings out
+    const { en } = frame, KL = W('A1', 'PE'), KR = W('A2', 'PN');
+    return [fold(quadFaces('A', [3, 4, 5, 6]), KL, KR, en, 0.86), fold(quadFaces('C', [3, 4, 5, 6]), KL, KR, en.clone().negate(), 0.86)];
+  } }
+];
+for (const st of STEPS) { st.t0 *= 0.86; st.dur *= 0.86; }
+let stepIdx = 0, curMoves = null;
+function applyMoves(moves, e, bake) {
+  for (const mv of moves) {
+    if (mv.custom) { for (const f of faces) { const m = mv.custom(f, e); if (bake) f.M.copy(m); else f.Mc.copy(m); } continue; }
+    const Rm = rotAbout(mv.p, mv.axis, mv.ang * e);
+    if (mv.mirror) { const k = -2 * e, n = mv.mirror, Sm = new M4().set(1 + k * n.x * n.x, k * n.x * n.y, k * n.x * n.z, 0, k * n.y * n.x, 1 + k * n.y * n.y, k * n.y * n.z, 0, k * n.z * n.x, k * n.z * n.y, 1 + k * n.z * n.z, 0, 0, 0, 0, 1);
+      Rm.multiply(new M4().makeTranslation(mv.p.x, mv.p.y, mv.p.z)).multiply(Sm).multiply(new M4().makeTranslation(-mv.p.x, -mv.p.y, -mv.p.z)); }
+    for (const f of mv.faces) { if (bake) f.M.premultiply(Rm); else f.Mc.multiplyMatrices(Rm, f.M); }
+  }
+}
+function foldTo(t) {
+  while (stepIdx < STEPS.length && t >= STEPS[stepIdx].t0) {
+    const st = STEPS[stepIdx];
+    if (!curMoves) curMoves = st.start();
+    if (t >= st.t0 + st.dur) { applyMoves(curMoves, 1, true); curMoves = null; stepIdx++; } else break;
+  }
+  for (const f of faces) f.Mc.copy(f.M);
+  if (curMoves) { const st = STEPS[stepIdx]; applyMoves(curMoves, ease(clamp01((t - st.t0) / st.dur)), false); }
+}
+function restartFold() { resetFaces(); stepIdx = 0; curMoves = null; frame = null; pivots = {}; }
+
+// triangulate faces into flat arrays
+function triangulate(list, xf) {
+  const pos = [], uv = [], bary = [], wing = [];
+  for (const f of list) {
+    const n = f.poly.length, Wp = f.poly.map(p => xf(f, p));
+    for (let i = 1; i < n - 1; i++) {
+      const idx = [0, i, i + 1], dis = [0, i + 1 === n - 1 ? 0 : 1, i === 1 ? 0 : 1];
+      for (let k = 0; k < 3; k++) {
+        const v = Wp[idx[k]], p = f.poly[idx[k]];
+        pos.push(v.x, v.y, v.z); uv.push((p[0] + 1) / 2, (p[1] + 1) / 2);
+        bary.push((k === 0 ? 1 : 0) + dis[0], (k === 1 ? 1 : 0) + dis[1], (k === 2 ? 1 : 0) + dis[2]);
+        wing.push(f.wing || 0);
+      }
+    }
+  }
+  return { pos, uv, bary, wing };
+}
+
+// ---- dry run: fold the whole crane once to get display frames and the flock geometry
+restartFold();
+foldTo(0.36); foldTo(STEPS[0].t0 + STEPS[0].dur + 1e-4);
+SIM.nA = nrm(F('A1')[0]);
+foldTo(100);
+SIM.frame = frame;
+faces.forEach(f => { f.wing = (f.quad === 'A' && f.n >= 3) ? 1 : (f.quad === 'C' && f.n >= 3) ? -1 : 0; });
+const toLocal = (f, p) => { const v = new V3(p[0], p[1], 0).applyMatrix4(f.M).sub(frame.Mid); return new V3(v.dot(frame.en), v.dot(frame.ey), -v.dot(frame.ex)); };
+const craneData = triangulate(faces, toLocal);
+let minY = 1e9; for (let i = 1; i < craneData.pos.length; i += 3) minY = Math.min(minY, craneData.pos[i]);
+SIM.minY = minY;
+const craneGeo = new THREE.BufferGeometry();
+craneGeo.setAttribute('position', new THREE.Float32BufferAttribute(craneData.pos, 3));
+craneGeo.setAttribute('uv', new THREE.Float32BufferAttribute(craneData.uv, 2));
+craneGeo.setAttribute('bary', new THREE.Float32BufferAttribute(craneData.bary, 3));
+craneGeo.setAttribute('aWing', new THREE.Float32BufferAttribute(craneData.wing, 1));
+craneGeo.computeBoundingSphere();
+
+// ================================================================ SCENE
+// sky
+const SKY_SUN = new V3(0.30, 0.085, -1).normalize();
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false,
+  uniforms: { uSun: { value: SKY_SUN }, uTime: U.time },
+  vertexShader: `varying vec3 vDir; void main(){ vDir = position; vec4 p = modelViewMatrix * vec4(position,1.0); gl_Position = projectionMatrix * p; }`,
+  fragmentShader: `varying vec3 vDir; uniform vec3 uSun; uniform float uTime;
+  float h1(float n){ return fract(sin(n)*43758.5453); }
+  float n1(float x){ float i=floor(x), f=fract(x); f=f*f*(3.-2.*f); return mix(h1(i),h1(i+1.),f); }
+  float h2(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+  float n2(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h2(i),h2(i+vec2(1,0)),f.x), mix(h2(i+vec2(0,1)),h2(i+vec2(1,1)),f.x), f.y); }
+  float fbm(vec2 p){ float s=0., a=.5; for(int i=0;i<5;i++){ s+=a*n2(p); p=p*2.03+vec2(1.7,9.2); a*=.5; } return s; }
+  void main(){
+    vec3 d = normalize(vDir); float el = d.y; float az = atan(d.x, -d.z);
+    float mu = dot(d, uSun), m = max(mu, 0.);
+    float e = max(el, 0.);
+    vec3 col = mix(vec3(1.1,0.34,0.09), vec3(0.52,0.12,0.27), smoothstep(0.0, 0.16, e));
+    col = mix(col, vec3(0.04,0.045,0.16), smoothstep(0.11, 0.5, e));
+    col += vec3(1.0,0.45,0.16) * pow(m, 5.) * 0.55 * (1. - smoothstep(0., .45, e));
+    col += vec3(1.0,0.68,0.38) * pow(m, 70.) * 1.1;
+    col += vec3(1.0,0.8,0.55) * smoothstep(0.99935, 0.9997, mu) * 2.4;
+    // clouds lit from below
+    vec2 cp = vec2(az * 2.4 + uTime * 0.004, e * 15.0);
+    float dn = fbm(cp * vec2(1.0, 1.6));
+    float band = smoothstep(0.02, 0.07, el) * (1. - smoothstep(0.2, 0.38, el));
+    float cl = smoothstep(0.5, 0.78, dn) * band;
+    vec3 cc = mix(vec3(0.22,0.09,0.20), vec3(1.15,0.48,0.26), pow(m * .5 + .5, 4.));
+    cc += vec3(1.0,0.62,0.32) * pow(m, 18.) * 0.9;
+    col = mix(col, cc, cl * 0.92);
+    // distant ridges
+    for (int k = 0; k < 4; k++) {
+      float fk = float(k);
+      float hgt = 0.055 - fk*0.016 + 0.045*(n1(az*(2.6+fk*2.1)+fk*7.1)*0.65 + n1(az*(8.0+fk*5.0)+fk*3.3)*0.35);
+      vec3 lc = mix(vec3(0.5,0.22,0.36), vec3(0.03,0.022,0.05), pow(fk/3.0, 0.7));
+      lc += vec3(0.5,0.22,0.1) * pow(m, 8.) * (1. - fk/3.0) * 0.6;
+      float mist = smoothstep(hgt - 0.03, hgt, el) * (1. - fk/3.0) * 0.35;
+      if (el < hgt) col = mix(lc, col, mist);
+    }
+    if (el < -0.012) {
+      float g = exp((el + 0.012) * 22.);
+      vec3 vc = mix(vec3(0.018,0.016,0.04), vec3(0.42,0.16,0.19), g);
+      vec3 rd = vec3(d.x, -d.y, d.z);
+      float rs = max(dot(rd, uSun), 0.);
+      float wav = n2(vec2(az * 220., el * 700. + uTime * 1.5));
+      vc += vec3(1.0,0.5,0.2) * (pow(rs, 60.) * 1.3 * wav * wav + pow(rs, 7.) * 0.22);
+      col = mix(vc, col, exp((el + 0.012) * 60.));
+    }
+    gl_FragColor = vec4(col, 1.0);
+  }`
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(600, 48, 24), skyMat);
+scene.add(sky);
+
+// environment from the sky
+{ const pm = new THREE.PMREMGenerator(renderer); const es = new THREE.Scene(); es.add(new THREE.Mesh(new THREE.SphereGeometry(50, 32, 16), skyMat));
+  scene.environment = pm.fromScene(es, 0.04).texture; }
+
+// lights
+const LIGHT_DIR = new V3(0.42, 0.33, -1).normalize();
+const sun = new THREE.DirectionalLight(new THREE.Color(1.0, 0.6, 0.36), 2.6);
+sun.position.copy(LIGHT_DIR).multiplyScalar(30).add(new V3(0, 0, -2));
+sun.target.position.set(0, 0, -1);
+sun.castShadow = true;
+sun.shadow.mapSize.set(small ? 1024 : 2048, small ? 1024 : 2048);
+Object.assign(sun.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9, near: 5, far: 60 });
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.025;
+scene.add(sun, sun.target);
+scene.add(new THREE.HemisphereLight(new THREE.Color(0.55, 0.46, 0.62), new THREE.Color(0.22, 0.13, 0.08), 0.55));
+const fill = new THREE.DirectionalLight(new THREE.Color(0.85, 0.82, 0.95), 0.75);
+fill.position.set(-3, 5, 8); scene.add(fill);
+const warm = new THREE.PointLight(new THREE.Color(1.0, 0.55, 0.3), 6, 9, 2);
+warm.position.set(0.5, 1.6, 1.2); scene.add(warm);
+
+// wood texture
+function woodTexture() {
+  const Wd = 1024, Hd = 512, c = document.createElement('canvas'); c.width = Wd; c.height = Hd;
+  const g = c.getContext('2d'), id = g.createImageData(Wd, Hd), d = id.data;
+  for (let y = 0; y < Hd; y++) for (let x = 0; x < Wd; x++) {
+    const u = x / Wd, v = y / Hd;
+    const warp = fbm(u * 3, v * 6, 3) * 5 + fbm(u * .7, v * 1.5, 2) * 9;
+    const g1 = Math.sin((v * 46 + warp) * Math.PI), g2 = Math.sin((v * 190 + warp * 3 + u * 2) * Math.PI);
+    let t = .5 + .2 * g1 + .08 * g2 + (vnoise(u * 400, v * 30) - .5) * .25;
+    const plank = Math.floor(v * 4); t *= .82 + .3 * hash2(plank, 3.1);
+    const seam = Math.abs((v * 4) % 1 - .5) > .494 ? .35 : 1;
+    t = clamp01(t) * seam;
+    const i = (y * Wd + x) * 4;
+    d[i] = (48 + 82 * t); d[i + 1] = (27 + 44 * t); d[i + 2] = (16 + 24 * t); d[i + 3] = 255;
+  }
+  g.putImageData(id, 0, 0);
+  const tx = new THREE.CanvasTexture(c); tx.colorSpace = THREE.SRGBColorSpace; tx.anisotropy = maxAniso; tx.wrapS = tx.wrapT = THREE.RepeatWrapping;
+  return tx;
+}
+const woodTex = woodTexture();
+const desk = new THREE.Mesh(new THREE.BoxGeometry(16, 0.3, 8.6), new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.38, metalness: 0, envMapIntensity: 0.7 }));
+desk.material.map.repeat.set(1, 1);
+desk.position.set(0, -0.15, -1.75); desk.receiveShadow = true; scene.add(desk);
+
+// wall with a window
+const WIN = { x: 6.2, y0: 0.65, y1: 7.6, z: -6.0 };
+const wallMat = new THREE.MeshStandardMaterial({ color: new THREE.Color(0.13, 0.09, 0.075), roughness: 0.95, envMapIntensity: 0.25 });
+const frameMat = new THREE.MeshStandardMaterial({ color: new THREE.Color(0.11, 0.065, 0.045), roughness: 0.7, envMapIntensity: 0.4 });
+function box(w, h, d, x, y, z, mat, cast = true) { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); m.position.set(x, y, z); m.castShadow = cast; m.receiveShadow = true; scene.add(m); return m; }
+const wz = WIN.z - 0.25;
+box(12, 20, 0.5, -WIN.x - 6, 5, wz, wallMat); box(12, 20, 0.5, WIN.x + 6, 5, wz, wallMat);
+box(WIN.x * 2, 4, 0.5, 0, WIN.y0 - 2, wz, wallMat); box(WIN.x * 2, 8, 0.5, 0, WIN.y1 + 4, wz, wallMat);
+const fb = 0.16;
+box(WIN.x * 2 + 0.2, fb, 0.5, 0, WIN.y0 + fb / 2, wz + 0.05, frameMat);
+box(WIN.x * 2 + 0.2, fb, 0.3, 0, WIN.y1 - fb / 2, wz, frameMat);
+box(fb, WIN.y1 - WIN.y0, 0.3, -WIN.x + fb / 2, (WIN.y0 + WIN.y1) / 2, wz, frameMat);
+box(fb, WIN.y1 - WIN.y0, 0.3, WIN.x - fb / 2, (WIN.y0 + WIN.y1) / 2, wz, frameMat);
+for (const x of [-2.1, 2.1]) box(0.09, WIN.y1 - WIN.y0, 0.14, x, (WIN.y0 + WIN.y1) / 2, wz, frameMat);
+box(WIN.x * 2, 0.07, 0.14, 0, 5.75, wz, frameMat);
+for (const x of [-4.15, 4.15, 0]) box(0.05, WIN.y1 - 5.75, 0.1, x, (5.75 + WIN.y1) / 2, wz, frameMat);
+box(0.3, 20, 30, -12, 5, 6, wallMat, false); box(0.3, 20, 30, 12, 5, 6, wallMat, false);
+
+// ---------------------------------------------------------------- hero sheet
+restartFold();
+const heroMat = paperMaterial(heroTex, false, heroBack);
+const heroGeo = new THREE.BufferGeometry();
+const hero = new THREE.Mesh(heroGeo, heroMat);
+hero.castShadow = true; hero.receiveShadow = true; hero.frustumCulled = false; hero.matrixAutoUpdate = false;
+scene.add(hero);
+let heroPosAttr = null;
+function rebuildHero() {
+  const d = triangulate(faces, (f, p) => new V3(p[0], p[1], 0).applyMatrix4(f.Mc));
+  heroPosAttr = new THREE.Float32BufferAttribute(d.pos, 3); heroPosAttr.setUsage(THREE.DynamicDrawUsage);
+  heroGeo.setAttribute('position', heroPosAttr);
+  heroGeo.setAttribute('uv', new THREE.Float32BufferAttribute(d.uv, 2));
+  heroGeo.setAttribute('bary', new THREE.Float32BufferAttribute(d.bary, 3));
+  topoDirty = false;
+}
+function updateHeroPositions() {
+  if (topoDirty) { rebuildHero(); return; }
+  const a = heroPosAttr.array; let i = 0; const v = new V3();
+  for (const f of faces) { const n = f.poly.length; const Wp = f.poly.map(p => v.set(p[0], p[1], 0).applyMatrix4(f.Mc).clone());
+    for (let k = 1; k < n - 1; k++) for (const j of [0, k, k + 1]) { a[i++] = Wp[j].x; a[i++] = Wp[j].y; a[i++] = Wp[j].z; } }
+  heroPosAttr.needsUpdate = true;
+}
+
+// display orientation keyframes (model -> world)
+const UP = new V3(0, 1, 0);
+function frameQ(a, b, A, B) { return new THREE.Quaternion().setFromRotationMatrix(basisOf(A, B).multiply(basisOf(a, b).transpose())); }
+const HERO_FOLD_POS = new V3(0, 1.08, -2.0), HERO_REST_POS = new V3(0, -SIM.minY + 0.004, -2.0);
+const CLOSE_OFF = new V3(0.42, 0.9, 2.75);
+const camH = new V3(CLOSE_OFF.x, 0, CLOSE_OFF.z).normalize();
+const rotY = (v, a) => v.clone().applyAxisAngle(UP, a);
+const qBase = frameQ(SIM.frame.ey, SIM.frame.en, UP, rotY(camH, -0.18));
+const qFlat = new THREE.Quaternion().setFromUnitVectors(UP, new V3(0.08, 0.78, 0.62).normalize()).multiply(qBase);
+const qFinal = frameQ(SIM.frame.ey, SIM.frame.en, UP, rotY(camH, -2.2));
+const qCur = new THREE.Quaternion();
+function heroDisplay(ft, T) {
+  if (ft < STEPS[0].t0) qCur.copy(qFlat);
+  else if (ft < 1.08) qCur.slerpQuaternions(qFlat, qBase, ease(clamp01((ft - STEPS[0].t0) / 0.78)));
+  else qCur.slerpQuaternions(qBase, qFinal, ease(clamp01((ft - 3.4) / 0.8)));
+  const land = ease(clamp01((ft - 3.5) / 0.75));
+  const pos = HERO_FOLD_POS.clone().lerp(HERO_REST_POS, land);
+  pos.y += Math.sin(T * 1.3) * 0.025 * (1 - land);
+  const c = centroid(faces, true).lerp(SIM.frame.Mid, smooth(3.1, 3.95, ft));
+  hero.matrix.compose(pos, qCur, new V3(1, 1, 1)).multiply(new M4().makeTranslation(-c.x, -c.y, -c.z));
+  hero.matrixWorldNeedsUpdate = true;
+  return pos;
+}
+
+// ---------------------------------------------------------------- instanced cranes (flock + hanging strings + desk)
+function instAttrs(geo, n) {
+  const cell = new Float32Array(n), back = new Float32Array(n * 3), flap = new Float32Array(n * 4);
+  const ig = new THREE.BufferGeometry();
+  for (const k in geo.attributes) ig.setAttribute(k, geo.attributes[k]);
+  ig.setAttribute('iCell', new THREE.InstancedBufferAttribute(cell, 1));
+  ig.setAttribute('iBack', new THREE.InstancedBufferAttribute(back, 3));
+  const fa = new THREE.InstancedBufferAttribute(flap, 4); fa.setUsage(THREE.DynamicDrawUsage); ig.setAttribute('iFlap', fa);
+  return { ig, cell, back, flap, fa };
+}
+const instMat = paperMaterial(atlasTex, true, { value: new THREE.Color(1, 1, 1) });
+function setCell(A, i, c) { A.cell[i] = c; const b = cellBack[c]; A.back[i * 3] = b.r; A.back[i * 3 + 1] = b.g; A.back[i * 3 + 2] = b.b; }
+
+const NF = small ? 500 : 1000;
+const FA = instAttrs(craneGeo, NF);
+const flock = new THREE.InstancedMesh(FA.ig, instMat, NF);
+flock.frustumCulled = false; flock.castShadow = true;
+flock.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+scene.add(flock);
+const fs = { pos: new Float32Array(NF * 3), vel: new Float32Array(NF * 3), launch: new Float32Array(NF), passed: new Uint8Array(NF), win: new Float32Array(NF * 2), u: new Float32Array(NF), r: new Float32Array(NF * 3), sc: new Float32Array(NF), glide: new Float32Array(NF) };
+let flockLaunched = false;
+for (let i = 0; i < NF; i++) {
+  setCell(FA, i, (rng() * CELLS * CELLS) | 0);
+  FA.flap[i * 4] = rng() * 6.28; FA.flap[i * 4 + 1] = R(12, 17); FA.flap[i * 4 + 2] = 0.55; FA.flap[i * 4 + 3] = 0.12;
+  fs.u[i] = i / NF; let x, y, z; do { x = R(-1, 1); y = R(-1, 1); z = R(-1, 1); } while (x * x + y * y + z * z > 1);
+  fs.r[i * 3] = x; fs.r[i * 3 + 1] = y; fs.r[i * 3 + 2] = z; fs.sc[i] = R(0.85, 1.15); fs.glide[i] = rng() * 6.28;
+}
+function launchFlock(T0) {
+  flockLaunched = true;
+  for (let i = 0; i < NF; i++) {
+    fs.launch[i] = T0 + Math.pow(rng(), 1.3) * 5.5;
+    fs.pos[i * 3] = R(-3.4, 3.4); fs.pos[i * 3 + 1] = R(0.3, 3.2); fs.pos[i * 3 + 2] = R(0.6, 4.5);
+    fs.win[i * 2] = R(-4.6, 4.6); fs.win[i * 2 + 1] = R(1.3, 6.3); fs.passed[i] = 0;
+    const dx = fs.win[i * 2] - fs.pos[i * 3], dy = fs.win[i * 2 + 1] - fs.pos[i * 3 + 1], dz = -8 - fs.pos[i * 3 + 2], l = Math.hypot(dx, dy, dz);
+    fs.vel[i * 3] = dx / l * 5; fs.vel[i * 3 + 1] = dy / l * 5; fs.vel[i * 3 + 2] = dz / l * 5;
+  }
+}
+const SKY_C = new V3(0, 12, -72), lead = new V3(), leadTarget = new V3();
+const tmpM = new M4(), vx = new V3(), vy = new V3(), vz = new V3(), vp = new V3();
+function shapeTarget(i, T, out) {
+  const u = fs.u[i], rx = fs.r[i * 3], ry = fs.r[i * 3 + 1], rz = fs.r[i * 3 + 2];
+  const cyc = (T / 13) % 3, w1 = 1 - smooth(0.7, 1, cyc) + smooth(2.7, 3, cyc), w2 = smooth(0.7, 1, cyc) * (1 - smooth(1.7, 2, cyc)), w3 = smooth(1.7, 2, cyc) * (1 - smooth(2.7, 3, cyc));
+  // ribbon loop with twisting band
+  const s = (u + T * 0.018) * Math.PI * 2, tw = s * 2 + T * 0.5, bx = rx * 5.5, by = ry * 1.4;
+  const ax = 30 * Math.sin(s), ay = 4.5 * Math.sin(2 * s + T * 0.3), az = 16 * Math.cos(s);
+  const c1 = Math.cos(tw), s1 = Math.sin(tw);
+  const p1x = ax + (bx * c1) * Math.cos(s) * 0.5, p1y = ay + bx * s1 * 0.6 + by * c1, p1z = az - (bx * c1) * Math.sin(s) * 0.5 + by * s1;
+  // murmuration blob
+  let qx = rx * 21, qy = ry * 7, qz = rz * 14;
+  const br = 1 + 0.18 * Math.sin(T * 0.6);
+  qx = qx * br + Math.sin(qy * 0.3 + T * 0.7) * 5; qy = qy + Math.sin(qx * 0.18 + T * 0.55) * 3; qz = qz + Math.cos(qx * 0.12 + qy * 0.2 + T * 0.6) * 5;
+  // figure-eight double strand
+  const s3 = (u * 2 % 1 + T * 0.02) * Math.PI * 2, st = u < 0.5 ? 0 : Math.PI;
+  const p3x = 31 * Math.sin(s3) + rx * 2.2, p3y = 3.5 * Math.sin(3 * s3 + st) + ry * 1.2 + (u < 0.5 ? 2 : -2), p3z = 10 * Math.sin(2 * s3) + rz * 1.5;
+  out.set(p1x * w1 + qx * w2 + p3x * w3, p1y * w1 + qy * w2 + p3y * w3, p1z * w1 + qz * w2 + p3z * w3).add(lead).add(SKY_C);
+}
+function updateFlock(T, dt) {
+  const fl = FA.flap, m = flock.instanceMatrix.array;
+  for (let i = 0; i < NF; i++) {
+    const o = i * 16;
+    if (!flockLaunched || T < fs.launch[i]) { for (let k = 0; k < 16; k++) m[o + k] = 0; continue; }
+    const j = i * 3;
+    let px = fs.pos[j], py = fs.pos[j + 1], pz = fs.pos[j + 2];
+    let tx, ty, tz, vmax;
+    if (!fs.passed[i]) { tx = fs.win[i * 2]; ty = fs.win[i * 2 + 1]; tz = -9; vmax = 6.5; if (pz < WIN.z - 0.6) fs.passed[i] = 1; }
+    else { shapeTarget(i, T, vp); tx = vp.x; ty = vp.y; tz = vp.z; vmax = 15; }
+    let dx = (tx - px) * 1.3, dy = (ty - py) * 1.3, dz = (tz - pz) * 1.3; const dl = Math.hypot(dx, dy, dz);
+    if (dl > vmax) { dx *= vmax / dl; dy *= vmax / dl; dz *= vmax / dl; }
+    if (!fs.passed[i]) { dz = Math.min(dz, -3.5); }
+    const k = Math.min(1, dt * (fs.passed[i] ? 1.8 : 3));
+    const ovx = fs.vel[j], ovy = fs.vel[j + 1], ovz = fs.vel[j + 2];
+    let nvx = ovx + (dx - ovx) * k, nvy = ovy + (dy - ovy) * k, nvz = ovz + (dz - ovz) * k;
+    let sp = Math.hypot(nvx, nvy, nvz); if (sp < 3.2) { nvx *= 3.2 / sp; nvy *= 3.2 / sp; nvz *= 3.2 / sp; sp = 3.2; }
+    fs.vel[j] = nvx; fs.vel[j + 1] = nvy; fs.vel[j + 2] = nvz;
+    px += nvx * dt; py += nvy * dt; pz += nvz * dt; fs.pos[j] = px; fs.pos[j + 1] = py; fs.pos[j + 2] = pz;
+    // orientation with banking into the turn
+    vz.set(nvx / sp, nvy / sp, nvz / sp);
+    const ax = (nvx - ovx) / Math.max(dt, 1e-3), ay = (nvy - ovy) / Math.max(dt, 1e-3), az = (nvz - ovz) / Math.max(dt, 1e-3);
+    const ad = ax * vz.x + ay * vz.y + az * vz.z;
+    vy.set(0, 1, 0).addScaledVector(new V3(ax - vz.x * ad, ay - vz.y * ad, az - vz.z * ad), 0.06).normalize();
+    vx.crossVectors(vy, vz).normalize(); vy.crossVectors(vz, vx);
+    const life = clamp01((T - fs.launch[i]) * 2.5);
+    const sc = fs.sc[i] * life * (0.5 + 0.75 * smooth(WIN.z, WIN.z - 22, pz));
+    m[o] = vx.x * sc; m[o + 1] = vx.y * sc; m[o + 2] = vx.z * sc; m[o + 3] = 0;
+    m[o + 4] = vy.x * sc; m[o + 5] = vy.y * sc; m[o + 6] = vy.z * sc; m[o + 7] = 0;
+    m[o + 8] = vz.x * sc; m[o + 9] = vz.y * sc; m[o + 10] = vz.z * sc; m[o + 11] = 0;
+    m[o + 12] = px; m[o + 13] = py; m[o + 14] = pz; m[o + 15] = 1;
+    const climb = clamp01(vz.y * 2 + 0.3), gl = 0.5 + 0.5 * Math.sin(T * 0.35 + fs.glide[i]);
+    fl[i * 4 + 2] = 0.12 + 0.5 * Math.max(climb, gl > 0.25 ? 1 : gl * 4);
+  }
+  flock.instanceMatrix.needsUpdate = true; FA.fa.needsUpdate = true;
+}
+
+// hanging senbazuru strings + finished cranes on the desk
+const NSTR = small ? 4 : 7, NPER = small ? 22 : 28, NDESK = 2;
+const NS = NSTR * NPER + NDESK;
+const SA = instAttrs(craneGeo, NS);
+const strings = new THREE.InstancedMesh(SA.ig, instMat, NS);
+strings.frustumCulled = false; strings.instanceMatrix.setUsage(THREE.DynamicDrawUsage); strings.castShadow = true;
+scene.add(strings);
+const strInfo = [];
+const xs = [-2.5, -2.05, -1.65, 1.7, 2.1, 2.55, -2.9].slice(0, NSTR);
+for (let s = 0; s < NSTR; s++) {
+  const base = (rng() * 16) | 0;
+  strInfo.push({ x: xs[s] + R(-.08, .08), z: R(2.0, 3.1), top: 9.6, ph: rng() * 6.28, base });
+  for (let k = 0; k < NPER; k++) { const i = s * NPER + k; setCell(SA, i, (base + (k % 4 === 0 ? 0 : ((rng() * 16) | 0))) % 16); SA.flap[i * 4 + 2] = 0; SA.flap[i * 4 + 3] = 0.05; }
+}
+for (let d = 0; d < NDESK; d++) { const i = NSTR * NPER + d; setCell(SA, i, (d * 7 + 2) % 16); SA.flap[i * 4 + 2] = 0; SA.flap[i * 4 + 3] = 0.0; }
+const lineGeo = new THREE.BufferGeometry(); lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(NSTR * 6), 3));
+const lines = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ color: 0x8a5a40 })); lines.frustumCulled = false; scene.add(lines);
+const tassels = new THREE.InstancedMesh(new THREE.ConeGeometry(0.045, 0.3, 10), new THREE.MeshStandardMaterial({ color: new THREE.Color(0.75, 0.08, 0.06), roughness: .6 }), NSTR);
+tassels.frustumCulled = false; scene.add(tassels);
+const qs = new THREE.Quaternion(), sv = new V3();
+function updateStrings(T) {
+  const lp = lineGeo.attributes.position.array;
+  for (let s = 0; s < NSTR; s++) {
+    const st = strInfo[s], ang = 0.035 * Math.sin(T * 0.62 + st.ph) + 0.02 * Math.sin(T * 1.3 + st.ph * 2), angz = 0.025 * Math.sin(T * 0.47 + st.ph * 1.7);
+    const dir = new V3(Math.sin(ang), -1, Math.sin(angz)).normalize(), top = new V3(st.x, st.top, st.z);
+    const len = NPER * 0.27 + 0.2;
+    lp.set([top.x, top.y, top.z, top.x + dir.x * len, top.y + dir.y * len, top.z + dir.z * len], s * 6);
+    for (let k = 0; k < NPER; k++) {
+      const i = s * NPER + k, d = 0.25 + k * 0.27;
+      sv.copy(top).addScaledVector(dir, d);
+      qs.setFromAxisAngle(UP, k * 0.9 + st.ph + 0.5 * Math.sin(T * 0.4 + k * 0.3 + st.ph));
+      tmpM.compose(sv, qs, new V3(0.23, 0.23, 0.23)); tmpM.toArray(strings.instanceMatrix.array, i * 16);
+    }
+    tmpM.compose(top.clone().addScaledVector(dir, len + 0.15), new THREE.Quaternion().setFromUnitVectors(new V3(0, -1, 0), dir).multiply(new THREE.Quaternion().setFromAxisAngle(new V3(1, 0, 0), Math.PI)), new V3(1, 1, 1));
+    tassels.setMatrixAt(s, tmpM);
+  }
+  lineGeo.attributes.position.needsUpdate = true; tassels.instanceMatrix.needsUpdate = true; strings.instanceMatrix.needsUpdate = true;
+}
+{ // desk cranes (static)
+  const place = [[-2.6, -3.1, 2.2, 0.5], [2.4, -1.0, -2.4, 0.42]];
+  place.forEach(([x, z, ry, s], d) => { tmpM.compose(new V3(x, -SIM.minY * s + 0.003, z), new THREE.Quaternion().setFromAxisAngle(UP, ry), new V3(s, s, s)); tmpM.toArray(strings.instanceMatrix.array, (NSTR * NPER + d) * 16); });
+}
+
+// paper squares on the desk
+{
+  const pg = new THREE.PlaneGeometry(1, 1).toNonIndexed(); pg.rotateX(-Math.PI / 2);
+  const bar = [];
+  for (let t = 0; t < 2; t++) for (let k = 0; k < 3; k++) bar.push(k === 0 ? 1 : 0, k === 1 ? 1 : 0, k === 2 ? 1 : 0);
+  // tris are (0,2,1),(2,3,1): hide the shared diagonal
+  for (let k = 0; k < 3; k++) { bar[k * 3] += 1; bar[9 + k * 3 + 1] += 1; }
+  pg.setAttribute('bary', new THREE.Float32BufferAttribute(bar, 3));
+  pg.setAttribute('aWing', new THREE.Float32BufferAttribute(new Float32Array(6), 1));
+  const list = [];
+  for (let k = 0; k < 9; k++) list.push([-2.75 + R(-.05, .05), 0.002 + k * 0.006, -1.0 + R(-.05, .05), R(-.25, .25) + 0.3, 1.1]);
+  list.push([1.9, 0.002, -2.9, 0.7, 0.75], [2.9, 0.002, -2.2, -0.4, 0.6], [-1.6, 0.002, -3.5, 1.1, 0.55], [1.4, 0.002, 0.3, 0.25, 0.5], [-1.2, 0.002, 0.7, -0.6, 0.38]);
+  const PA = instAttrs(pg, list.length);
+  const sq = new THREE.InstancedMesh(PA.ig, instMat, list.length); sq.receiveShadow = true; sq.castShadow = true;
+  list.forEach(([x, y, z, r, s], i) => { setCell(PA, i, (i * 5 + 1) % 16); PA.flap[i * 4 + 2] = 0; tmpM.compose(new V3(x, y, z), new THREE.Quaternion().setFromAxisAngle(UP, r), new V3(s, 1, s)); sq.setMatrixAt(i, tmpM); });
+  scene.add(sq);
+}
+
+// ---------------------------------------------------------------- post-processing
+const rt = new THREE.WebGLRenderTarget(innerWidth * DPR, innerHeight * DPR, { type: THREE.HalfFloatType, samples: 4 });
+const composer = new EffectComposer(renderer, rt);
+composer.setPixelRatio(DPR);
+composer.addPass(new RenderPass(scene, camera));
+const bokeh = new BokehPass(scene, camera, { focus: 3, aperture: 0.03, maxblur: 0.011 });
+bokeh.materialDepth.side = THREE.DoubleSide;
+bokeh.materialBokeh.fragmentShader = bokeh.materialBokeh.fragmentShader.replace('float factor = ( focus + viewZ );', 'float factor = ( 1.0 / focus - 1.0 / max( -viewZ, 0.05 ) );');
+bokeh.materialBokeh.needsUpdate = true;
+composer.addPass(bokeh);
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.28, 0.55, 0.92);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------------------------------------------------------------- interaction & camera
+let foldStart = 0, yaw = 0, pitch = 0, down = null, lastInput = -10;
+const ndc = new THREE.Vector2(0, 0); let pointerActive = false, lastMove = -10;
+function replay() { foldStart = clock + 0.9; restartFold(); newHeroPaper(); }
+canvas.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, yaw, pitch, moved: 0 }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); pointerActive = true; lastMove = clock;
+  if (down) { const dx = e.clientX - down.x, dy = e.clientY - down.y; down.moved = Math.max(down.moved, Math.hypot(dx, dy));
+    if (down.moved >= 5) { yaw = Math.max(-0.75, Math.min(0.75, down.yaw - dx * 0.004)); pitch = Math.max(-0.22, Math.min(0.32, down.pitch + dy * 0.003)); lastInput = clock; } }
+});
+canvas.addEventListener('pointerup', e => { if (down && down.moved < 5) replay(); down = null; });
+canvas.addEventListener('pointercancel', () => { down = null; });
+
+const WIDE_POS = new V3(0, 3.1, 6.2), WIDE_TGT = new V3(0, 3.15, -10);
+const camPos = new V3(), camTgt = new V3(), curPos = new V3(), curTgt = new V3(), ray = new THREE.Raycaster();
+function cameraPose(ft, heroPos, T) {
+  const done = smooth(3.35, 4.15, ft);
+  const ct = heroPos.clone().add(new V3(0, 0.02 + 0.33 * done, 0));
+  const off = CLOSE_OFF.clone().lerp(new V3(0.55, 0.32, 1.6), done).applyAxisAngle(UP, 0.12 * Math.sin(T * 0.25)).multiplyScalar(Math.max(1, 1.3 / camera.aspect));
+  const cp = ct.clone().add(off);
+  const pull = ease(clamp01((ft - 5.3) / 4.8));
+  camTgt.copy(ct).lerp(WIDE_TGT, pull);
+  camPos.copy(cp).lerp(WIDE_POS, pull);
+  camPos.y += Math.sin(pull * Math.PI) * 0.8;
+  return pull;
+}
+
+// ---------------------------------------------------------------- loop
+let clock = 0, last = performance.now(), first = true;
+newHeroPaper();
+function frameLoop(now) {
+  requestAnimationFrame(frameLoop);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; clock += dt;
+  const T = clock; U.time.value = T;
+  const ft = T - foldStart;
+  foldTo(ft);
+  updateHeroPositions();
+  const hp = heroDisplay(ft, T);
+  if (!flockLaunched && ft > 3.45) launchFlock(T);
+  if (T - foldStart > 36) replay();
+
+  // pointer leads the flock
+  if (pointerActive && T - lastMove < 5) {
+    ray.setFromCamera(ndc, camera); const t = (SKY_C.z - ray.ray.origin.z) / ray.ray.direction.z;
+    leadTarget.copy(ray.ray.origin).addScaledVector(ray.ray.direction, t).sub(SKY_C);
+    leadTarget.x = Math.max(-22, Math.min(22, leadTarget.x)); leadTarget.y = Math.max(-7, Math.min(9, leadTarget.y)); leadTarget.z = 0;
+  } else leadTarget.set(Math.sin(T * 0.11) * 9, Math.sin(T * 0.17) * 2.5, Math.sin(T * 0.07) * 8);
+  lead.lerp(leadTarget, Math.min(1, dt * 0.9));
+  updateFlock(T, dt);
+  updateStrings(T);
+
+  const pull = cameraPose(ft, hp, T);
+  if (T - lastInput > 7 && !down) { yaw *= 1 - dt * 0.4; pitch *= 1 - dt * 0.4; }
+  const off = camPos.clone().sub(camTgt); const right = new V3().crossVectors(off, UP).normalize();
+  off.applyAxisAngle(UP, yaw).applyAxisAngle(right.applyAxisAngle(UP, yaw), pitch);
+  const want = camTgt.clone().add(off);
+  if (first) { curPos.copy(want); curTgt.copy(camTgt); first = false; }
+  const k = 1 - Math.exp(-dt * 5);
+  curPos.lerp(want, k); curTgt.lerp(camTgt, k);
+  camera.position.copy(curPos); camera.lookAt(curTgt);
+  camera.updateMatrixWorld();
+
+  U.sunV.value.copy(LIGHT_DIR).transformDirection(camera.matrixWorldInverse);
+  const focusD = curPos.distanceTo(hp) * (1 - pull) + 60 * pull;
+  bokeh.uniforms.focus.value = focusD;
+  bokeh.uniforms.aperture.value = 0.022 + 0.03 * pull;
+  composer.render();
+}
+requestAnimationFrame(frameLoop);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight); bokeh.uniforms.aspect.value = camera.aspect;
+});
+</script>
+</body>
+</html>
