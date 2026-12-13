@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Murmuration — Three Wonders</title>
+<meta name="demo:title" content="Murmuration">
+<meta name="demo:description" content="Tens of thousands of flocking birds simulated on the GPU at sunset.">
+<meta name="demo:tags" content="GPGPU, Flocking">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; touch-action: none; }
+  #ui { position: fixed; inset: 0; pointer-events: none; color: rgba(255,255,255,0.9);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+        font-weight: 200; }
+  #ui a { pointer-events: auto; position: absolute; top: 20px; left: 24px; color: rgba(255,255,255,0.7);
+          text-decoration: none; font-size: 13px; letter-spacing: 0.18em; transition: color .3s; }
+  #ui a:hover { color: #fff; }
+  .title { position: absolute; left: 24px; bottom: 26px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5vw, 54px); letter-spacing: 0.32em;
+              text-transform: uppercase; text-shadow: 0 0 24px rgba(255,120,60,0.3); }
+  .title p { margin: 8px 0 0 3px; font-size: 12px; letter-spacing: 0.22em; opacity: 0.55; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="ui">
+  <a href="../index.html">← Gallery</a>
+  <div class="title">
+    <h1>Murmuration</h1>
+    <p>Move to hunt the flock · click to strike · drag to orbit</p>
+  </div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GPUComputationRenderer } from 'three/addons/misc/GPUComputationRenderer.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const SMALL = innerWidth < 700;
+const SIZE = SMALL ? 128 : 256;           // 16k birds on phones, 65k on desktop
+const N = SIZE * SIZE;
+
+const renderer = new THREE.WebGLRenderer({ powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.5, 3000);
+camera.position.set(0, 14, 195);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 40, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+controls.enablePan = false;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.25;
+controls.minDistance = 60;
+controls.maxDistance = 320;
+controls.maxPolarAngle = 1.5;
+controls.update();
+
+const SUN = new THREE.Vector3(0, 0.06, -1).normalize();
+
+// ---------- shared GLSL ----------
+const NOISE = /* glsl */`
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec2 hash22(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * vec3(.1031,.1030,.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f*f*(3.-2.*f);
+  return mix(mix(hash12(i), hash12(i+vec2(1,0)), u.x), mix(hash12(i+vec2(0,1)), hash12(i+vec2(1,1)), u.x), u.y); }
+float fbm(vec2 p){ float s = 0., a = .5; for(int i=0;i<5;i++){ s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= .5; } return s; }
+`;
+
+// ---------- sky dome (also draws the mirrored sky below the horizon, seen through the lake) ----------
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false,
+  uniforms: { uSun: { value: SUN }, uTime: { value: 0 } },
+  vertexShader: /* glsl */`
+    varying vec3 vDir;
+    void main(){ vDir = position; vec4 p = modelViewMatrix * vec4(position,1.); gl_Position = projectionMatrix * p; }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uSun; uniform float uTime; varying vec3 vDir;
+    ${NOISE}
+    vec3 sky(vec3 d){
+      float sd = max(dot(d, uSun), 0.);
+      float toward = dot(normalize(vec3(d.x, 0., d.z) + 1e-5), normalize(vec3(uSun.x, 0., uSun.z))) * .5 + .5;
+      toward = pow(toward, 1.6);
+      float h = max(d.y, 0.);
+      vec3 horizon = mix(vec3(.50, .10, .30), vec3(1.15, .36, .06), toward);
+      vec3 mid     = mix(vec3(.16, .04, .20), vec3(.55, .09, .24), toward);
+      vec3 zenith  = vec3(.012, .02, .085);
+      vec3 c = mix(horizon, mid, smoothstep(0., .09, h));
+      c = mix(c, zenith, smoothstep(.07, .42, h));
+      c += vec3(1.0, .45, .15) * pow(sd, 12.) * .35 + vec3(1.2, .6, .25) * pow(sd, 90.) * .9;
+      // clouds: streaky deck projected onto a plane
+      vec2 cp = d.xz / (h + .10);
+      float n = fbm(cp * vec2(.55, 1.7) + vec2(uTime * .006, 0.));
+      n = mix(n, fbm(cp * 1.3 + 5.), .35);
+      float dens = smoothstep(.48, .78, n) * smoothstep(.01, .07, h) * (1. - smoothstep(.25, .6, h));
+      vec3 lit = mix(vec3(.16, .05, .13), vec3(1.5, .55, .22), pow(sd, 4.) * .9 + toward * .25);
+      lit = mix(lit, vec3(.05, .03, .08), smoothstep(.15, .5, h));
+      lit += vec3(1.4, .7, .3) * pow(sd, 40.) * (1. - dens) * 2.;   // silver lining
+      c = mix(c, lit, dens * .85);
+      // sun disk (only part that blooms)
+      c += vec3(6., 3.6, 1.6) * smoothstep(.99955, .9998, sd) * (1. - dens * .7);
+      return c;
+    }
+    void main(){
+      vec3 d = normalize(vDir);
+      vec3 c;
+      if (d.y >= 0.) c = sky(d);
+      else c = sky(vec3(d.x, -d.y, d.z)) * vec3(.42, .38, .5);
+      gl_FragColor = vec4(c, 1.);
+    }`,
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(1400, 64, 32), skyMat);
+sky.renderOrder = -1;
+scene.add(sky);
+
+// ---------- silhouetted treeline + reeds ring, with its own reflection (abs(y)) ----------
+const R_RING = 650;
+const ringMat = new THREE.ShaderMaterial({
+  side: THREE.DoubleSide,
+  uniforms: { uTime: { value: 0 } },
+  vertexShader: /* glsl */`
+    varying vec3 vW;
+    void main(){ vec4 w = modelMatrix * vec4(position,1.); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: /* glsl */`
+    uniform float uTime; varying vec3 vW;
+    ${NOISE}
+    float treeH(float a){
+      vec2 c = vec2(cos(a), sin(a));
+      float hills = 3. + 16. * fbm(c * 2.2 + 3.);
+      float forest = smoothstep(.38, .62, vnoise(c * 7. + 7.));
+      float t = vnoise(c * 220.); float t2 = vnoise(c * 520.);
+      float trees = forest * (6. + 22. * t * t * t + 5. * t2);
+      float reeds = (1. - forest) * 5. * pow(vnoise(c * 1800.), 4.);
+      return hills + trees + reeds;
+    }
+    void main(){
+      float a = atan(vW.z, vW.x);
+      float y = vW.y;
+      if (y < 0.) a += (vnoise(vec2(y * .6, uTime * .8)) - .5) * .0025; // rippled reflection
+      float h = treeH(a);
+      if (abs(y) > h) discard;
+      vec3 col = vec3(.010, .007, .013) + vec3(.05, .015, .03) * smoothstep(h, 0., abs(y)) * .4;
+      if (y < 0.) col = col * 1.4 + vec3(.01, .006, .012);
+      gl_FragColor = vec4(col, 1.);
+    }`,
+});
+scene.add(new THREE.Mesh(new THREE.CylinderGeometry(R_RING, R_RING, 160, 720, 1, true), ringMat));
+
+// ---------- lake: translucent dark water over the mirrored world, with fresnel + sun glitter ----------
+const lakeMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  uniforms: { uSun: { value: SUN }, uTime: { value: 0 } },
+  vertexShader: /* glsl */`
+    varying vec3 vW;
+    void main(){ vec4 w = modelMatrix * vec4(position,1.); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uSun; uniform float uTime; varying vec3 vW;
+    ${NOISE}
+    void main(){
+      vec3 v = normalize(vW - cameraPosition);
+      vec2 fwd = normalize(vW.xz - cameraPosition.xz);
+      vec2 rel = vW.xz;
+      float along = dot(rel, fwd), across = dot(rel, vec2(-fwd.y, fwd.x));
+      // ripples stretched across the view: classic horizontal water streaks
+      vec2 q = vec2(across * .04, along * .3) + vec2(vnoise(rel * .02) * 3.);
+      float n1 = vnoise(q + vec2(0., uTime * .4)), n2 = vnoise(q * 2.7 - vec2(uTime * .2, uTime * .9));
+      vec3 nrm = normalize(vec3((n1 - .5) * .04 + (n2 - .5) * .03, 1., (n2 - .5) * .05));
+      float cosT = clamp(dot(-v, nrm), 0., 1.);
+      float R = mix(.12, .92, pow(1. - cosT, 5.));
+      float streak = vnoise(vec2(across * .01, along * .08) + uTime * .02);
+      R *= .82 + .3 * streak;
+      vec3 water = vec3(.010, .012, .028);
+      vec3 rv = reflect(v, nrm);
+      float g = pow(max(dot(rv, uSun), 0.), 400.) * smoothstep(.55, .75, n2);
+      float glow = pow(max(dot(rv, uSun), 0.), 30.);
+      vec3 col = water + vec3(3., 1.5, .6) * g + vec3(.5, .2, .06) * glow * .25;
+      float alpha = clamp(1. - R + g * .8, 0., 1.);
+      gl_FragColor = vec4(col / max(alpha, .05), alpha);
+    }`,
+});
+const lake = new THREE.Mesh(new THREE.CircleGeometry(R_RING + 20, 96), lakeMat);
+lake.rotation.x = -Math.PI / 2;
+scene.add(lake);
+
+// ---------- GPU flocking ----------
+const gpu = new GPUComputationRenderer(SIZE, SIZE, renderer);
+if (renderer.capabilities.isWebGL2 === false) gpu.setDataType(THREE.HalfFloatType);
+const pos0 = gpu.createTexture(), vel0 = gpu.createTexture();
+{
+  const p = pos0.image.data, v = vel0.image.data;
+  for (let j = 0; j < SIZE; j++) for (let i = 0; i < SIZE; i++) {
+    const k = (j * SIZE + i) * 4, u = i / SIZE, w = j / SIZE;
+    // texture-space neighbours start as world-space neighbours: a folded sheet
+    p[k]     = (u - .5) * 120 + Math.sin(w * 6.28) * 10;
+    p[k + 1] = 38 + Math.sin(u * 7.0 + w * 3.0) * 9 + (Math.random() - .5) * 5;
+    p[k + 2] = (w - .5) * 60 + Math.cos(u * 4.0) * 8;
+    p[k + 3] = Math.random();
+    v[k] = 13 + Math.sin(w * 5.) * 2; v[k + 1] = Math.cos(u * 6.) * 2; v[k + 2] = Math.sin(u * 4.) * 3; v[k + 3] = 0;
+  }
+}
+
+const posShader = /* glsl */`
+  uniform float uDt;
+  void main(){
+    vec2 uv = gl_FragCoord.xy / resolution.xy;
+    vec4 p = texture2D(texturePosition, uv);
+    vec3 v = texture2D(textureVelocity, uv).xyz;
+    gl_FragColor = vec4(p.xyz + v * uDt, p.w);
+  }`;
+
+// Neighbour search is local in *texture space*: each bird samples NS random texels within a small
+// window around its own texel. Since the flock starts as a smooth uv->world sheet, these are its flock-mates,
+// giving O(NS) cost per bird and the stretchy folding-sheet behaviour of real murmurations.
+const velShader = /* glsl */`
+  uniform float uDt, uTime, uFrame, uPred, uPulse;
+  uniform vec3 uAttr, uRayO, uRayD;
+  ${NOISE}
+  #define NS 20
+  void main(){
+    vec2 uv = gl_FragCoord.xy / resolution.xy;
+    vec3 p = texture2D(texturePosition, uv).xyz;
+    vec4 vv = texture2D(textureVelocity, uv);
+    vec3 v = vv.xyz;
+    vec3 sep = vec3(0.), ali = vec3(0.), coh = vec3(0.);
+    float wa = 0.;
+    for (int i = 0; i < NS; i++) {
+      vec2 h = hash22(gl_FragCoord.xy * 1.731 + vec2(float(i) * 37.13, uFrame * 1.917));
+      float r = 9. * sqrt(h.x) + 0.5;
+      float a = 6.2831853 * h.y;
+      vec2 nuv = clamp(uv + vec2(cos(a), sin(a)) * r / resolution.xy, vec2(.5) / resolution.xy, 1. - vec2(.5) / resolution.xy);
+      vec3 np = texture2D(texturePosition, nuv).xyz;
+      vec3 nv = texture2D(textureVelocity, nuv).xyz;
+      vec3 d = np - p;
+      float dist = length(d);
+      if (dist < 1e-3) continue;
+      if (dist < 1.6) sep -= d / dist * (1. - dist / 1.6);
+      float w = 1. - smoothstep(6., 14., dist);
+      ali += nv * w; coh += d * w; wa += w;
+    }
+    vec3 acc = sep * 22.;
+    if (wa > 0.) { acc += (ali / wa - v) * 2.2; acc += (coh / wa) * 0.9; }
+    // large-scale swirling field: travelling waves that fold the sheet into ribbons
+    float t = uTime;
+    acc += vec3(sin(p.y * .06 + t * .37) + sin(p.z * .045 - t * .21),
+                sin(p.z * .05 + t * .29) * .8,
+                sin(p.x * .05 + t * .31) + sin(p.y * .07 - t * .17)) * 3.2;
+    // soft pull toward the wandering attractor
+    vec3 ta = uAttr - p; float la = length(ta);
+    acc += ta / max(la, 1e-3) * min(la / 45., 1.6) * 7.;
+    // bounds: floor above the lake and a soft dome
+    acc.y += max(0., 22. - p.y) * 2.5 - max(0., p.y - 95.) * 1.5;
+    vec3 c = p - vec3(0., 40., 0.); float lc = length(c);
+    acc -= c / max(lc, 1e-3) * max(0., lc - 110.) * .6;
+    // predator: distance to the pointer ray
+    vec3 dp = p - uRayO; float tr = max(dot(dp, uRayD), 0.);
+    vec3 off = dp - uRayD * tr; float lo = length(off);
+    float rad = 9. + uPulse * 26.;
+    float f = 1. - smoothstep(0., rad, lo);
+    acc += off / max(lo, 1e-3) * f * f * (110. * uPred + 420. * uPulse);
+    acc += (hash22(uv * 311. + uFrame).xyx - .5) * 2.;
+    vec3 nv = v + acc * uDt;
+    float s = length(nv);
+    nv = nv / max(s, 1e-3) * clamp(s, 10., 19. + 14. * f * (uPred + uPulse));
+    // signed turn rate for banking
+    float turn = cross(normalize(v), normalize(nv)).y / max(uDt, 1e-3);
+    gl_FragColor = vec4(nv, mix(vv.w, turn, .08));
+  }`;
+
+const posVar = gpu.addVariable('texturePosition', posShader, pos0);
+const velVar = gpu.addVariable('textureVelocity', velShader, vel0);
+gpu.setVariableDependencies(posVar, [posVar, velVar]);
+gpu.setVariableDependencies(velVar, [posVar, velVar]);
+posVar.material.uniforms.uDt = { value: 1 / 60 };
+const vu = velVar.material.uniforms;
+Object.assign(vu, {
+  uDt: { value: 1 / 60 }, uTime: { value: 0 }, uFrame: { value: 0 }, uPred: { value: 0 }, uPulse: { value: 0 },
+  uAttr: { value: new THREE.Vector3(0, 40, 0) }, uRayO: { value: new THREE.Vector3() }, uRayD: { value: new THREE.Vector3(0, 0, -1) },
+});
+const err = gpu.init();
+if (err !== null) console.error(err);
+
+// ---------- birds: instanced 3-triangle silhouettes, real + mirrored (reflection) ----------
+const birdGeo = new THREE.InstancedBufferGeometry();
+birdGeo.setAttribute('position', new THREE.Float32BufferAttribute([
+  0, 0, .55,   -.09, 0, -.35,  .09, 0, -.35,     // body
+  0, 0, .2,    0, 0, -.15,     -.8, 0, -.22,     // left wing
+  0, 0, .2,    .8, 0, -.22,    0, 0, -.15,       // right wing
+], 3));
+const refs = new Float32Array(N * 2 * 3);
+for (let m = 0; m < 2; m++) for (let k = 0; k < N; k++) {
+  const o = (m * N + k) * 3;
+  refs[o] = ((k % SIZE) + .5) / SIZE; refs[o + 1] = (Math.floor(k / SIZE) + .5) / SIZE; refs[o + 2] = m;
+}
+birdGeo.setAttribute('ref', new THREE.InstancedBufferAttribute(refs, 3));
+birdGeo.instanceCount = N * 2;
+
+const birdMat = new THREE.ShaderMaterial({
+  side: THREE.DoubleSide,
+  uniforms: { texPos: { value: null }, texVel: { value: null }, uTime: { value: 0 }, uScale: { value: SMALL ? 1.0 : 0.75 } },
+  vertexShader: /* glsl */`
+    uniform sampler2D texPos, texVel; uniform float uTime, uScale;
+    attribute vec3 ref;
+    varying float vShade; varying float vMirror; varying float vFar;
+    void main(){
+      vec4 P = texture2D(texPos, ref.xy);
+      vec4 V = texture2D(texVel, ref.xy);
+      vec3 lp = position;
+      float ph = P.w;
+      float glide = smoothstep(-.2, .6, sin(uTime * .6 + ph * 40.));
+      float flap = sin(uTime * (15. + 6. * ph) + ph * 60.) * mix(.15, 1., glide);
+      lp.y += flap * abs(lp.x) * .75;
+      lp.x *= 1. - .25 * abs(flap);
+      vec3 f = normalize(V.xyz);
+      vec3 r = normalize(cross(f, vec3(0., 1., 0.)));
+      vec3 u = cross(r, f);
+      float roll = clamp(V.w * .6, -1.2, 1.2);
+      float cr = cos(roll), sr = sin(roll);
+      vec3 r2 = r * cr + u * sr, u2 = u * cr - r * sr;
+      vec3 w = P.xyz + (r2 * lp.x + u2 * lp.y + f * lp.z) * uScale;
+      vMirror = ref.z;
+      if (ref.z > .5) w.y = -w.y;
+      vShade = smoothstep(.45, 1.15, abs(roll)) * .7;
+      vec4 mv = viewMatrix * vec4(w, 1.);
+      vFar = smoothstep(120., 450., -mv.z);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: /* glsl */`
+    varying float vShade; varying float vMirror; varying float vFar;
+    void main(){
+      vec3 c = mix(vec3(.012, .009, .016), vec3(.30, .16, .14), vShade);
+      c = mix(c, vec3(.35, .12, .14), vFar * .35);
+      if (vMirror > .5) c = c * .8 + vec3(.03, .02, .04);
+      gl_FragColor = vec4(c, 1.);
+    }`,
+});
+const birds = new THREE.Mesh(birdGeo, birdMat);
+birds.frustumCulled = false;
+scene.add(birds);
+
+// ---------- post ----------
+const rt = new THREE.WebGLRenderTarget(innerWidth * renderer.getPixelRatio(), innerHeight * renderer.getPixelRatio(),
+  { type: THREE.HalfFloatType, samples: 4 });
+const composer = new EffectComposer(renderer, rt);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.45, 0.5, 1.8);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------- pointer predator ----------
+const ray = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+let predTarget = 0, pulse = 0, down = null;
+function aim(e) {
+  ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+}
+const el = renderer.domElement;
+el.addEventListener('pointermove', e => { aim(e); predTarget = 1; });
+el.addEventListener('pointerdown', e => { aim(e); predTarget = 1; down = [e.clientX, e.clientY]; });
+el.addEventListener('pointerup', e => {
+  if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 5) { aim(e); pulse = 1; }
+  down = null;
+  if (e.pointerType !== 'mouse') predTarget = 0;
+});
+el.addEventListener('pointerleave', () => { predTarget = 0; });
+
+// ---------- loop ----------
+const attractor = (t, out) => out.set(
+  Math.sin(t * .11) * 32 + Math.sin(t * .27) * 10,
+  42 + Math.sin(t * .19) * 12,
+  Math.cos(t * .14) * 25 + Math.sin(t * .23) * 8);
+
+let time = 0, frame = 0;
+function step(dt) {
+  time += dt; frame++;
+  vu.uDt.value = dt; posVar.material.uniforms.uDt.value = dt;
+  vu.uTime.value = time; vu.uFrame.value = frame % 4096;
+  attractor(time, vu.uAttr.value);
+  gpu.compute();
+}
+// pre-warm so the flock is already folding at first paint
+for (let i = 0; i < 180; i++) step(1 / 60);
+
+const clock = new THREE.Clock();
+function animate() {
+  const dt = Math.min(clock.getDelta(), 1 / 30);
+  ray.setFromCamera(ndc, camera);
+  vu.uRayO.value.copy(ray.ray.origin); vu.uRayD.value.copy(ray.ray.direction);
+  vu.uPred.value += (predTarget - vu.uPred.value) * Math.min(1, dt * 4);
+  pulse *= Math.exp(-dt * 2.2);
+  vu.uPulse.value = pulse;
+  step(dt);
+  birdMat.uniforms.texPos.value = gpu.getCurrentRenderTarget(posVar).texture;
+  birdMat.uniforms.texVel.value = gpu.getCurrentRenderTarget(velVar).texture;
+  birdMat.uniforms.uTime.value = time;
+  skyMat.uniforms.uTime.value = time;
+  lakeMat.uniforms.uTime.value = time;
+  ringMat.uniforms.uTime.value = time;
+  controls.update();
+  composer.render();
+}
+renderer.setAnimationLoop(animate);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  bloom.setSize(innerWidth / 2, innerHeight / 2);
+});
+</script>
+</body>
+</html>
