@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fractal Cathedral — Three Wonders</title>
+<meta name="demo:title" content="Fractal Cathedral">
+<meta name="demo:description" content="A slow flight through an endlessly detailed raymarched 3D fractal.">
+<meta name="demo:tags" content="Raymarching, Fractal">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .ui { position: fixed; pointer-events: none; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  #back { top: 20px; left: 24px; pointer-events: auto; color: rgba(255,255,255,.75); text-decoration: none; font-size: 14px; letter-spacing: .08em; }
+  #back:hover { color: #fff; }
+  #info { left: 24px; bottom: 24px; }
+  #info h1 { margin: 0; font-weight: 200; font-size: clamp(26px, 4.5vw, 52px); letter-spacing: .3em; text-transform: uppercase; color: rgba(255,255,255,.9); }
+  #info p { margin: 8px 0 0; font-size: 13px; letter-spacing: .06em; color: rgba(255,255,255,.55); }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="info" class="ui">
+  <h1>Fractal Cathedral</h1>
+  <p>Drag to look around · scroll or pinch to zoom</p>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const small = innerWidth < 700;
+const PR = Math.min(devicePixelRatio, small ? 0.75 : 1.25);
+const STEPS = small ? 60 : 110;
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(PR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+const uniforms = {
+  uTime: { value: 0 },
+  uRes: { value: new THREE.Vector2() },
+  uCamPos: { value: new THREE.Vector3() },
+  uCamMat: { value: new THREE.Matrix3() },
+  uScale: { value: -1.8 },
+  uMinR2: { value: 0.25 },
+  uLight: { value: new THREE.Vector3() },
+};
+
+const frag = /* glsl */`
+#define STEPS ${STEPS}
+precision highp float;
+uniform float uTime, uScale, uMinR2;
+uniform vec2 uRes;
+uniform vec3 uCamPos, uLight;
+uniform mat3 uCamMat;
+varying vec2 vUv;
+
+vec4 gTrap;
+
+// Mandelbox (box fold + sphere fold): at negative scale it grows vaulted halls and colonnades.
+float map(vec3 p) {
+  vec4 z = vec4(p, 1.0);
+  vec4 c = z;
+  vec4 trap = vec4(1e9);
+  for (int i = 0; i < 11; i++) {
+    z.xyz = clamp(z.xyz, -1.0, 1.0) * 2.0 - z.xyz;
+    float r2 = dot(z.xyz, z.xyz);
+    z *= clamp(1.0 / r2, 1.0, 1.0 / uMinR2);
+    z = z * vec4(vec3(uScale), abs(uScale)) + c;
+    if (i < 5) trap = min(trap, vec4(abs(z.xyz), r2));
+  }
+  gTrap = trap;
+  return (length(z.xyz) - abs(uScale - 1.0)) / z.w - 0.0006;
+}
+
+vec3 calcNormal(vec3 p, float e) {
+  const vec2 k = vec2(1.0, -1.0);
+  return normalize(k.xyy * map(p + k.xyy * e) + k.yyx * map(p + k.yyx * e) +
+                   k.yxy * map(p + k.yxy * e) + k.xxx * map(p + k.xxx * e));
+}
+
+float softShadow(vec3 ro, vec3 rd) {
+  float res = 1.0, t = 0.02;
+  for (int i = 0; i < 22; i++) {
+    float h = map(ro + rd * t);
+    res = min(res, 10.0 * h / t);
+    t += clamp(h, 0.02, 0.4);
+    if (res < 0.02 || t > 6.0) break;
+  }
+  return clamp(res, 0.0, 1.0);
+}
+
+float hash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+
+vec3 background(vec3 rd) {
+  float h = rd.y * 0.5 + 0.5;
+  vec3 col = mix(vec3(0.004, 0.002, 0.012), vec3(0.03, 0.012, 0.06), smoothstep(0.0, 1.0, h));
+  col += vec3(0.0, 0.03, 0.04) * pow(1.0 - abs(rd.y), 6.0);
+  vec3 q = rd * 260.0;
+  vec3 id = floor(q);
+  float s = hash(id);
+  float d = length(fract(q) - 0.5);
+  col += vec3(0.9, 0.85, 1.0) * step(0.985, s) * smoothstep(0.25, 0.0, d) * (0.4 + 0.6 * hash(id + 7.0));
+  return col;
+}
+
+vec3 palette(float t) {
+  // deep violet -> teal -> gold
+  vec3 violet = vec3(0.28, 0.06, 0.55);
+  vec3 teal = vec3(0.0, 0.5, 0.55);
+  vec3 gold = vec3(1.0, 0.6, 0.12);
+  t = fract(t);
+  return t < 0.5 ? mix(violet, teal, t * 2.0) : mix(teal, gold, t * 2.0 - 1.0);
+}
+
+void main() {
+  vec2 uv = (vUv * 2.0 - 1.0) * vec2(uRes.x / uRes.y, 1.0);
+  vec3 rd = normalize(uCamMat * vec3(uv, -1.6));
+  vec3 ro = uCamPos;
+
+  float t = 0.0, d = 1.0;
+  float glow = 0.0;
+  int steps = 0;
+  bool hit = false;
+  float px = 1.2 / uRes.y;
+  for (int i = 0; i < STEPS; i++) {
+    vec3 p = ro + rd * t;
+    d = map(p);
+    glow += exp(-d * 40.0);
+    if (d < px * t) { hit = true; break; }
+    t += d * 0.9;
+    steps = i;
+    if (t > 30.0) break;
+  }
+
+  vec3 bg = background(rd);
+  vec3 col = bg;
+  if (hit) {
+    vec3 p = ro + rd * t;
+    map(p);
+    vec4 tr = gTrap;
+    vec3 n = calcNormal(p, max(px * t, 0.0005));
+    vec3 L = uLight;
+    float dif = max(dot(n, L), 0.0);
+    float sh = dif > 0.0 ? softShadow(p + n * 0.002, L) : 0.0;
+    float ao = 1.0 - float(steps) / float(STEPS);
+    ao = pow(ao, 1.6);
+    float aoN = clamp(map(p + n * 0.08) / 0.08, 0.0, 1.0);
+    ao *= 0.5 + 0.5 * aoN;
+
+    vec3 base = palette(tr.w * 0.18 + tr.x * 0.25 + uTime * 0.01);
+    base = mix(base, vec3(1.0, 0.62, 0.15), smoothstep(0.12, 0.0, tr.y) * 0.9);   // gold filigree on thin traps
+    base = mix(base, vec3(0.02, 0.5, 0.55), smoothstep(0.2, 0.0, tr.z) * 0.6);
+
+    vec3 h = normalize(L - rd);
+    float spec = pow(max(dot(n, h), 0.0), 48.0) * sh;
+    float fres = pow(1.0 - max(dot(n, -rd), 0.0), 4.0);
+    vec3 lin = vec3(0.0);
+    lin += 1.7 * vec3(1.0, 0.85, 0.62) * dif * sh;                                  // warm gold key
+    lin += 0.55 * vec3(0.08, 0.55, 0.65) * max(dot(n, -L), 0.0) * ao;               // teal fill
+    lin += 0.3 * vec3(0.4, 0.22, 0.8) * (0.5 + 0.5 * n.y) * ao;                     // violet sky
+    col = base * lin * (0.25 + 0.75 * ao);
+    // candle-lit crevices: gold emission deep in the structure
+    col += vec3(1.0, 0.55, 0.12) * pow(1.0 - ao, 3.0) * smoothstep(0.6, 0.0, tr.w) * 0.35;
+    col += vec3(1.0, 0.8, 0.55) * spec * 0.6;
+    col += vec3(0.35, 0.15, 0.7) * fres * ao * 0.25;
+    float fog = 1.0 - exp(-0.006 * t * t);
+    col = mix(col, bg + vec3(0.03, 0.015, 0.06), fog);
+  }
+  col += vec3(0.12, 0.28, 0.4) * glow * 0.006 + vec3(0.5, 0.25, 0.9) * pow(glow * 0.01, 2.0) * 0.12;
+  col = max(mix(vec3(dot(col, vec3(0.299, 0.587, 0.114))), col, 1.25), 0.0);
+  col *= 1.0 - 0.35 * dot(vUv - 0.5, vUv - 0.5) * 2.0; // vignette
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const mat = new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  fragmentShader: frag,
+  depthTest: false, depthWrite: false,
+});
+scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat));
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, cam));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.45, 0.6, 0.6);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  uniforms.uRes.value.set(innerWidth * PR, innerHeight * PR);
+}
+addEventListener('resize', resize);
+resize();
+
+// Orbit camera with inertia
+let yaw = 0.5, pitch = 0.6, vYaw = 0.0012, vPitch = 0, dist = 4.2, distTarget = dist;
+const pointers = new Map();
+let pinch0 = 0;
+const el = renderer.domElement;
+el.addEventListener('pointerdown', e => { el.setPointerCapture(e.pointerId); pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); });
+el.addEventListener('pointermove', e => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    p.x = e.clientX; p.y = e.clientY;
+    const dd = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinch0) distTarget = THREE.MathUtils.clamp(distTarget * pinch0 / dd, 2.8, 14);
+    pinch0 = dd;
+    return;
+  }
+  vYaw = -(e.clientX - p.x) * 0.004;
+  vPitch = (e.clientY - p.y) * 0.004;
+  p.x = e.clientX; p.y = e.clientY;
+});
+const up = e => { pointers.delete(e.pointerId); pinch0 = 0; };
+el.addEventListener('pointerup', up);
+el.addEventListener('pointercancel', up);
+el.addEventListener('wheel', e => { e.preventDefault(); distTarget = THREE.MathUtils.clamp(distTarget * Math.exp(e.deltaY * 0.001), 2.8, 14); }, { passive: false });
+
+const fwd = new THREE.Vector3(), right = new THREE.Vector3(), upv = new THREE.Vector3();
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  uniforms.uTime.value = t;
+  uniforms.uScale.value = -1.8 + 0.12 * Math.sin(t * 0.11);
+  uniforms.uMinR2.value = 0.25 + 0.07 * Math.sin(t * 0.07 + 1.0);
+
+  if (pointers.size === 0) { vYaw += (0.0018 - vYaw) * dt * 0.8; vPitch *= Math.pow(0.04, dt); pitch += (0.55 + 0.15 * Math.sin(t * 0.09) - pitch) * dt * 0.05; }
+  const k = pointers.size ? 1 : dt * 60; // inertia in frame-rate-independent units
+  yaw += vYaw * k; pitch = THREE.MathUtils.clamp(pitch + vPitch * k, -1.2, 1.2);
+  if (pointers.size) { vYaw *= 0.6; vPitch *= 0.6; }
+  dist += (distTarget - dist) * Math.min(1, dt * 3);
+  const breathe = dist * (1.0 + 0.08 * Math.sin(t * 0.13));
+
+  const pos = uniforms.uCamPos.value.set(
+    Math.cos(pitch) * Math.sin(yaw), Math.sin(pitch), Math.cos(pitch) * Math.cos(yaw)).multiplyScalar(breathe);
+  const target = new THREE.Vector3(Math.sin(t * 0.05) * 0.8, Math.sin(t * 0.07) * 0.5, 0);
+  fwd.subVectors(target, pos).normalize();
+  right.crossVectors(fwd, new THREE.Vector3(Math.sin(t * 0.03) * 0.15, 1, 0).normalize()).normalize();
+  upv.crossVectors(right, fwd);
+  uniforms.uCamMat.value.set(right.x, upv.x, -fwd.x, right.y, upv.y, -fwd.y, right.z, upv.z, -fwd.z);
+
+  // key light trails the camera from upper-left so visible faces stay lit and shadowed
+  uniforms.uLight.value.set(Math.sin(yaw - 0.9), 0.75, Math.cos(yaw - 0.9)).normalize();
+  composer.render();
+});
+</script>
+</body>
+</html>

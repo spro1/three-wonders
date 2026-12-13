@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Hyperspace — Three Wonders</title>
+<meta name="demo:title" content="Hyperspace">
+<meta name="demo:description" content="A warp-speed dive through a twisting tunnel of light.">
+<meta name="demo:tags" content="Shader tunnel, Motion blur">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+  canvas{display:block}
+  #back{position:fixed;top:20px;left:24px;color:#fff;opacity:.7;text-decoration:none;font-size:14px;letter-spacing:.08em;z-index:2}
+  #back:hover{opacity:1}
+  #ui{position:fixed;left:24px;bottom:24px;pointer-events:none;z-index:2}
+  #ui h1{margin:0;font-weight:200;font-size:clamp(28px,5vw,56px);letter-spacing:.35em;text-transform:uppercase;color:rgba(255,255,255,.9)}
+  #ui p{margin:8px 0 0;font-size:13px;letter-spacing:.06em;color:rgba(255,255,255,.55)}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<a id="back" href="../../">← Gallery</a>
+<div id="ui"><h1>Hyperspace</h1><p>Move the pointer to lean — hold to boost</p></div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const small = innerWidth < 700;
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 400);
+
+// ---- path
+const pts = [];
+const N = 16;
+for (let i = 0; i < N; i++) {
+  const a = i / N * Math.PI * 2;
+  pts.push(new THREE.Vector3(
+    Math.sin(a) * 60 + Math.sin(3 * a) * 18,
+    Math.sin(2 * a) * 16 + Math.cos(3 * a + 1) * 10,
+    Math.cos(a) * 60 + Math.cos(2 * a) * 14));
+}
+const curve = new THREE.CatmullRomCurve3(pts, true, 'catmullrom', 0.5);
+curve.arcLengthDivisions = 2000;
+const L = curve.getLength();
+const R = 2.6;
+
+// shared palette (cyan / magenta / gold drifting)
+const uTime = { value: 0 };
+const PAL = `
+uniform float uTime;
+vec3 pal(float x){
+  vec3 c0=vec3(0.05,0.75,1.0), c1=vec3(1.0,0.1,0.75), c2=vec3(1.0,0.65,0.1);
+  float w0=0.5+0.5*cos(6.2831853*(x)), w1=0.5+0.5*cos(6.2831853*(x-0.3333)), w2=0.5+0.5*cos(6.2831853*(x-0.6667));
+  w0*=w0; w1*=w1; w2*=w2;
+  return (c0*w0+c1*w1+c2*w2)/(w0+w1+w2+1e-4);
+}`;
+const palJS = (x) => {
+  const C = [[0.05,0.75,1],[1,0.1,0.75],[1,0.65,0.1]]; const o = [0,0,0]; let s = 1e-4;
+  C.forEach((c, k) => { let w = 0.5 + 0.5 * Math.cos(6.2831853 * (x - k / 3)); w *= w; s += w; for (let j = 0; j < 3; j++) o[j] += c[j] * w; });
+  return new THREE.Color(o[0] / s, o[1] / s, o[2] / s);
+};
+
+// ---- tunnel wall
+const tubeGeo = new THREE.TubeGeometry(curve, small ? 600 : 1000, R, small ? 32 : 48, true);
+const wallMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  uniforms: { uTime, uL: { value: L }, uBoost: { value: 0 } },
+  vertexShader: `
+    varying vec2 vUv; varying float vDepth;
+    void main(){ vUv=uv; vec4 mv=modelViewMatrix*vec4(position,1.0); vDepth=-mv.z; gl_Position=projectionMatrix*mv; }`,
+  fragmentShader: PAL + `
+    varying vec2 vUv; varying float vDepth; uniform float uL; uniform float uBoost;
+    float h31(vec3 p){ p=fract(p*0.1031); p+=dot(p,p.yzx+33.33); return fract((p.x+p.y)*p.z); }
+    float h21(vec2 p){ return h31(vec3(p,7.1)); }
+    float vn(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+      return mix(mix(mix(h31(i),h31(i+vec3(1,0,0)),f.x),mix(h31(i+vec3(0,1,0)),h31(i+vec3(1,1,0)),f.x),f.y),
+                 mix(mix(h31(i+vec3(0,0,1)),h31(i+vec3(1,0,1)),f.x),mix(h31(i+vec3(0,1,1)),h31(i+vec3(1,1,1)),f.x),f.y),f.z); }
+    void main(){
+      float d=vUv.x*uL; float a=vUv.y*6.2831853;
+      float t=uTime;
+      // grid panels, brick-offset rows
+      float cols=24.0; float cs=6.2831853*2.6/cols;
+      vec2 g=vec2(d/cs, vUv.y*cols);
+      g.y+=0.5*mod(floor(g.x),2.0);
+      vec2 id=floor(g), f=fract(g);
+      vec2 e=min(f,1.0-f);
+      float edge=1.0-smoothstep(0.0,0.07,min(e.x,e.y));
+      float hh=h21(id);
+      float pulse=pow(0.5+0.5*sin(d*0.35-t*3.5+hh*6.2831),10.0);
+      float flick=step(0.82,hh)*(0.5+0.5*sin(t*2.0+hh*40.0));
+      // flowing bands
+      float band=pow(0.5+0.5*sin(d*0.9-t*6.0+sin(a*3.0+t)*1.2),6.0);
+      float band2=pow(0.5+0.5*sin(d*0.23+t*2.0-a*2.0),4.0);
+      // plasma
+      vec3 q=vec3(d*0.12-t*0.8, cos(a)*1.6, sin(a)*1.6);
+      float pl=vn(q)*0.55+vn(q*2.1+vec3(0.0,t*0.4,0.0))*0.3+vn(q*4.3)*0.15;
+      float ph=t*0.035+d*0.004+pl*0.15;
+      vec3 c1=pal(ph), c2=pal(ph+0.33);
+      float pp=smoothstep(0.3,0.85,pl); vec3 col=c1*pp*pp*0.3;
+      col+=c2*band*0.3*pp;
+      col+=c1*band2*0.05*pp;
+      col+=mix(c1,c2,0.5)*edge*(0.05+pulse*1.2+band*0.2);
+      col+=c2*flick*(1.0-edge)*0.25*pulse+c1*pulse*0.08*(1.0-edge);
+      // fog into the vanishing point
+      float fog=exp(-vDepth*0.04)*smoothstep(0.0,3.0,vDepth);
+      col*=fog*(1.0+uBoost*0.5);
+      gl_FragColor=vec4(col,1.0);
+    }`
+});
+scene.add(new THREE.Mesh(tubeGeo, wallMat));
+
+// ---- ring gates
+const ringMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime },
+  vertexShader: `varying float vDepth; varying vec3 vP; void main(){ vP=position; vec4 mv=modelViewMatrix*vec4(position,1.0); vDepth=-mv.z; gl_Position=projectionMatrix*mv; }`,
+  fragmentShader: PAL + `varying float vDepth; varying vec3 vP;
+    void main(){
+      float a=atan(vP.y,vP.x);
+      vec3 c=pal(uTime*0.035+a*0.08+0.5);
+      float seg=0.55+0.45*sin(a*12.0+uTime*3.0);
+      gl_FragColor=vec4(c*seg*0.9*exp(-vDepth*0.022),1.0);
+    }`
+});
+const NR = 28, UP = new THREE.Vector3(0, 0, 1);
+const ringGeo = new THREE.TorusGeometry(R - 0.12, 0.05, 8, 96);
+const ringGeo2 = new THREE.TorusGeometry(R - 0.45, 0.02, 6, 96);
+for (let i = 0; i < NR; i++) {
+  const u = i / NR, p = curve.getPointAt(u), tg = curve.getTangentAt(u);
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(ringGeo, ringMat), new THREE.Mesh(ringGeo2, ringMat));
+  g.position.copy(p); g.quaternion.setFromUnitVectors(UP, tg);
+  scene.add(g);
+}
+
+// ---- star streaks
+const NS = small ? 2500 : 6000;
+const sp = new Float32Array(NS * 2 * 3), st = new Float32Array(NS * 2 * 3), se = new Float32Array(NS * 2 * 2);
+const tmp = new THREE.Vector3(), rv = new THREE.Vector3();
+for (let i = 0; i < NS; i++) {
+  const u = Math.random(), p = curve.getPointAt(u), tg = curve.getTangentAt(u);
+  rv.set(Math.random() - .5, Math.random() - .5, Math.random() - .5);
+  rv.addScaledVector(tg, -rv.dot(tg)).normalize().multiplyScalar(Math.sqrt(Math.random()) * (R - 0.25));
+  tmp.copy(p).add(rv);
+  const seed = Math.random(), len = 0.5 + Math.random();
+  for (let k = 0; k < 2; k++) {
+    const o = (i * 2 + k) * 3;
+    sp[o] = tmp.x; sp[o + 1] = tmp.y; sp[o + 2] = tmp.z;
+    st[o] = tg.x; st[o + 1] = tg.y; st[o + 2] = tg.z;
+    se[(i * 2 + k) * 2] = k; se[(i * 2 + k) * 2 + 1] = seed + len * 0.0 + (len - 0.5) * 0; // x=end, y=seed
+  }
+  se[(i * 2) * 2 + 1] = seed; se[(i * 2 + 1) * 2 + 1] = seed;
+  // pack length factor into seed integer part
+  se[(i * 2) * 2 + 1] = seed + Math.floor(len * 4); se[(i * 2 + 1) * 2 + 1] = seed + Math.floor(len * 4);
+}
+const starGeo = new THREE.BufferGeometry();
+starGeo.setAttribute('position', new THREE.BufferAttribute(sp, 3));
+starGeo.setAttribute('tang', new THREE.BufferAttribute(st, 3));
+starGeo.setAttribute('aEnd', new THREE.BufferAttribute(se, 2));
+const uStreak = { value: 1 };
+const starMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime, uStreak },
+  vertexShader: `
+    uniform float uStreak; attribute vec3 tang; attribute vec2 aEnd; varying float vA; varying float vS; varying float vDepth;
+    void main(){
+      float lf=floor(aEnd.y)*0.5+0.4; vS=fract(aEnd.y);
+      vec3 p=position+tang*aEnd.x*uStreak*lf;
+      vA=1.0-aEnd.x;
+      vec4 mv=modelViewMatrix*vec4(p,1.0); vDepth=-mv.z;
+      gl_Position=projectionMatrix*mv;
+    }`,
+  fragmentShader: PAL + `varying float vA; varying float vS; varying float vDepth;
+    void main(){
+      vec3 c=mix(pal(uTime*0.035+vS*0.6),vec3(1.0),0.35);
+      float f=smoothstep(0.0,2.0,vDepth)*exp(-vDepth*0.012);
+      gl_FragColor=vec4(c*vA*0.55*f,1.0);
+    }`
+});
+scene.add(new THREE.LineSegments(starGeo, starMat));
+
+// ---- vanishing glow
+const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+const cx = cv.getContext('2d'), gr = cx.createRadialGradient(64, 64, 0, 64, 64, 64);
+gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(.18, 'rgba(255,255,255,.55)'); gr.addColorStop(.5, 'rgba(255,255,255,.12)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+cx.fillStyle = gr; cx.fillRect(0, 0, 128, 128);
+const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.7 }));
+scene.add(glow);
+
+// ---- post
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.5, 0.7, 0.55);
+composer.addPass(bloom);
+const fx = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uBoost: { value: 0 } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float uBoost; varying vec2 vUv;
+    void main(){
+      vec2 d=vUv-0.5; float r=length(d);
+      float ca=(0.0015+uBoost*0.014)*r;
+      float bl=(0.01+uBoost*0.07);
+      vec3 acc=vec3(0.0);
+      for(int i=0;i<12;i++){
+        float s=float(i)/11.0;
+        vec2 o=-d*bl*s;
+        acc+=vec3(texture2D(tDiffuse,vUv+o*1.0+d*ca*1.0/max(r,1e-3)*r).r,
+                  texture2D(tDiffuse,vUv+o).g,
+                  texture2D(tDiffuse,vUv+o-d*ca/max(r,1e-3)*r).b);
+      }
+      acc/=12.0;
+      acc*=1.0-0.45*smoothstep(0.35,0.85,r);
+      gl_FragColor=vec4(acc,1.0);
+    }`
+});
+composer.addPass(fx);
+composer.addPass(new OutputPass());
+
+// ---- input
+const ptr = new THREE.Vector2(), ptrS = new THREE.Vector2();
+let down = false;
+addEventListener('pointermove', e => { ptr.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight * 2 - 1)); });
+addEventListener('pointerdown', e => { down = true; ptr.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight * 2 - 1)); });
+addEventListener('pointerup', () => down = false);
+addEventListener('pointercancel', () => down = false);
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+});
+
+// ---- loop
+let u = 0.0, boost = 0, last = performance.now();
+const clock = new THREE.Clock();
+const P = new THREE.Vector3(), T = new THREE.Vector3(), S = new THREE.Vector3(), V = new THREE.Vector3(), tgt = new THREE.Vector3();
+const worldUp = new THREE.Vector3(0, 1, 0);
+function frame() {
+  requestAnimationFrame(frame);
+  const now = performance.now(), dt = Math.min((now - last) / 1000, 0.05); last = now;
+  uTime.value = clock.getElapsedTime();
+  boost += ((down ? 1 : 0) - boost) * (1 - Math.exp(-dt * (down ? 2.5 : 1.6)));
+  const speed = 26 * (1 + boost * 2.6);
+  u = (u + speed * dt / L) % 1;
+  ptrS.lerp(ptr, 1 - Math.exp(-dt * 4));
+
+  curve.getPointAt(u, P); curve.getTangentAt(u, T);
+  S.crossVectors(T, worldUp).normalize(); V.crossVectors(S, T).normalize();
+  camera.position.copy(P).addScaledVector(S, ptrS.x * 0.7).addScaledVector(V, ptrS.y * 0.5);
+  curve.getPointAt((u + 6 / L) % 1, tgt);
+  tgt.addScaledVector(S, ptrS.x * 1.6).addScaledVector(V, ptrS.y * 1.2);
+  camera.up.copy(worldUp).addScaledVector(S, ptrS.x * 0.25);
+  camera.lookAt(tgt);
+  camera.fov = 74 + boost * 34; camera.updateProjectionMatrix();
+
+  // vanishing glow ahead
+  curve.getPointAt((u + 40 / L) % 1, glow.position);
+  const h = (uTime.value * 0.035) % 1;
+  glow.material.color.copy(palJS(h)).lerp(new THREE.Color(1, 1, 1), 0.25);
+  glow.scale.setScalar(16 + boost * 14);
+
+  uStreak.value = 2.5 + boost * 22;
+  wallMat.uniforms.uBoost.value = boost;
+  fx.uniforms.uBoost.value = boost;
+  bloom.strength = 0.45 + boost * 0.25;
+  composer.render();
+}
+frame();
+</script>
+</body>
+</html>

@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Aurora Tide — Three Wonders</title>
+<meta name="demo:title" content="Aurora Tide">
+<meta name="demo:description" content="A Gerstner-wave ocean reflecting northern lights.">
+<meta name="demo:tags" content="Gerstner waves, Procedural sky">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; touch-action: none; }
+  #ui { position: fixed; inset: 0; pointer-events: none; color: rgba(255,255,255,0.82);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+        font-weight: 200; }
+  #ui a { pointer-events: auto; position: absolute; top: 20px; left: 24px; color: rgba(255,255,255,0.7);
+          text-decoration: none; font-size: 13px; letter-spacing: 0.18em; transition: color .3s; }
+  #ui a:hover { color: #fff; }
+  .title { position: absolute; left: 24px; bottom: 26px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5vw, 54px); letter-spacing: 0.32em;
+              text-transform: uppercase; text-shadow: 0 0 24px rgba(80,255,200,0.25); }
+  .title p { margin: 8px 0 0 3px; font-size: 12px; letter-spacing: 0.22em; opacity: 0.6; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="ui">
+  <a href="../../">← Gallery</a>
+  <div class="title">
+    <h1>Aurora Tide</h1>
+    <p>Drag to drift · tap the water to send a glowing ripple</p>
+  </div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const small = innerWidth < 700;
+const DEFINES = { OCT: small ? 3 : 5, AUR: small ? 16 : 32 };
+const SEG = small ? 256 : 512;
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 2000);
+camera.position.set(0, 10, 58);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 6, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+controls.enablePan = false;
+controls.minDistance = 15;
+controls.maxDistance = 140;
+controls.minPolarAngle = 0.35;
+controls.maxPolarAngle = Math.PI / 2 - 0.08; // target.y=6 keeps the camera above the swell
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.25;
+controls.update();
+
+// ---------- shared GLSL ----------
+const NOISE = /* glsl */`
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float hash13(vec3 p3){ p3 = fract(p3 * 0.1031); p3 += dot(p3, p3.zyx + 31.32); return fract((p3.x + p3.y) * p3.z); }
+float vnoise(vec2 p){
+  vec2 i = floor(p); vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
+             mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float fbm(vec2 p){
+  float a = 0.5; float s = 0.0;
+  for (int i = 0; i < OCT; i++){ s += a * vnoise(p); p = p * 2.03 + vec2(17.1, 9.2); a *= 0.5; }
+  return s;
+}
+`;
+
+const SKY = /* glsl */`
+uniform float uTime;
+uniform vec3 uMoonDir;
+uniform vec3 uFog;
+uniform vec3 uShootA;
+uniform vec3 uShootB;
+uniform float uShootP;
+
+vec3 starLayer(vec3 d, float scale, float thr, float tw){
+  vec3 p = d * scale; vec3 c = floor(p); vec3 f = fract(p);
+  float h = hash13(c);
+  if (h < thr) return vec3(0.0);
+  vec3 o = vec3(hash13(c + 11.3), hash13(c + 27.7), hash13(c + 41.1)) * 0.6 + 0.2;
+  float b = smoothstep(0.3, 0.0, length(f - o)); b *= b;
+  float twk = 1.0 - tw + tw * (0.5 + 0.5 * sin(uTime * (1.5 + h * 6.0) + h * 310.0));
+  vec3 tint = mix(vec3(0.7, 0.8, 1.0), vec3(1.0, 0.85, 0.7), hash13(c + 5.0));
+  return tint * b * twk * (0.5 + 2.5 * (h - thr) / (1.0 - thr));
+}
+
+vec3 aurora(vec3 d){
+  float hz = length(d.xz);
+  vec2 dir2 = d.xz / max(hz, 1e-4);
+  float t = uTime;
+  float warp = fbm(dir2 * 1.7 + vec2(t * 0.015, -t * 0.011)) - 0.45;
+  float warp2 = vnoise(dir2 * 5.0 - t * 0.04) - 0.5;
+  float streak = fbm(dir2 * 16.0 + vec2(t * 0.05, -t * 0.03));
+  float streak2 = vnoise(dir2 * 55.0 + vec2(-t * 0.12, t * 0.07));
+  float rays = pow(smoothstep(0.22, 0.8, streak), 1.4) * (0.55 + 0.7 * streak2);
+  float pulse = 0.7 + 0.3 * sin(t * 0.25 + vnoise(dir2 * 3.0 + t * 0.05) * 6.0);
+  float base = hz / (max(d.y, 0.0) + 0.12); // ground distance per unit altitude
+  float x1 = 4.2 * (1.0 + warp * 0.55 + warp2 * 0.08);
+  float x2 = 6.8 * (1.0 - warp * 0.45 + warp2 * 0.1);
+  vec3 col = vec3(0.0);
+  for (int i = 0; i < AUR; i++){
+    float fi = float(i) / float(AUR);
+    float r = base * (1.0 + fi * 2.5); // higher altitude layers stack upward into curtains
+    float w1 = r / x1 - 1.0;
+    float w2 = r / x2 - 1.0;
+    float band = exp(-w1 * w1 * 45.0) + 0.6 * exp(-w2 * w2 * 35.0);
+    vec3 c = mix(vec3(0.12, 1.0, 0.42), vec3(0.0, 0.7, 0.85), smoothstep(0.05, 0.45, fi));
+    c = mix(c, vec3(0.55, 0.18, 0.95), smoothstep(0.4, 1.0, fi));
+    col += c * band * pow(1.0 - fi, 1.3);
+  }
+  col *= 5.0 / float(AUR);
+  return col * rays * pulse * smoothstep(-0.01, 0.1, d.y);
+}
+
+float shooting(vec3 d){
+  if (uShootP < 0.0) return 0.0;
+  vec3 head = normalize(mix(uShootA, uShootB, uShootP));
+  vec3 tail = normalize(mix(uShootA, uShootB, max(uShootP - 0.3, 0.0)));
+  vec3 ba = head - tail; vec3 pa = d - tail;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-7), 0.0, 1.0);
+  float dist = length(pa - ba * h);
+  return exp(-dist * dist * 6.0e5) * h * h * sin(uShootP * 3.14159) * 4.0;
+}
+
+vec3 skyColor(vec3 d, float starAmt){
+  float y = d.y;
+  if (y < 0.0) return uFog;
+  vec3 col = mix(uFog, vec3(0.0008, 0.0025, 0.01), smoothstep(0.0, 0.45, y));
+  col += vec3(0.006, 0.03, 0.022) * exp(-y * 10.0); // green airglow at the horizon
+
+  // milky way
+  vec3 mn = normalize(vec3(0.55, 0.35, -0.75));
+  vec3 t1 = normalize(cross(mn, vec3(0.0, 1.0, 0.0)));
+  vec3 t2 = cross(mn, t1);
+  float b = dot(d, mn);
+  float band = exp(-b * b * 16.0);
+  vec2 q = vec2(dot(d, t1), dot(d, t2));
+  float clouds = fbm(q * 3.0 + b * 4.0);
+  float dust = fbm(q * 7.5 + 11.0);
+  float mw = band * (0.25 + 0.75 * clouds) * (1.0 - 0.75 * smoothstep(0.42, 0.65, dust) * exp(-b * b * 70.0));
+  col += vec3(0.5, 0.55, 0.75) * mw * 0.07;
+
+  // moon
+  float md = dot(d, uMoonDir);
+  float disc = smoothstep(0.99955, 0.99966, md);
+  vec3 mt1 = normalize(cross(uMoonDir, vec3(0.0, 1.0, 0.0)));
+  vec3 mt2 = cross(uMoonDir, mt1);
+  vec2 mc = vec2(dot(d, mt1), dot(d, mt2)) / 0.028;
+  float mare = fbm(mc * 2.2 + 3.0);
+  float limb = sqrt(max(1.0 - dot(mc, mc), 0.0));
+  col += vec3(1.0, 0.96, 0.88) * disc * (1.1 - 0.5 * mare) * (0.55 + 0.45 * limb) * 2.4;
+  float om = max(1.0 - md, 0.0);
+  col += vec3(0.75, 0.85, 1.0) * (exp(-om * 900.0) * 0.35 + exp(-om * 40.0) * 0.05);
+
+  // stars
+  vec3 st = starLayer(d, 300.0, 0.86, 0.6) + starLayer(d, 110.0, 0.955, 0.85) * 1.6
+          + starLayer(d, 520.0, 0.72, 0.4) * band * clouds * 1.5;
+  col += st * starAmt * (1.0 - disc) * smoothstep(0.0, 0.12, y) * 0.9;
+  col += vec3(0.85, 0.95, 1.0) * shooting(d) * starAmt;
+
+  col += aurora(d);
+  return col;
+}
+`;
+
+const WAVES = /* glsl */`
+const vec4 WAVES[8] = vec4[8](
+  vec4( 1.0,  0.35, 61.0, 0.85),
+  vec4( 0.8, -0.55, 37.0, 0.55),
+  vec4( 0.3,  1.0,  23.0, 0.33),
+  vec4( 1.0,  0.9,  16.0, 0.22),
+  vec4(-0.4,  1.0,  11.0, 0.14),
+  vec4( 0.9, -0.2,   7.3, 0.09),
+  vec4( 0.2, -1.0,   5.1, 0.06),
+  vec4(-0.9,  0.6,   3.9, 0.045)
+);
+vec3 gerstner(vec2 xz, float t, out vec3 nrm, out float crest){
+  vec3 p = vec3(xz.x, 0.0, xz.y);
+  vec3 n = vec3(0.0, 1.0, 0.0);
+  crest = 0.0;
+  float fade = 1.0 - smoothstep(140.0, 290.0, length(xz));
+  for (int i = 0; i < 8; i++){
+    vec4 w = WAVES[i];
+    vec2 D = normalize(w.xy);
+    float k = 6.2831853 / w.z;
+    float c = sqrt(9.81 / k);
+    float A = w.w * fade;
+    float Q = 0.75 / (k * w.w * 8.0);
+    float f = k * (dot(D, xz) - c * t);
+    float S = sin(f);
+    float C = cos(f);
+    p.x += Q * A * D.x * C;
+    p.z += Q * A * D.y * C;
+    p.y += A * S;
+    float WA = k * A;
+    n.x -= D.x * WA * C;
+    n.z -= D.y * WA * C;
+    n.y -= Q * WA * S;
+    crest += Q * WA * S;
+  }
+  nrm = normalize(n);
+  return p;
+}
+`;
+
+const RIPPLES = /* glsl */`
+vec2 ripples(vec2 xz, out vec2 grad){
+  float h = 0.0; float g = 0.0; grad = vec2(0.0);
+  for (int i = 0; i < 8; i++){
+    vec3 r = uRip[i];
+    float age = uTime - r.z;
+    if (age < 0.0 || age > 7.0) continue;
+    vec2 dv = xz - r.xy;
+    float d = length(dv) + 1e-4;
+    float s = (d - age * 7.0) * 0.9;
+    float env = exp(-s * s);
+    float fade = 1.0 - age / 7.0; fade *= fade;
+    float amp = 0.9 * fade;
+    float wv = cos(s * 3.0);
+    h += amp * env * wv;
+    float dh = amp * env * (-1.8 * s * wv - 2.7 * sin(s * 3.0));
+    grad += dh * dv / d;
+    g += env * fade;
+  }
+  return vec2(h, g);
+}
+`;
+
+// ---------- uniforms ----------
+const common = {
+  uTime: { value: 0 },
+  uMoonDir: { value: new THREE.Vector3(-0.25, 0.2, -1).normalize() },
+  uFog: { value: new THREE.Vector3(0.006, 0.016, 0.03) },
+  uShootA: { value: new THREE.Vector3(0, 1, 0) },
+  uShootB: { value: new THREE.Vector3(0, 1, 0) },
+  uShootP: { value: -1 },
+};
+const ripUniform = { value: Array.from({ length: 8 }, () => new THREE.Vector3(0, 0, -1e4)) };
+const pointer = { value: new THREE.Vector3(0, 0, 0) };
+const pointerOn = { value: 0 };
+
+// ---------- sky dome ----------
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(900, 64, 32),
+  new THREE.ShaderMaterial({
+    defines: DEFINES,
+    uniforms: { ...common },
+    side: THREE.BackSide, depthWrite: false, depthTest: false,
+    vertexShader: /* glsl */`
+      varying vec3 vDir;
+      void main(){ vDir = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: NOISE + SKY + /* glsl */`
+      varying vec3 vDir;
+      void main(){ gl_FragColor = vec4(skyColor(normalize(vDir), 1.0), 1.0); }`,
+  })
+);
+sky.renderOrder = -1;
+sky.frustumCulled = false;
+scene.add(sky);
+
+// ---------- ocean ----------
+const oceanGeo = new THREE.PlaneGeometry(600, 600, SEG, SEG);
+oceanGeo.rotateX(-Math.PI / 2);
+const ocean = new THREE.Mesh(oceanGeo, new THREE.ShaderMaterial({
+  defines: DEFINES,
+  uniforms: { ...common, uRip: ripUniform, uPointer: pointer, uPointerOn: pointerOn },
+  vertexShader: /* glsl */`
+    uniform float uTime;
+    uniform vec3 uRip[8];
+    varying vec3 vWorld;
+    varying vec3 vNrm;
+    varying float vCrest;
+    ` + WAVES + RIPPLES + /* glsl */`
+    void main(){
+      vec3 n; float crest;
+      vec3 p = gerstner(position.xz, uTime * 0.8, n, crest);
+      vec2 g; vec2 rp = ripples(position.xz, g);
+      p.y += rp.x;
+      vNrm = normalize(vec3(n.x - g.x, n.y, n.z - g.y));
+      vCrest = crest;
+      vec4 wp = modelMatrix * vec4(p, 1.0);
+      vWorld = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }`,
+  fragmentShader: NOISE + SKY + /* glsl */`
+    uniform vec3 uRip[8];
+    uniform vec3 uPointer;
+    uniform float uPointerOn;
+    varying vec3 vWorld;
+    varying vec3 vNrm;
+    varying float vCrest;
+    ` + RIPPLES + /* glsl */`
+    void main(){
+      vec3 V = cameraPosition - vWorld;
+      float dist = length(V); V /= dist;
+      float dfade = exp(-dist * 0.015);
+
+      vec2 dn = vec2(0.0);
+      for (int i = 0; i < 6; i++){
+        float fi = float(i);
+        float ang = fi * 2.39996 + 0.4;
+        vec2 D = vec2(cos(ang), sin(ang));
+        float k = 6.2831853 / (1.1 + fi * 0.55);
+        float ph = k * dot(D, vWorld.xz) - sqrt(9.81 * k) * uTime * 0.8 + fi * 1.7;
+        dn += D * cos(ph) * 0.11;
+      }
+      vec3 N = normalize(vNrm + vec3(-dn.x, 0.0, -dn.y) * dfade);
+
+      float ndv = max(dot(N, V), 0.0);
+      float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+      vec3 R = reflect(-V, N);
+      R.y = abs(R.y);
+      vec3 refl = skyColor(R, 0.35);
+
+      vec3 deep = vec3(0.0005, 0.004, 0.008);
+      float crest = clamp(vCrest, 0.0, 1.0);
+      vec3 sss = vec3(0.0, 0.32, 0.26) * pow(smoothstep(0.1, 0.7, crest), 2.0) * 0.12 * (0.4 + 0.6 * pow(1.0 - ndv, 2.0));
+      vec3 col = mix(deep + sss, refl, fres);
+
+      float md = max(dot(R, uMoonDir), 0.0);
+      col += vec3(1.0, 0.95, 0.85) * (pow(md, 900.0) * 4.0 + pow(md, 60.0) * 0.06);
+      vec2 sg = vWorld.xz * 6.0;
+      float sp = step(0.96, hash12(floor(sg) + floor(uTime * 6.0) * 7.13)) * smoothstep(0.4, 0.0, length(fract(sg) - 0.5));
+      col += vec3(0.8, 1.0, 1.0) * sp * pow(md, 25.0) * 2.5 * dfade;
+
+      float foam = smoothstep(0.45, 0.72, vCrest) * smoothstep(0.35, 0.75, vnoise(vWorld.xz * 0.9 + uTime * 0.2));
+      col += vec3(0.05, 0.09, 0.1) * foam;
+
+      vec2 g; vec2 rp = ripples(vWorld.xz, g);
+      col += vec3(0.15, 0.95, 0.85) * rp.y * 1.4;
+
+      float pd = distance(vWorld.xz, uPointer.xz);
+      col += vec3(0.05, 0.5, 0.45) * exp(-pd * pd / 30.0) * uPointerOn * 0.35;
+
+      float fog = 1.0 - exp(-dist * 0.0055);
+      fog = max(fog, smoothstep(200.0, 285.0, length(vWorld.xz)));
+      col = mix(col, uFog, fog);
+      gl_FragColor = vec4(col, 1.0);
+    }`,
+}));
+ocean.frustumCulled = false;
+scene.add(ocean);
+
+// ---------- bioluminescent plankton ----------
+const PCOUNT = 2000;
+const pGeo = new THREE.BufferGeometry();
+const seeds = new Float32Array(PCOUNT * 4);
+for (let i = 0; i < PCOUNT; i++) {
+  const r = 120 * Math.pow(Math.random(), 0.7), a = Math.random() * Math.PI * 2;
+  seeds.set([Math.cos(a) * r, Math.sin(a) * r, 0.3 + Math.random() * 1.6, Math.random()], i * 4);
+}
+pGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(PCOUNT * 3), 3));
+pGeo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 4));
+const plankton = new THREE.Points(pGeo, new THREE.ShaderMaterial({
+  uniforms: { uTime: common.uTime, uPR: { value: renderer.getPixelRatio() }, uPointer: pointer, uPointerOn: pointerOn },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`
+    uniform float uTime;
+    uniform float uPR;
+    uniform vec3 uPointer;
+    uniform float uPointerOn;
+    attribute vec4 aSeed;
+    varying float vGlow;
+    ` + WAVES + /* glsl */`
+    void main(){
+      vec2 xz = aSeed.xy + vec2(sin(uTime * 0.07 + aSeed.w * 6.28), cos(uTime * 0.05 + aSeed.w * 4.0)) * 3.0;
+      vec3 n; float cr;
+      vec3 wp = gerstner(xz, uTime * 0.8, n, cr);
+      wp.y += aSeed.z + 0.25 * sin(uTime * 0.8 + aSeed.w * 20.0);
+      float d = distance(wp.xz, uPointer.xz);
+      float near = exp(-d * d / 60.0) * uPointerOn;
+      float tw = 0.5 + 0.5 * sin(uTime * 1.7 + aSeed.w * 50.0);
+      vGlow = (0.15 + 0.45 * tw * tw + near * 3.0) * (1.0 - smoothstep(100.0, 160.0, length(wp.xz)));
+      vec4 mv = viewMatrix * vec4(wp, 1.0);
+      gl_PointSize = max((2.0 + near * 4.0) * uPR * (60.0 / -mv.z), 1.0);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: /* glsl */`
+    varying float vGlow;
+    void main(){
+      float a = smoothstep(0.5, 0.0, length(gl_PointCoord - 0.5));
+      gl_FragColor = vec4(vec3(0.2, 1.0, 0.85) * vGlow, a * a);
+    }`,
+}));
+plankton.frustumCulled = false;
+scene.add(plankton);
+
+// ---------- post ----------
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.55, 0.6, 0.55);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------- interaction ----------
+const raycaster = new THREE.Raycaster();
+const waterPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const ndc = new THREE.Vector2();
+const hit = new THREE.Vector3();
+let lastMove = -10, ripIdx = 0, down = null;
+
+function waterHit(e) {
+  ndc.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  return raycaster.ray.intersectPlane(waterPlane, hit);
+}
+const el = renderer.domElement;
+el.addEventListener('pointermove', (e) => {
+  if (waterHit(e)) { pointer.value.copy(hit); lastMove = clock.getElapsedTime(); }
+});
+el.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
+el.addEventListener('pointerup', (e) => {
+  if (!down) return;
+  const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+  down = null;
+  if (moved >= 5 || !waterHit(e)) return;
+  ripUniform.value[ripIdx].set(hit.x, hit.z, clock.getElapsedTime());
+  ripIdx = (ripIdx + 1) % 8;
+  pointer.value.copy(hit); lastMove = clock.getElapsedTime();
+});
+
+// ---------- shooting stars ----------
+const shoot = { next: 3, start: -10, dur: 1 };
+const fwd = new THREE.Vector3();
+function spawnShoot(t) {
+  camera.getWorldDirection(fwd);
+  const az = Math.atan2(fwd.z, fwd.x) + (Math.random() - 0.5) * 1.3;
+  const elv = 0.3 + Math.random() * 0.5;
+  const A = new THREE.Vector3(Math.cos(az) * Math.cos(elv), Math.sin(elv), Math.sin(az) * Math.cos(elv));
+  const tang = new THREE.Vector3(-Math.sin(az), 0, Math.cos(az)).multiplyScalar(Math.random() < 0.5 ? -1 : 1);
+  const B = A.clone().addScaledVector(tang, 0.25 + Math.random() * 0.2);
+  B.y -= 0.12 + Math.random() * 0.1;
+  common.uShootA.value.copy(A);
+  common.uShootB.value.copy(B.normalize());
+  shoot.start = t; shoot.dur = 0.7 + Math.random() * 0.6; shoot.next = t + 3 + Math.random() * 6;
+}
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  common.uTime.value = t;
+  pointerOn.value += ((t - lastMove < 2.5 ? 1 : 0) - pointerOn.value) * 0.05;
+  if (t > shoot.next) spawnShoot(t);
+  const sp = (t - shoot.start) / shoot.dur;
+  common.uShootP.value = sp <= 1 ? sp : -1;
+  controls.update();
+  sky.position.copy(camera.position);
+  composer.render();
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  plankton.material.uniforms.uPR.value = renderer.getPixelRatio();
+});
+</script>
+</body>
+</html>

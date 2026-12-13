@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Midnight Fireworks — Three Wonders</title>
+<meta name="demo:title" content="Midnight Fireworks">
+<meta name="demo:description" content="A fireworks show over a reflecting harbour — click to launch your own.">
+<meta name="demo:tags" content="GPU particles, Reflection">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+  canvas{display:block;touch-action:none}
+  #back{position:fixed;top:20px;left:24px;color:rgba(255,255,255,.8);text-decoration:none;font-size:14px;letter-spacing:.06em;z-index:2;pointer-events:auto}
+  #back:hover{color:#fff}
+  #ui{position:fixed;left:24px;bottom:22px;pointer-events:none;z-index:2}
+  #ui h1{margin:0;font-weight:200;font-size:clamp(22px,4vw,44px);letter-spacing:.35em;text-transform:uppercase;color:rgba(255,255,255,.9)}
+  #ui p{margin:8px 0 0;font-size:12px;letter-spacing:.08em;color:rgba(255,255,255,.55)}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<a id="back" href="../../">← Gallery</a>
+<div id="ui"><h1>Midnight Fireworks</h1><p>Click or tap the sky to launch a shell</p></div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const MOB = innerWidth < 700;
+const R = Math.random, rr = (a, b) => a + R() * (b - a);
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const FOV = 55;
+const camera = new THREE.PerspectiveCamera(FOV, innerWidth / innerHeight, 0.5, 600);
+const camBase = new THREE.Vector3(0, 8, 40);
+const look = new THREE.Vector3(0, 11, 0);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.5, 0.6, 0.5);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------- shared flash light uniforms (bursts light smoke + water) ----------
+const NF = 8;
+const U = {
+  uTime: { value: 0 },
+  uFP: { value: Array.from({ length: NF }, () => new THREE.Vector4(0, 0, 0, 0)) },
+  uFC: { value: Array.from({ length: NF }, () => new THREE.Vector3()) },
+  uCam: { value: new THREE.Vector3() },
+};
+
+// ---------- sky + smoke ----------
+const noiseGLSL = `
+float hs(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+ return mix(mix(hs(i),hs(i+vec2(1,0)),f.x),mix(hs(i+vec2(0,1)),hs(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*vn(p);p=p*2.03+7.1;a*=.5;}return s;}`;
+const sky = new THREE.Mesh(new THREE.PlaneGeometry(420, 170), new THREE.ShaderMaterial({
+  uniforms: U, depthTest: false, depthWrite: false,
+  vertexShader: `varying vec3 vW; void main(){vec4 w=modelMatrix*vec4(position,1.);vW=w.xyz;gl_Position=projectionMatrix*viewMatrix*w;}`,
+  fragmentShader: `varying vec3 vW; uniform float uTime; uniform vec4 uFP[${NF}]; uniform vec3 uFC[${NF}];
+  ${noiseGLSL}
+  void main(){
+    vec2 q=vW.xy*0.045+vec2(uTime*0.012,0.);
+    float n=fbm(q+fbm(q*1.6+uTime*0.02));
+    float band=smoothstep(0.,5.,vW.y)*smoothstep(52.,14.,vW.y);
+    float dens=smoothstep(.3,.85,n)*band;
+    vec3 light=vec3(0.);
+    for(int i=0;i<${NF};i++){vec3 d=vW-uFP[i].xyz;light+=uFC[i]*uFP[i].w/(1.+dot(d,d)*0.0035);}
+    vec3 base=mix(vec3(.018,.026,.06),vec3(.002,.004,.014),smoothstep(0.,55.,vW.y));
+    vec3 col=base+dens*(light*0.35+vec3(.008,.010,.018))+light*0.03;
+    gl_FragColor=vec4(col,1.);
+  }`,
+}));
+sky.position.set(0, 28, -30); sky.renderOrder = 0; scene.add(sky);
+
+// stars
+{
+  const n = MOB ? 250 : 600, p = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { p[i*3] = rr(-120, 120); p[i*3+1] = rr(5, 55); p[i*3+2] = -29; }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  const stars = new THREE.Points(g, new THREE.PointsMaterial({ color: 0x9fb4e8, size: 1.6, sizeAttenuation: false, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false }));
+  stars.renderOrder = 1; stars.frustumCulled = false; scene.add(stars);
+}
+
+// ---------- water ----------
+const water = new THREE.Mesh(new THREE.PlaneGeometry(420, 100).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+  uniforms: U, depthTest: false, depthWrite: false,
+  vertexShader: `varying vec3 vW; void main(){vec4 w=modelMatrix*vec4(position,1.);vW=w.xyz;gl_Position=projectionMatrix*viewMatrix*w;}`,
+  fragmentShader: `varying vec3 vW; uniform float uTime; uniform vec4 uFP[${NF}]; uniform vec3 uFC[${NF}]; uniform vec3 uCam;
+  void main(){
+    vec3 col=mix(vec3(.02,.03,.065),vec3(.002,.004,.012),smoothstep(-28.,25.,vW.z));
+    float rip=.5+.5*sin(vW.z*2.2+uTime*1.7+sin(vW.x*.6+uTime*.5)*2.);
+    rip*=.5+.5*sin(vW.x*1.3-uTime*.9+vW.z*.4);
+    for(int i=0;i<${NF};i++){
+      float k=(uCam.z-vW.z)/(uCam.z-uFP[i].z);
+      float cx=uCam.x+(uFP[i].x-uCam.x)*k;
+      float dx=vW.x-cx;
+      float w=exp(-dx*dx/(14.+abs(vW.z+8.)*0.5))*(.25+.75*rip);
+      col+=uFC[i]*uFP[i].w*w*.38;
+    }
+    gl_FragColor=vec4(col,1.);
+  }`,
+}));
+water.position.set(0, 0, 22); water.renderOrder = 2; scene.add(water);
+
+// ---------- skyline (canvas texture) + faint mirrored copy ----------
+{
+  const W = 2400, H = 330, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const c = cv.getContext('2d');
+  const layer = (col, hMin, hMax, lit) => {
+    c.fillStyle = col;
+    for (let x = -10; x < W;) {
+      const w = rr(45, 130), h = Math.random() < .08 ? rr(hMax, hMax * 1.5) : rr(hMin, hMax);
+      c.fillRect(x, H - h, w, h);
+      if (R() < .3) c.fillRect(x + w / 2 - 1.5, H - h - rr(15, 50), 3, 50); // antenna
+      if (lit) for (let wx = x + 8; wx < x + w - 10; wx += 14) for (let wy = H - h + 10; wy < H - 6; wy += 18) {
+        if (R() < .075) { c.fillStyle = ['#ffd890', '#a8c8ff', '#ffad74', '#ffe9b8'][(R() * 4) | 0]; c.fillRect(wx, wy, 6, 9); c.fillStyle = col; }
+      }
+      x += w + (R() < .25 ? rr(4, 20) : 0);
+    }
+  };
+  layer('#070b16', 35, 90, false);
+  layer('#010206', 20, 75, true);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+  const geo = new THREE.PlaneGeometry(240, H / 10).translate(0, H / 20, 0);
+  const mk = (o, flip) => {
+    const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: o, depthTest: false, depthWrite: false, side: THREE.DoubleSide, color: 0xbbbbbb }));
+    m.position.set(0, 0, -25); m.renderOrder = 3; if (flip) m.scale.y = -1; scene.add(m);
+  };
+  mk(1, false); mk(0.25, true);
+}
+
+// ---------- particle pool ----------
+const SLOTS = MOB ? 22 : 40, SLOT = 6000, TOTAL = SLOTS * SLOT, DENS = MOB ? 0.55 : 1;
+const aPos = new Float32Array(TOTAL * 3), aVel = new Float32Array(TOTAL * 3), aTime = new Float32Array(TOTAL * 4), aCol = new Float32Array(TOTAL * 4);
+for (let i = 0; i < TOTAL; i++) { aTime[i*4] = 1e9; aTime[i*4+1] = 1; aTime[i*4+2] = 1; }
+const geo = new THREE.BufferGeometry();
+const A = {
+  position: new THREE.BufferAttribute(aPos, 3), aVel: new THREE.BufferAttribute(aVel, 3),
+  aTime: new THREE.BufferAttribute(aTime, 4), aCol: new THREE.BufferAttribute(aCol, 4),
+};
+for (const k in A) { A[k].setUsage(THREE.DynamicDrawUsage); geo.setAttribute(k, A[k]); }
+
+const pVert = `
+attribute vec3 aVel; attribute vec4 aTime; attribute vec4 aCol;
+uniform float uTime, uScale, uFlip, uGain;
+varying vec4 vC;
+void main(){
+  float age=uTime-aTime.x, life=aTime.y;
+  vC=vec4(0.); gl_PointSize=0.; gl_Position=vec4(2.,2.,2.,1.);
+  if(age<0.||age>life) return;
+  float k=aTime.z, e=1.-exp(-k*age);
+  vec3 g=vec3(0.,-9.8*aCol.w,0.);
+  vec3 p=position+aVel*e/k+g*(age-e/k)/k;
+  if(p.y<0.) return;
+  float t=age/life;
+  float fade=pow(1.-t,1.4)*(.75+.25*sin(age*55.+position.x*17.+position.y*9.));
+  fade*=smoothstep(0.,.02,age);
+  vec3 col=mix(vec3(1.,.9,.75),aCol.rgb,smoothstep(0.,.18,t));
+  float sz=aTime.w;
+  if(uFlip<0.){ p.y=-p.y; p.x+=sin(p.y*1.9+uTime*3.1+p.z)*.5; p.z+=sin(p.y*1.3-uTime*2.)*.3; sz*=1.2; }
+  vec4 mv=modelViewMatrix*vec4(p,1.);
+  gl_Position=projectionMatrix*mv;
+  gl_PointSize=max(sz*uScale/-mv.z,1.);
+  vC=vec4(col*fade*uGain,1.);
+}`;
+const pFrag = `
+varying vec4 vC;
+void main(){
+  float d=length(gl_PointCoord-.5)*2.;
+  if(d>1.) discard;
+  float a=exp(-d*d*4.5);
+  gl_FragColor=vec4(vC.rgb*a,1.);
+}`;
+const mkMat = (flip, gain) => new THREE.ShaderMaterial({
+  uniforms: { uTime: U.uTime, uScale: { value: 1 }, uFlip: { value: flip }, uGain: { value: gain } },
+  vertexShader: pVert, fragmentShader: pFrag, transparent: true, blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false,
+});
+const matMain = mkMat(1, 1), matRef = mkMat(-1, 0.85);
+const fw = new THREE.Points(geo, matMain), fwRef = new THREE.Points(geo, matRef);
+for (const m of [fw, fwRef]) { m.frustumCulled = false; m.renderOrder = 5; scene.add(m); }
+
+// ---------- emitter ----------
+let base = 0, n = 0, slotIdx = 0;
+function put(sx, sy, sz, vx, vy, vz, birth, life, drag, size, r, g, b, grav) {
+  if (n >= SLOT) return;
+  const i = base + n++;
+  aPos[i*3] = sx; aPos[i*3+1] = sy; aPos[i*3+2] = sz;
+  aVel[i*3] = vx; aVel[i*3+1] = vy; aVel[i*3+2] = vz;
+  aTime[i*4] = birth; aTime[i*4+1] = life; aTime[i*4+2] = drag; aTime[i*4+3] = size;
+  aCol[i*4] = r; aCol[i*4+1] = g; aCol[i*4+2] = b; aCol[i*4+3] = grav;
+}
+const randDir = () => { const z = R() * 2 - 1, a = R() * 6.2832, r = Math.sqrt(1 - z * z); return [r * Math.cos(a), r * Math.sin(a), z]; };
+const posAt = (s, v, k, g, a) => { const e = 1 - Math.exp(-k * a); return [s[0] + v[0] * e / k, s[1] + v[1] * e / k - 9.8 * g * (a - e / k) / k, s[2] + v[2] * e / k]; };
+const HUES = [0.0, 0.04, 0.09, 0.14, 0.33, 0.47, 0.55, 0.62, 0.74, 0.86, 0.94];
+const pickCol = (h = HUES[(R() * HUES.length) | 0]) => { const c = new THREE.Color().setHSL(h, 1, 0.52); return [c.r * .7, c.g * .7, c.b * .7]; };
+
+// one spark plus a lagging chain of copies that traces the same path (cheap trails)
+function spark(p, d, sp, life, drag, size, c, grav, tb, tail = 0, dt = 0.07) {
+  sp *= 1.5; size *= 1.35; life *= 1.2;
+  const v = [d[0] * sp, d[1] * sp, d[2] * sp];
+  for (let j = 0; j <= tail; j++) {
+    const f = 1 - j / (tail + 1);
+    put(p[0], p[1], p[2], v[0], v[1], v[2], tb + j * dt, Math.max(.2, life - j * dt * .5), drag, size * (1 - j * .06), c[0] * f, c[1] * f, c[2] * f, grav);
+  }
+}
+
+const flashes = [];
+function launch(target, type, T) {
+  const now = U.uTime.value;
+  base = (slotIdx++ % SLOTS) * SLOT; n = 0;
+  const p1 = target, p0 = [target[0] * .45 + rr(-5, 5), 0.5, rr(-12, -6)];
+  // rocket + sparkling trail
+  const steps = Math.floor(T / 0.02);
+  for (let i = 0; i < steps; i++) {
+    const s = i * 0.02, u = s / T, e = 1 - (1 - u) * (1 - u);
+    const p = [p0[0] + (p1[0] - p0[0]) * e, p0[1] + (p1[1] - p0[1]) * e, p0[2] + (p1[2] - p0[2]) * e];
+    put(p[0], p[1], p[2], 0, 0, 0, now + s, .09, 1, .75, .6, .5, .3, 0);
+    put(p[0], p[1], p[2], rr(-1, 1), rr(-1.5, .5), rr(-1, 1), now + s, rr(.5, 1.1), 2.5, .3, .55, .32, .1, .4);
+    if (i % 2) put(p[0], p[1], p[2], rr(-2, 2), rr(-2, 0), rr(-2, 2), now + s, rr(.3, .7), 3, .22, .6, .45, .2, .5);
+  }
+  const tb = now + T, c1 = pickCol(), c2 = pickCol((HUES[(R() * HUES.length) | 0]));
+  const N = k => Math.round(k * DENS);
+  if (type === 'peony') {
+    const sp0 = rr(11, 14);
+    for (let i = 0, m = N(950); i < m; i++) spark(p1, randDir(), sp0 * rr(.9, 1.05), rr(2, 2.7), 1.7, .42, c1, .5, tb, 3, .07);
+  } else if (type === 'ring') {
+    const a = randDir(), t = Math.abs(a[0]) < .9 ? [1, 0, 0] : [0, 1, 0];
+    let u = [a[1]*t[2]-a[2]*t[1], a[2]*t[0]-a[0]*t[2], a[0]*t[1]-a[1]*t[0]]; const ul = Math.hypot(...u); u = u.map(x => x / ul);
+    const w = [a[1]*u[2]-a[2]*u[1], a[2]*u[0]-a[0]*u[2], a[0]*u[1]-a[1]*u[0]];
+    for (let i = 0, m = N(480); i < m; i++) {
+      const th = i / m * 6.2832 + rr(0, .02), ca = Math.cos(th), sa = Math.sin(th);
+      spark(p1, [u[0]*ca+w[0]*sa, u[1]*ca+w[1]*sa, u[2]*ca+w[2]*sa], 13.5, rr(2.1, 2.5), 1.7, .42, c1, .45, tb, 1, .06);
+    }
+    for (let i = 0, m = N(60); i < m; i++) spark(p1, randDir(), rr(1, 4), rr(1.2, 2), 1.5, .3, c2, .5, tb);
+  } else if (type === 'willow') {
+    const gold = [.62, .4, .12];
+    for (let i = 0, m = N(320); i < m; i++) spark(p1, randDir(), rr(5.5, 9.5), rr(4, 5.2), .85, .34, R() < .85 ? gold : c1, .42, tb, MOB ? 4 : 7, .1);
+  } else if (type === 'crackle') {
+    const m = N(380), life = 1.3;
+    for (let i = 0; i < m; i++) {
+      const d = randDir(), sp = rr(9, 13);
+      spark(p1, d, sp, life, 1.5, .42, c1, .5, tb, 1, .06);
+      if (i % 4 === 0) {
+        const v = [d[0]*sp*1.5, d[1]*sp*1.5, d[2]*sp*1.5], e = life * 1.2 * .85, q = posAt(p1, v, 1.5, .5, e);
+        for (let j = 0; j < 8; j++) { const dd = randDir(); const s2 = rr(2, 5); put(q[0], q[1], q[2], dd[0]*s2, dd[1]*s2, dd[2]*s2, tb + e + rr(0, .15), rr(.4, .9), 2, .26, .75, .65, .45, .6); }
+      }
+    }
+  } else { // two-colour
+    for (let i = 0, m = N(450); i < m; i++) spark(p1, randDir(), rr(5.5, 8), rr(2, 2.5), 1.7, .4, c2, .5, tb, 1, .06);
+    for (let i = 0, m = N(620); i < m; i++) spark(p1, randDir(), rr(12, 14.5), rr(2.2, 2.8), 1.7, .42, c1, .5, tb, 1, .06);
+  }
+  // flash light for smoke / water
+  const cc = type === 'willow' ? [1, .6, .2] : c1.map(x => x / .7);
+  flashes.push({ t: tb, p: p1, c: cc, I: type === 'willow' ? 1.8 : 2.5 });
+  // upload only this slot; reset unused tail of the slot
+  for (let i = n; i < SLOT; i++) aTime[(base + i) * 4] = 1e9;
+  for (const k in A) { const w = k === 'position' || k === 'aVel' ? 3 : 4; A[k].clearUpdateRanges(); A[k].addUpdateRange(base * w, SLOT * w); A[k].needsUpdate = true; }
+}
+
+const TYPES = ['peony', 'peony', 'peony', 'ring', 'ring', 'willow', 'willow', 'crackle', 'crackle', 'two', 'two'];
+let halfW = 30;
+function autoLaunch(T = rr(1.1, 1.6)) {
+  launch([rr(-halfW, halfW), rr(13, 27), rr(-14, 4)], TYPES[(R() * TYPES.length) | 0], T);
+}
+
+// ---------- input ----------
+const ptr = new THREE.Vector2(), ptrS = new THREE.Vector2();
+let down = null;
+addEventListener('pointermove', e => { ptr.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight * 2 - 1)); });
+renderer.domElement.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) >= 5) { down = null; return; }
+  down = null;
+  const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight * 2 - 1)), camera);
+  const hit = new THREE.Vector3();
+  if (ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 8), hit)) {
+    launch([THREE.MathUtils.clamp(hit.x, -40, 40), THREE.MathUtils.clamp(hit.y, 9, 30), -8], TYPES[(R() * TYPES.length) | 0], rr(.9, 1.2));
+  }
+});
+
+function resize() {
+  const w = innerWidth, h = innerHeight, asp = w / h;
+  renderer.setSize(w, h); composer.setSize(w, h); bloom.resolution.set(w, h);
+  camera.aspect = asp; camera.fov = asp < 1.2 ? FOV + (1.2 - asp) * 30 : FOV; camera.updateProjectionMatrix();
+  const sc = renderer.getPixelRatio() * h / (2 * Math.tan(camera.fov * Math.PI / 360));
+  matMain.uniforms.uScale.value = matRef.uniforms.uScale.value = sc;
+  halfW = Math.min(34, 54 * Math.tan(camera.fov * Math.PI / 360) * asp * 0.85);
+}
+addEventListener('resize', resize); resize();
+
+// initial salvo: bursts within ~1.5s of load
+U.uTime.value = 0.01;
+const warm = ['peony', 'ring', 'two', 'willow', 'crackle', 'peony'];
+for (let i = 0; i < 6; i++) launch([-halfW + (i + .5) / 6 * 2 * halfW, rr(14, 26), rr(-12, 0)], warm[i], .25 + i * .22);
+let nextAt = 0.5, nextFinale = 9;
+
+const t0 = performance.now(), tmp = new THREE.Vector3();
+let last = 0;
+renderer.setAnimationLoop(() => {
+  const now = (performance.now() - t0) / 1000 + 0.01;
+  U.uTime.value = now;
+  if (now >= nextFinale) { for (let i = 0; i < 8; i++) launch([-halfW + (i + R()) / 8 * 2 * halfW, rr(14, 28), rr(-12, 2)], TYPES[(R() * TYPES.length) | 0], .8 + i * .12); nextFinale = now + rr(11, 15); }
+  while (now >= nextAt) { autoLaunch(); if (R() < .4) autoLaunch(rr(.9, 1.4)); nextAt += rr(.35, .8); }
+  // active flashes
+  let k = 0;
+  for (let i = flashes.length - 1; i >= 0 && k < NF; i--) {
+    const f = flashes[i], a = now - f.t;
+    if (a > 5) { flashes.splice(0, i + 1); break; }
+    if (a < 0) continue;
+    const I = f.I * Math.exp(-a * 1.3) * Math.min(1, a * 25 + .2);
+    U.uFP.value[k].set(f.p[0], f.p[1], f.p[2], I); U.uFC.value[k].set(f.c[0], f.c[1], f.c[2]); k++;
+  }
+  for (; k < NF; k++) U.uFP.value[k].w = 0;
+  // parallax
+  ptrS.lerp(ptr, 0.04);
+  camera.position.set(camBase.x + ptrS.x * 3, camBase.y + ptrS.y * 0.8, camBase.z);
+  camera.lookAt(look.x + ptrS.x * 1.2, look.y + ptrS.y * 0.6, look.z);
+  U.uCam.value.copy(camera.position);
+  composer.render();
+});
+</script>
+</body>
+</html>

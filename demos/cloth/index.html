@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Silk — Three Wonders</title>
+<meta name="demo:title" content="Silk">
+<meta name="demo:description" content="A sheet of iridescent silk simulated in the wind — grab and pull it.">
+<meta name="demo:tags" content="Cloth simulation, Verlet">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; }
+  .ui { position: fixed; pointer-events: none; color: #fff;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  #back { top: 18px; left: 22px; pointer-events: auto; color: rgba(255,255,255,.75);
+          text-decoration: none; font-size: 14px; letter-spacing: .08em; }
+  #back:hover { color: #fff; }
+  #info { left: 22px; bottom: 22px; }
+  #info h1 { margin: 0; font-weight: 200; font-size: clamp(32px, 6vw, 64px); letter-spacing: .35em;
+             text-transform: uppercase; color: rgba(255,255,255,.9); }
+  #info p { margin: 6px 0 0; font-size: 13px; opacity: .55; letter-spacing: .04em; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="info" class="ui"><h1>Silk</h1><p>Drag the silk to pull it · click empty space for a gust · drag elsewhere to orbit</p></div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const small = innerWidth < 700;
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x040406);
+scene.fog = new THREE.Fog(0x040406, 16, 34);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.22;
+
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(small ? 2 : 5.5, 4.0, small ? 18.5 : 13.5);
+
+// ---------- lights ----------
+const key = new THREE.SpotLight(0xffe2c4, 650, 40, Math.PI / 6, 0.85, 1.6);
+key.position.set(-7, 12, 9);
+key.target.position.set(0.5, 3, 0);
+key.castShadow = true;
+key.shadow.mapSize.set(small ? 1024 : 2048, small ? 1024 : 2048);
+key.shadow.bias = -0.0004;
+key.shadow.normalBias = 0.04;
+key.shadow.radius = 6;
+scene.add(key, key.target);
+const rim = new THREE.SpotLight(0x6fa8ff, 700, 40, Math.PI / 5, 0.9, 1.6);
+rim.position.set(6, 9, -9);
+rim.target.position.set(0, 3, 0);
+scene.add(rim, rim.target);
+const fill = new THREE.PointLight(0xff5fa8, 30, 20, 2);
+fill.position.set(6, 2, 6);
+scene.add(fill);
+
+// ---------- floor ----------
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(80, 80),
+  new THREE.MeshStandardMaterial({ color: 0x15151a, roughness: 0.8, metalness: 0.0 }));
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+// ---------- woven micro normal map ----------
+function weaveNormalMap() {
+  const S = 64, data = new Uint8Array(S * S * 4);
+  const h = (x, y) => { // plain weave: alternating over/under threads
+    x = ((x % S) + S) % S; y = ((y % S) + S) % S;
+    const cx = Math.floor(x / 8), cy = Math.floor(y / 8);
+    const fx = (x % 8) / 8, fy = (y % 8) / 8;
+    const warpUp = (cx + cy) % 2 === 0;
+    const warp = Math.sin(Math.PI * fx) * (warpUp ? 1 : 0.4) * (0.7 + 0.3 * Math.sin(Math.PI * fy));
+    const weft = Math.sin(Math.PI * fy) * (warpUp ? 0.4 : 1) * (0.7 + 0.3 * Math.sin(Math.PI * fx));
+    return Math.max(warp, weft);
+  };
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const dx = h(x + 1, y) - h(x - 1, y), dy = h(x, y + 1) - h(x, y - 1);
+    const n = new THREE.Vector3(-dx * 1.5, -dy * 1.5, 1).normalize();
+    const i = (y * S + x) * 4;
+    data[i] = (n.x * 0.5 + 0.5) * 255; data[i + 1] = (n.y * 0.5 + 0.5) * 255; data[i + 2] = (n.z * 0.5 + 0.5) * 255; data[i + 3] = 255;
+  }
+  const t = new THREE.DataTexture(data, S, S);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  t.needsUpdate = true;
+  return t;
+}
+const weave = weaveNormalMap();
+
+function silkMaterial(color, sheen, repeat) {
+  const nm = weave.clone(); nm.repeat.set(repeat, repeat); nm.needsUpdate = true;
+  return new THREE.MeshPhysicalMaterial({
+    color, roughness: 0.32, metalness: 0.0, side: THREE.DoubleSide,
+    sheen: 1.0, sheenColor: sheen, sheenRoughness: 0.35,
+    iridescence: 0.9, iridescenceIOR: 1.35, iridescenceThicknessRange: [250, 750],
+    clearcoat: 0.25, clearcoatRoughness: 0.4,
+    anisotropy: 0.7, anisotropyRotation: 0,
+    normalMap: nm, normalScale: new THREE.Vector2(0.12, 0.12),
+  });
+}
+
+// ---------- cloth simulation (Verlet + distance constraints) ----------
+function hash(n) { n = Math.sin(n) * 43758.5453; return n - Math.floor(n); }
+function noise3(x, y, z) {
+  const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+  let fx = x - ix, fy = y - iy, fz = z - iz;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+  const b = ix + iy * 57 + iz * 113;
+  const a00 = hash(b) + (hash(b + 1) - hash(b)) * fx;
+  const a10 = hash(b + 57) + (hash(b + 58) - hash(b + 57)) * fx;
+  const a01 = hash(b + 113) + (hash(b + 114) - hash(b + 113)) * fx;
+  const a11 = hash(b + 170) + (hash(b + 171) - hash(b + 170)) * fx;
+  return (a00 + (a10 - a00) * fy) * (1 - fz) + (a01 + (a11 - a01) * fy) * fz; // 0..1
+}
+
+class Cloth {
+  constructor(N, size, mat, place) {
+    this.N = N;
+    const geo = new THREE.PlaneGeometry(size, size, N - 1, N - 1);
+    this.pos = geo.attributes.position.array;
+    place(this.pos, N);
+    this.prev = new Float32Array(this.pos);
+    this.rest0 = new Float32Array(this.pos);
+    this.inv = new Float32Array(N * N).fill(1);
+    this.pinTarget = new Map();
+    const A = [], B = [], R = [], K = [];
+    const id = (x, y) => y * N + x;
+    const add = (a, b, k) => {
+      const p = this.pos;
+      A.push(a); B.push(b); K.push(k);
+      R.push(Math.hypot(p[a*3]-p[b*3], p[a*3+1]-p[b*3+1], p[a*3+2]-p[b*3+2]));
+    };
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      if (x < N - 1) add(id(x, y), id(x + 1, y), 1);
+      if (y < N - 1) add(id(x, y), id(x, y + 1), 1);
+      if (x < N - 1 && y < N - 1) { add(id(x, y), id(x + 1, y + 1), 0.6); add(id(x + 1, y), id(x, y + 1), 0.6); }
+      if (x < N - 2) add(id(x, y), id(x + 2, y), 0.25);
+      if (y < N - 2) add(id(x, y), id(x, y + 2), 0.25);
+    }
+    this.cA = Uint32Array.from(A); this.cB = Uint32Array.from(B);
+    this.cR = Float32Array.from(R); this.cK = Float32Array.from(K);
+    this.wind = new Float32Array(N * N * 3);
+    this.geo = geo;
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.castShadow = true; this.mesh.receiveShadow = true;
+    this.mesh.frustumCulled = false;
+    geo.computeVertexNormals();
+    scene.add(this.mesh);
+    this.sphere = null;
+  }
+  reset() { this.pos.set(this.rest0); this.prev.set(this.rest0); }
+  step(dt, gravity, windScale, grab) {
+    const p = this.pos, q = this.prev, n = this.geo.attributes.normal.array, w = this.wind, inv = this.inv;
+    const count = this.N * this.N, dt2 = dt * dt, damp = 0.992;
+    for (let i = 0; i < count; i++) {
+      if (inv[i] === 0) continue;
+      const i3 = i * 3;
+      const vx = (p[i3] - q[i3]) / dt, vy = (p[i3+1] - q[i3+1]) / dt, vz = (p[i3+2] - q[i3+2]) / dt;
+      // aerodynamic force along the surface normal from relative wind
+      const rx = w[i3] - vx, ry = w[i3+1] - vy, rz = w[i3+2] - vz;
+      const d = (n[i3] * rx + n[i3+1] * ry + n[i3+2] * rz) * windScale;
+      const ax = n[i3] * d, ay = n[i3+1] * d - gravity, az = n[i3+2] * d;
+      for (let k = 0; k < 3; k++) {
+        const cur = p[i3 + k];
+        p[i3 + k] = cur + (cur - q[i3 + k]) * damp + (k === 0 ? ax : k === 1 ? ay : az) * dt2;
+        q[i3 + k] = cur;
+      }
+    }
+    const A = this.cA, B = this.cB, R = this.cR, K = this.cK, nc = A.length;
+    const iters = small ? 8 : 10;
+    for (let it = 0; it < iters; it++) {
+      for (let c = 0; c < nc; c++) {
+        const a = A[c] * 3, b = B[c] * 3;
+        const dx = p[b] - p[a], dy = p[b+1] - p[a+1], dz = p[b+2] - p[a+2];
+        const len = Math.sqrt(dx*dx + dy*dy + dz*dz) || 1e-6;
+        const wa = inv[A[c]], wb = inv[B[c]], ws = wa + wb;
+        if (ws === 0) continue;
+        const s = K[c] * (len - R[c]) / (len * ws);
+        p[a] += dx * s * wa; p[a+1] += dy * s * wa; p[a+2] += dz * s * wa;
+        p[b] -= dx * s * wb; p[b+1] -= dy * s * wb; p[b+2] -= dz * s * wb;
+      }
+      for (const [i, t] of this.pinTarget) { p[i*3] = t.x; p[i*3+1] = t.y; p[i*3+2] = t.z; }
+      if (grab && grab.cloth === this) { const i3 = grab.i * 3; p[i3] = grab.t.x; p[i3+1] = grab.t.y; p[i3+2] = grab.t.z; }
+    }
+    // collisions: floor + optional invisible sphere
+    const S = this.sphere;
+    for (let i = 0; i < count; i++) {
+      const i3 = i * 3;
+      if (p[i3+1] < 0.03) { p[i3+1] = 0.03; q[i3] = p[i3] - (p[i3] - q[i3]) * 0.5; q[i3+2] = p[i3+2] - (p[i3+2] - q[i3+2]) * 0.5; }
+      if (S) {
+        const dx = p[i3] - S.c.x, dy = p[i3+1] - S.c.y, dz = p[i3+2] - S.c.z;
+        const l = Math.sqrt(dx*dx + dy*dy + dz*dz);
+        if (l < S.r) { const f = S.r / l; p[i3] = S.c.x + dx * f; p[i3+1] = S.c.y + dy * f; p[i3+2] = S.c.z + dz * f;
+          q[i3] = p[i3] - (p[i3] - q[i3]) * 0.1; q[i3+1] = p[i3+1] - (p[i3+1] - q[i3+1]) * 0.1; q[i3+2] = p[i3+2] - (p[i3+2] - q[i3+2]) * 0.1; }
+      }
+    }
+  }
+  sync() {
+    this.geo.attributes.position.needsUpdate = true;
+    this.geo.computeVertexNormals();
+    this.geo.computeBoundingSphere();
+  }
+}
+
+// main curtain: top row pinned at a few points spaced tighter than rest length -> soft swags
+const N = small ? 45 : 70, SIZE = 7.2, TOP = 8.0;
+const curtain = new Cloth(N, SIZE, silkMaterial(0x101c78, new THREE.Color(0xd0408f), 48), (p, n) => {
+  for (let i = 0; i < n * n; i++) { p[i*3+1] += TOP - SIZE / 2; p[i*3+2] = (i % n) * 0.002; }
+});
+const pins = [];
+const PINS = 7;
+for (let k = 0; k < PINS; k++) {
+  const ix = Math.round(k * (N - 1) / (PINS - 1));
+  pins.push({ i: ix, x0: (ix / (N - 1) - 0.5) * SIZE * 0.72, phase: k * 0.9 });
+  curtain.inv[ix] = 0;
+}
+
+// scarf dropped onto an invisible sphere, re-dropped periodically
+const SN = small ? 18 : 28, SS = 2.6;
+const sphere = { c: new THREE.Vector3(small ? 3.2 : 5.0, 1.15, 2.3), r: 1.0 };
+const scarf = new Cloth(SN, SS, silkMaterial(0x6a0820, new THREE.Color(0xffa040), 18), (p, n) => {
+  for (let i = 0; i < n * n; i++) {
+    const x = p[i*3], y = p[i*3+1];
+    // lay it flat, tilted, above the sphere
+    p[i*3] = sphere.c.x + x * 0.95 + y * 0.3;
+    p[i*3+1] = sphere.c.y + 2.6 + y * 0.35;
+    p[i*3+2] = sphere.c.z + y * 0.88 - x * 0.2;
+  }
+});
+scarf.sphere = sphere;
+
+// pre-roll so the very first frame is already draped
+function windAt(cloth, t, g) {
+  const p = cloth.pos, w = cloth.wind, count = cloth.N * cloth.N;
+  const gust = 0.55 + 0.75 * noise3(t * 0.35, 3.1, 0.0) + 0.35 * Math.sin(t * 0.9);
+  const base = 4.2 * gust + g.boost * 9;
+  const dx = 0.35 + g.dir.x * g.boost, dz = 1.0 + g.dir.z * g.boost;
+  for (let i = 0; i < count; i++) {
+    const i3 = i * 3, x = p[i3] * 0.35, y = p[i3+1] * 0.35, z = p[i3+2] * 0.35;
+    const tn = noise3(x + t * 0.6, y - t * 0.4, z + t * 0.2);
+    const sw = noise3(x * 1.7 - t * 0.9, y * 1.7 + 5.3, z * 1.7 + t * 0.5) - 0.5;
+    const s = base * (0.35 + 1.1 * tn);
+    w[i3] = dx * s + sw * 2.5;
+    w[i3+1] = sw * 1.6;
+    w[i3+2] = dz * s + (tn - 0.5) * 2.0;
+  }
+}
+const gust = { boost: 0, dir: new THREE.Vector3() };
+let simT = 0, scarfT = 0;
+const DT = 1 / 60;
+function simulate(grab) {
+  simT += DT; scarfT += DT;
+  for (const pn of pins) {
+    curtain.pinTarget.set(pn.i, { x: pn.x0 + Math.sin(simT * 0.6 + pn.phase) * 0.08, y: TOP + Math.sin(simT * 0.8 + pn.phase) * 0.05, z: 0 });
+  }
+  gust.boost *= 0.975;
+  windAt(curtain, simT, gust);
+  curtain.step(DT, 9.8, 1.3, grab);
+  if (scarfT > 13) { scarf.reset(); scarfT = 0; }
+  windAt(scarf, simT, { boost: gust.boost * 0.15, dir: gust.dir });
+  for (let i = 0; i < scarf.wind.length; i++) scarf.wind[i] *= 0.12;
+  scarf.step(DT, 9.8, 0.35, grab);
+}
+for (let i = 0; i < 150; i++) { simulate(null); if (i % 10 === 0) { curtain.sync(); } }
+scarfT = 0.3; scarf.reset();
+curtain.sync(); scarf.sync();
+
+// ---------- dust ----------
+const DUST = small ? 350 : 800;
+const dPos = new Float32Array(DUST * 3), dSeed = new Float32Array(DUST);
+for (let i = 0; i < DUST; i++) {
+  dPos[i*3] = (Math.random() - 0.5) * 22; dPos[i*3+1] = Math.random() * 11; dPos[i*3+2] = (Math.random() - 0.5) * 14;
+  dSeed[i] = Math.random();
+}
+const dGeo = new THREE.BufferGeometry();
+dGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
+dGeo.setAttribute('seed', new THREE.BufferAttribute(dSeed, 1));
+const dMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime: { value: 0 }, uScale: { value: innerHeight * Math.min(devicePixelRatio, 2) } },
+  vertexShader: `
+    attribute float seed; uniform float uTime; uniform float uScale; varying float vA;
+    void main() {
+      vec3 p = position;
+      p.x += sin(uTime * 0.13 + seed * 40.0) * 0.8 + uTime * 0.12;
+      p.y += sin(uTime * 0.21 + seed * 17.0) * 0.5;
+      p.z += cos(uTime * 0.17 + seed * 23.0) * 0.6;
+      p.x = mod(p.x + 11.0, 22.0) - 11.0;
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = (0.025 + 0.03 * seed) * uScale / -mv.z;
+      vA = (0.25 + 0.75 * fract(seed * 7.13)) * (0.6 + 0.4 * sin(uTime * 1.5 + seed * 60.0));
+    }`,
+  fragmentShader: `
+    varying float vA;
+    void main() {
+      float d = length(gl_PointCoord - 0.5);
+      float a = smoothstep(0.5, 0.0, d);
+      gl_FragColor = vec4(vec3(1.0, 0.9, 0.78) * a * vA * 0.35, 1.0);
+    }`,
+});
+scene.add(new THREE.Points(dGeo, dMat));
+
+// ---------- interaction (registered before OrbitControls so it can veto orbiting) ----------
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+const plane = new THREE.Plane(), hitV = new THREE.Vector3();
+let grab = null, down = null;
+const el = renderer.domElement;
+function setNdc(e) { ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); ray.setFromCamera(ndc, camera); }
+el.addEventListener('pointerdown', (e) => {
+  down = { x: e.clientX, y: e.clientY, id: e.pointerId };
+  setNdc(e);
+  const hit = ray.intersectObjects([curtain.mesh, scarf.mesh], false)[0];
+  if (!hit) return;
+  const cloth = hit.object === curtain.mesh ? curtain : scarf;
+  let best = hit.face.a, bd = Infinity;
+  for (const v of [hit.face.a, hit.face.b, hit.face.c]) {
+    const d = hitV.fromArray(cloth.pos, v * 3).distanceToSquared(hit.point);
+    if (d < bd) { bd = d; best = v; }
+  }
+  const t = new THREE.Vector3().fromArray(cloth.pos, best * 3);
+  plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()).negate(), t);
+  grab = { cloth, i: best, t };
+  if (cloth === scarf) scarfT = -60; // keep it while the user plays with it
+  controls.enabled = false;
+  el.setPointerCapture(e.pointerId);
+});
+el.addEventListener('pointermove', (e) => {
+  if (!grab) return;
+  setNdc(e);
+  if (ray.ray.intersectPlane(plane, hitV)) { grab.t.copy(hitV); grab.t.y = Math.max(grab.t.y, 0.05); }
+});
+function up(e) {
+  if (grab) { if (grab.cloth === scarf) scarfT = 6; grab = null; controls.enabled = true; down = null; return; }
+  if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 5) {
+    setNdc(e);
+    gust.dir.set(ray.ray.direction.x, 0, ray.ray.direction.z).normalize().multiplyScalar(1.5);
+    gust.boost = 1;
+  }
+  down = null;
+}
+el.addEventListener('pointerup', up);
+el.addEventListener('pointercancel', () => { grab = null; down = null; controls.enabled = true; });
+
+const controls = new OrbitControls(camera, el);
+controls.target.set(0.6, 3.6, 0.5);
+controls.enableDamping = true;
+controls.minDistance = 6; controls.maxDistance = 26;
+controls.maxPolarAngle = Math.PI * 0.49;
+controls.update();
+
+// ---------- post ----------
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.35, 0.6, 0.88);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+  bloom.resolution.set(innerWidth, innerHeight);
+  dMat.uniforms.uScale.value = innerHeight * Math.min(devicePixelRatio, 2);
+});
+
+const clock = new THREE.Clock();
+let acc = 0;
+renderer.setAnimationLoop(() => {
+  acc = Math.min(acc + clock.getDelta(), DT * 3);
+  while (acc >= DT) { simulate(grab); acc -= DT; }
+  curtain.sync(); scarf.sync();
+  dMat.uniforms.uTime.value = clock.elapsedTime;
+  controls.update();
+  composer.render();
+});
+</script>
+</body>
+</html>

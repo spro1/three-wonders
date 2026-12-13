@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Infinite Peaks — Three Wonders</title>
+<meta name="demo:title" content="Infinite Peaks">
+<meta name="demo:description" content="Endless procedural mountains at sunrise with fog and atmospheric scattering.">
+<meta name="demo:tags" content="Procedural terrain, Atmosphere">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; touch-action: none; }
+  canvas { display: block; }
+  .ui { position: fixed; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; pointer-events: none; }
+  .back { top: 18px; left: 22px; pointer-events: auto; color: rgba(255,255,255,.75); text-decoration: none; font-size: 14px; letter-spacing: .08em; }
+  .back:hover { color: #fff; }
+  .title { left: 22px; bottom: 22px; }
+  .title h1 { margin: 0; font-weight: 200; font-size: clamp(28px, 5vw, 56px); letter-spacing: .28em; text-transform: uppercase; color: rgba(255,255,255,.9); }
+  .title p { margin: 6px 0 0; font-size: 13px; letter-spacing: .06em; color: rgba(255,255,255,.55); }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Infinite Peaks</h1><p>Move the pointer to steer · hold to fly faster</p></div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const small = innerWidth < 700;
+const SC = 420, H = 260, OCT_M = 7;   // horizontal scale, height scale, march octaves (shared with JS)
+const WATER = -55;
+
+// ---- terrain in JS (same integer hash as GLSL so the camera follows the real surface) ----
+function hash(ix, iy) {
+  let n = (Math.imul(ix | 0, 1597334677) ^ Math.imul(iy | 0, 3812015801 | 0)) >>> 0;
+  n = Math.imul(n ^ (n >>> 16), 0x7feb352d) >>> 0;
+  n = (n ^ (n >>> 15)) >>> 0;
+  return n / 4294967295 * 2 - 1;
+}
+function noised(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const ux = fx*fx*fx*(fx*(fx*6-15)+10), uy = fy*fy*fy*(fy*(fy*6-15)+10);
+  const dux = 30*fx*fx*(fx*(fx-2)+1), duy = 30*fy*fy*(fy*(fy-2)+1);
+  const va = hash(ix, iy), vb = hash(ix+1, iy), vc = hash(ix, iy+1), vd = hash(ix+1, iy+1);
+  const k1 = vb-va, k2 = vc-va, k4 = va-vb-vc+vd;
+  return [va + k1*ux + k2*uy + k4*ux*uy, dux*(k1 + k4*uy), duy*(k2 + k4*ux)];
+}
+function terrainJS(wx, wz) {
+  let x = wx / SC, y = wz / SC, a = 0, b = 1, dx = 0, dy = 0;
+  for (let i = 0; i < OCT_M; i++) {
+    const n = noised(x, y); dx += n[1]; dy += n[2];
+    a += b * n[0] / (1 + dx*dx + dy*dy); b *= 0.5;
+    const nx = 0.8*x + 0.6*y, ny = -0.6*x + 0.8*y; x = nx*2; y = ny*2;
+  }
+  return H * a;
+}
+// self-check: deterministic and bounded
+console.assert(hash(3, -7) === hash(3, -7) && Math.abs(terrainJS(123, 456)) < 3 * H, 'terrain hash check');
+
+// ---- renderer ----
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+const pr = Math.min(devicePixelRatio, 2) * (small ? 0.5 : 0.62);
+renderer.setPixelRatio(pr);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.9;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const sunDir = new THREE.Vector3(-0.35, 0.085, 1).normalize();
+
+const uniforms = {
+  uRes: { value: new THREE.Vector2() },
+  uTime: { value: 0 },
+  uPos: { value: new THREE.Vector3() },
+  uFwd: { value: new THREE.Vector3(0, 0, 1) },
+  uRight: { value: new THREE.Vector3(1, 0, 0) },
+  uUp: { value: new THREE.Vector3(0, 1, 0) },
+  uSun: { value: sunDir },
+};
+
+const frag = /* glsl */`
+precision highp float;
+precision highp int;
+uniform vec2 uRes; uniform float uTime;
+uniform vec3 uPos, uFwd, uRight, uUp, uSun;
+#define SC ${SC.toFixed(1)}
+#define HH ${H.toFixed(1)}
+#define OCT_M ${OCT_M}
+#define OCT_H ${small ? 10 : 13}
+#define STEPS ${small ? 110 : 190}
+#define SHSTEPS ${small ? 18 : 30}
+#define WATER ${WATER.toFixed(1)}
+#define FAR 5200.0
+
+float hash(vec2 p){
+  uvec2 q = uvec2(ivec2(p));
+  uint n = (q.x*1597334677u) ^ (q.y*3812015801u);
+  n = (n ^ (n >> 16u)) * 0x7feb352du;
+  n = n ^ (n >> 15u);
+  return float(n) * (2.0/4294967295.0) - 1.0;
+}
+vec3 noised(vec2 x){
+  vec2 i = floor(x), f = x - i;
+  vec2 u = f*f*f*(f*(f*6.0-15.0)+10.0);
+  vec2 du = 30.0*f*f*(f*(f-2.0)+1.0);
+  float va = hash(i), vb = hash(i+vec2(1,0)), vc = hash(i+vec2(0,1)), vd = hash(i+vec2(1,1));
+  float k1 = vb-va, k2 = vc-va, k4 = va-vb-vc+vd;
+  return vec3(va + k1*u.x + k2*u.y + k4*u.x*u.y, du*(vec2(k1,k2) + k4*u.yx));
+}
+const mat2 m2 = mat2(0.8,-0.6,0.6,0.8);
+float terrain(vec2 w, int oct){
+  vec2 p = w / SC; float a = 0.0, b = 1.0; vec2 d = vec2(0);
+  for (int i = 0; i < 16; i++){
+    if (i >= oct) break;
+    vec3 n = noised(p); d += n.yz;
+    a += b*n.x/(1.0+dot(d,d)); b *= 0.5; p = m2*p*2.0;
+  }
+  return HH * a;
+}
+// cheap value noise for clouds/ripples
+float vnoise(vec2 x){ return noised(x).x; }
+float fbm4(vec2 p){ float a=0.0,b=0.5; for(int i=0;i<5;i++){ a+=b*vnoise(p); b*=0.5; p=m2*p*2.03; } return a; }
+
+vec3 skyCol(vec3 rd, bool withSun){
+  float sd = max(dot(rd, uSun), 0.0);
+  float y = max(rd.y, 0.0);
+  vec3 zen = vec3(0.03, 0.10, 0.34);
+  vec3 hor = vec3(0.90, 0.50, 0.30);
+  vec3 col = mix(hor, zen, pow(y, 0.22));
+  col = mix(col, vec3(0.02,0.07,0.26), smoothstep(0.1, 0.6, y));
+  col = mix(col, vec3(1.05,0.55,0.30), pow(1.0 - y, 14.0) * 0.5);   // warm horizon band
+  col += vec3(1.0,0.55,0.25) * pow(sd, 8.0) * 0.45;                  // broad glow
+  col += vec3(1.0,0.70,0.40) * pow(sd, 48.0) * 0.9;
+  // thin clouds on a plane
+  if (rd.y > 0.0){
+    float tc = (2600.0 - uPos.y) / max(rd.y, 0.02);
+    vec2 cp = (uPos.xz + rd.xz*tc) * 0.00045 + vec2(uTime*0.004, 0.0);
+    float c = fbm4(cp*vec2(1.0, 2.6));
+    c = smoothstep(0.02, 0.45, c) * smoothstep(0.0, 0.18, rd.y) * 0.75;
+    vec3 cc = mix(vec3(0.85,0.45,0.42), vec3(1.6,0.95,0.6), pow(sd, 3.0));
+    col = mix(col, cc * (0.6 + 0.6*pow(sd,8.0)), c);
+  }
+  if (withSun) col += vec3(28.0, 18.0, 9.0) * smoothstep(0.9993, 0.9997, sd);
+  return col;
+}
+
+float shadow(vec3 ro){
+  float res = 1.0, t = 4.0;
+  for (int i = 0; i < SHSTEPS; i++){
+    vec3 p = ro + uSun*t;
+    float h = p.y - terrain(p.xz, 5);
+    res = min(res, 10.0*h/t);
+    t += clamp(h, 8.0, 160.0);
+    if (res < 0.0 || p.y > 520.0) break;
+  }
+  return smoothstep(0.0, 1.0, res);
+}
+
+vec3 calcNormal(vec3 p, float t, int oct){
+  float e = 0.0018*t + 0.15;
+  float h = terrain(p.xz, oct);
+  return normalize(vec3(h - terrain(p.xz+vec2(e,0), oct), e, h - terrain(p.xz+vec2(0,e), oct)));
+}
+
+vec3 fogApply(vec3 col, float t, vec3 ro, vec3 rd){
+  float sd = max(dot(rd, uSun), 0.0);
+  vec3 haze = mix(vec3(0.34,0.38,0.52), vec3(1.0,0.56,0.32), pow(sd, 5.0));
+  col = mix(col, haze, 1.0 - exp(-t*0.0002));
+  // valley fog: density falls off exponentially above a base height (analytic integral)
+  float b = 0.03, base = WATER - 10.0;
+  float fy = ro.y - base;
+  float ry = abs(rd.y) < 1e-4 ? 1e-4 : rd.y;
+  float fogI = exp(-b*fy) * (1.0 - exp(-b*ry*t)) / (b*ry);
+  float f = 0.88 - 0.88*exp(-fogI * 0.0024);
+  vec3 vf = mix(vec3(0.52,0.52,0.62), vec3(1.05,0.64,0.40), pow(sd, 3.0)*0.8);
+  return mix(col, vf, clamp(f, 0.0, 1.0));
+}
+
+vec3 shade(vec3 p, vec3 rd, float t, bool cheap){
+  vec3 n = calcNormal(p, t, cheap ? 6 : OCT_H);
+  float slope = n.y;
+  float hn = p.y / HH;
+  float var = noised(p.xz*0.02).x;
+  // colour bands
+  vec3 rock = mix(vec3(0.16,0.12,0.10), vec3(0.30,0.26,0.22), smoothstep(-0.4, 0.6, var));
+  vec3 forest = mix(vec3(0.035,0.07,0.035), vec3(0.08,0.11,0.04), smoothstep(-0.5,0.5,var));
+  vec3 col = rock;
+  float fo = smoothstep(0.72, 0.86, slope) * (1.0 - smoothstep(0.05, 0.35, hn + 0.1*var));
+  col = mix(col, forest, fo);
+  col = mix(col, vec3(0.42,0.36,0.24), smoothstep(WATER+12.0, WATER+2.0, p.y));  // shore
+  float sn = smoothstep(0.32, 0.5, hn + 0.12*var) * smoothstep(0.45, 0.75, slope + 0.3*hn);
+  col = mix(col, vec3(0.92,0.94,1.0), sn);
+
+  float dif = max(dot(n, uSun), 0.0);
+  float sha = cheap ? 1.0 : shadow(p + n*1.5);
+  float amb = 0.5 + 0.5*n.y;
+  float bac = max(dot(n, normalize(vec3(-uSun.x, 0.0, -uSun.z))), 0.0);
+  float rim = pow(1.0 - max(dot(n, -rd), 0.0), 4.0) * pow(max(dot(rd, uSun), 0.0), 2.0);
+  vec3 lin = vec3(3.6, 2.2, 1.25) * dif * sha;
+  lin += vec3(0.20, 0.30, 0.50) * amb * 0.55;
+  lin += vec3(0.30, 0.20, 0.15) * bac * 0.4;
+  lin += vec3(2.4, 1.3, 0.6) * rim * (0.35 + 0.65*sha);
+  col *= lin;
+  col += vec3(1.0,0.8,0.6) * sn * pow(max(dot(reflect(rd,n), uSun),0.0), 24.0) * sha * 0.6;
+  return col;
+}
+
+float march(vec3 ro, vec3 rd, int steps, float tmax){
+  float t = 2.0;
+  for (int i = 0; i < 256; i++){
+    if (i >= steps) break;
+    vec3 p = ro + rd*t;
+    float h = p.y - terrain(p.xz, OCT_M);
+    if (abs(h) < 0.0012*t || t > tmax) break;
+    t += 0.42*h;
+  }
+  return t;
+}
+
+void main(){
+  vec2 uv = (2.0*gl_FragCoord.xy - uRes) / uRes.y;
+  vec3 ro = uPos;
+  vec3 rd = normalize(uFwd*1.55 + uRight*uv.x + uUp*uv.y);
+
+  float t = march(ro, rd, STEPS, FAR);
+  vec3 col;
+  float tw = rd.y < 0.0 ? (WATER - ro.y) / rd.y : 1e9;
+  if (tw < t && tw < FAR){
+    // lake: rippled mirror of sky + terrain
+    vec3 wp = ro + rd*tw;
+    vec2 q = wp.xz*0.06 + vec2(uTime*0.25, uTime*0.1);
+    vec2 g = noised(q).yz*0.7 + noised(q*2.3 - uTime*0.2).yz*0.35;
+    vec3 n = normalize(vec3(-g.x*0.02, 1.0, -g.y*0.02));
+    vec3 rr = reflect(rd, n);
+    float tr = march(wp + vec3(0,0.5,0), rr, small_STEPS, 2600.0);
+    vec3 refl = tr < 2600.0 ? fogApply(shade(wp + rr*tr, rr, tr, true), tr, wp, rr) : skyCol(rr, true);
+    float fre = 0.04 + 0.96*pow(1.0 - max(dot(n, -rd), 0.0), 5.0);
+    float depth = WATER - terrain(wp.xz, 5);
+    vec3 deep = mix(vec3(0.05,0.09,0.08), vec3(0.01,0.025,0.035), smoothstep(0.0, 25.0, depth));
+    col = mix(deep, refl, clamp(fre*1.1 + 0.25, 0.0, 1.0));
+    col = fogApply(col, tw, ro, rd);
+  } else if (t < FAR){
+    vec3 p = ro + rd*t;
+    col = fogApply(shade(p, rd, t, false), t, ro, rd);
+  } else {
+    col = skyCol(rd, true);
+    col = mix(col, fogApply(col, FAR, ro, rd), 0.35*(1.0 - smoothstep(0.0, 0.25, rd.y)));
+  }
+  // dither to kill banding in the fog
+  col += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898,78.233)))*43758.5453) - 0.5) / 255.0;
+  gl_FragColor = vec4(max(col, 0.0), 1.0);
+}
+`.replace('small_STEPS', small ? '40' : '64');
+
+const mat = new THREE.ShaderMaterial({ uniforms, vertexShader: `void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }`, fragmentShader: frag, depthTest: false, depthWrite: false });
+scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat));
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, cam));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.45, 0.6, 0.9);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setPixelRatio(pr);
+  composer.setSize(innerWidth, innerHeight);
+  renderer.getDrawingBufferSize(uniforms.uRes.value);
+}
+addEventListener('resize', resize);
+resize();
+
+// ---- flight ----
+const pointer = { x: 0, y: 0 };
+let fast = false;
+addEventListener('pointermove', e => { pointer.x = e.clientX / innerWidth * 2 - 1; pointer.y = e.clientY / innerHeight * 2 - 1; });
+addEventListener('pointerdown', e => { fast = true; pointer.x = e.clientX / innerWidth * 2 - 1; pointer.y = e.clientY / innerHeight * 2 - 1; });
+addEventListener('pointerup', () => fast = false);
+addEventListener('pointercancel', () => fast = false);
+addEventListener('pointerleave', () => { fast = false; pointer.x = pointer.y = 0; });
+
+const pos = new THREE.Vector3(0, 0, 0);
+let yaw = 0, yawRate = 0, pitch = -0.08, speed = 90, alt = 0, bank = 0;
+alt = Math.max(terrainJS(0, 0), WATER) + 70;
+pos.y = alt;
+const clock = new THREE.Clock();
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  speed += ((fast ? 320 : 95) - speed) * Math.min(1, dt * 1.5);
+  yawRate += (-pointer.x * 0.35 - yawRate) * Math.min(1, dt * 2);
+  yaw += yawRate * dt;
+  bank += (yawRate * 0.5 - bank) * Math.min(1, dt * 3);
+  const fx = Math.sin(yaw), fz = Math.cos(yaw);
+  pos.x += fx * speed * dt; pos.z += fz * speed * dt;
+  // follow the surface: highest point along the next stretch of flight path
+  let g = WATER;
+  for (const d of [0, 60, 140, 260, 400]) g = Math.max(g, terrainJS(pos.x + fx * d, pos.z + fz * d) - d * 0.06);
+  const target = g + 80 - pointer.y * 45;
+  alt += (target - alt) * Math.min(1, dt * (target > alt ? 1.6 : 0.6));
+  pos.y = Math.max(alt, terrainJS(pos.x, pos.z) + 15);
+  pitch += ((-0.07 - pointer.y * 0.12) - pitch) * Math.min(1, dt * 2);
+
+  const fwd = new THREE.Vector3(fx * Math.cos(pitch), Math.sin(pitch), fz * Math.cos(pitch));
+  const right0 = new THREE.Vector3(-fz, 0, fx);  // fwd x up
+  const up0 = new THREE.Vector3().crossVectors(right0, fwd).normalize();
+  // roll with the turn
+  const cb = Math.cos(bank), sb = Math.sin(bank);
+  uniforms.uRight.value.copy(right0).multiplyScalar(cb).addScaledVector(up0, sb);
+  uniforms.uUp.value.copy(up0).multiplyScalar(cb).addScaledVector(right0, -sb);
+  uniforms.uFwd.value.copy(fwd);
+  uniforms.uPos.value.copy(pos);
+  uniforms.uTime.value = t;
+  composer.render();
+  requestAnimationFrame(frame);
+}
+frame();
+</script>
+</body>
+</html>

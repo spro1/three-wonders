@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Strange Attractors — Three Wonders</title>
+<meta name="demo:title" content="Strange Attractors">
+<meta name="demo:description" content="Chaotic attractors traced by glowing particle trails.">
+<meta name="demo:tags" content="Chaos, GPU particles">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+  canvas{display:block;touch-action:none}
+  .ui{position:fixed;pointer-events:none;color:#fff}
+  #back{top:20px;left:24px;color:rgba(255,255,255,.7);text-decoration:none;font-size:14px;letter-spacing:.08em;pointer-events:auto}
+  #back:hover{color:#fff}
+  #title{left:24px;bottom:24px}
+  #title h1{margin:0;font-weight:200;font-size:clamp(22px,4vw,44px);letter-spacing:.35em;text-transform:uppercase;opacity:.9}
+  #title p{margin:8px 0 0;font-size:12px;letter-spacing:.06em;opacity:.55}
+  #name{right:24px;bottom:26px;font-size:13px;font-weight:300;letter-spacing:.3em;text-transform:uppercase;opacity:.8;transition:opacity .5s ease}
+</style>
+</head>
+<body>
+<a class="ui" id="back" href="../../">← Gallery</a>
+<div class="ui" id="title"><h1>Strange Attractors</h1><p>Click to morph into the next attractor · drag to orbit · move the pointer to bend the flow</p></div>
+<div class="ui" id="name"></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const small = innerWidth < 700;
+const N = small ? 1500 : 3000;   // particles
+const L = 40;                    // trail vertices per particle
+const SUB = 3;                   // RK4 substeps per frame
+const TRAIL_LEN = 1.7;           // desired trail length in view units
+
+// ---------- attractors (k = the parameter the pointer perturbs) ----------
+const A = [
+  { name: 'Lorenz', k0: 28, ka: 5, dt: 0.005, start: [1, 1, 20],
+    f(x, y, z, k, o) { o[0] = 10 * (y - x); o[1] = x * (k - z) - y; o[2] = x * y - 8 / 3 * z; },
+    pal: [0x1a2cff, 0x00a8ff, 0x58ffe0, 0xfff4b0] },
+  { name: 'Aizawa', k0: 0.95, ka: 0.14, dt: 0.01, start: [0.1, 0, 0],
+    f(x, y, z, k, o) { const r = x * x + y * y; o[0] = (z - 0.7) * x - 3.5 * y; o[1] = 3.5 * x + (z - 0.7) * y;
+      o[2] = 0.6 + k * z - z * z * z / 3 - r * (1 + 0.25 * z) + 0.1 * z * x * x * x; },
+    pal: [0x6a1bff, 0xff2a9a, 0xff8a2a, 0xffe38a] },
+  { name: 'Thomas', k0: 0.19, ka: 0.016, dt: 0.05, start: [0.1, 0, 0.2],
+    f(x, y, z, k, o) { o[0] = Math.sin(y) - k * x; o[1] = Math.sin(z) - k * y; o[2] = Math.sin(x) - k * z; },
+    pal: [0x087a62, 0x12d68c, 0xa0ff5c, 0xf6ffb0] },
+  { name: 'Halvorsen', k0: 1.89, ka: 0.22, dt: 0.005, start: [-1.48, -1.51, 2.04],
+    f(x, y, z, k, o) { o[0] = -k * x - 4 * y - 4 * z - y * y; o[1] = -k * y - 4 * z - 4 * x - z * z; o[2] = -k * z - 4 * x - 4 * y - x * x; },
+    pal: [0xd01e2a, 0xff5a1f, 0xffb02e, 0xfff0c4] },
+  { name: 'Dadras', k0: 9, ka: 1.2, dt: 0.005, start: [1, 1, 1],
+    f(x, y, z, k, o) { o[0] = y - 3 * x + 2.7 * y * z; o[1] = 1.7 * y - x * z + z; o[2] = 2 * x * y - k * z; },
+    pal: [0x3a2cff, 0xa83cff, 0xff4fd2, 0xffc2f2] },
+  { name: 'Chen', k0: 28, ka: 3, dt: 0.002, start: [-3, 2, 20],
+    f(x, y, z, k, o) { o[0] = 35 * (y - x); o[1] = (k - 35) * x - x * z + k * y; o[2] = x * y - 3 * z; },
+    pal: [0x00a0b0, 0x24e6c0, 0x5db4ff, 0xe6f8ff] },
+];
+A.forEach(a => a.pal = a.pal.map(h => new THREE.Color(h)));
+
+const k1 = new Float64Array(3), k2 = new Float64Array(3), k3 = new Float64Array(3), k4 = new Float64Array(3);
+const S = new Float64Array(3);
+// one RK4 step on S (raw coordinates)
+function rk4(a, k, h) {
+  const f = a.f, x = S[0], y = S[1], z = S[2];
+  f(x, y, z, k, k1);
+  f(x + h / 2 * k1[0], y + h / 2 * k1[1], z + h / 2 * k1[2], k, k2);
+  f(x + h / 2 * k2[0], y + h / 2 * k2[1], z + h / 2 * k2[2], k, k3);
+  f(x + h * k3[0], y + h * k3[1], z + h * k3[2], k, k4);
+  S[0] = x + h / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]);
+  S[1] = y + h / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+  S[2] = z + h / 6 * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2]);
+}
+
+// self-calibrate each attractor: centre, scale (fit to radius ~2.7), mean speed -> dt per substep
+for (const a of A) {
+  S.set(a.start);
+  const mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9], pts = [];
+  let sp = 0, cnt = 0;
+  for (let i = 0; i < 24000; i++) {
+    rk4(a, a.k0, a.dt);
+    if (i < 2000) continue;
+    for (let j = 0; j < 3; j++) { mn[j] = Math.min(mn[j], S[j]); mx[j] = Math.max(mx[j], S[j]); }
+    if (i % 4 === 0) { pts.push(S[0], S[1], S[2]); a.f(S[0], S[1], S[2], a.k0, k1); sp += Math.hypot(k1[0], k1[1], k1[2]); cnt++; }
+  }
+  a.c = [0, 1, 2].map(j => (mn[j] + mx[j]) / 2);
+  const d = []; for (let i = 0; i < pts.length; i += 3) d.push(Math.hypot(pts[i] - a.c[0], pts[i + 1] - a.c[1], pts[i + 2] - a.c[2]));
+  d.sort((p, q) => p - q);
+  a.s = 2.7 / d[Math.floor(d.length * 0.98)];
+  a.vm = sp / cnt * a.s;                                   // mean speed in view units / time
+  a.h = Math.min(TRAIL_LEN / L / a.vm / SUB, a.dt * 2.5);  // substep dt
+}
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 200);
+camera.position.set(4.9, 2.8, 5.8);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true; controls.dampingFactor = 0.06;
+controls.autoRotate = true; controls.autoRotateSpeed = 0.7;
+controls.enablePan = false; controls.minDistance = 3; controls.maxDistance = 20;
+
+// star dust
+{
+  const n = small ? 700 : 1600, p = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const r = 18 + Math.random() * 30, u = Math.random() * 2 - 1, t = Math.random() * 6.2832, w = Math.sqrt(1 - u * u);
+    p.set([r * w * Math.cos(t), r * u, r * w * Math.sin(t)], i * 3);
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x8899cc, size: 0.07, sizeAttenuation: true, transparent: true, opacity: 0.45, depthWrite: false, blending: THREE.AdditiveBlending })));
+}
+
+// soft glow sprite at the centre
+const glowMat = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d'), g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.35, 'rgba(255,255,255,.25)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  return new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), color: 0x2244ff, transparent: true, opacity: 0.07, depthWrite: false, blending: THREE.AdditiveBlending });
+})();
+const glow = new THREE.Sprite(glowMat); glow.scale.set(7, 7, 1); scene.add(glow);
+
+// ---------- particles + trails ----------
+const px = new Float64Array(N), py = new Float64Array(N), pz = new Float64Array(N); // view space
+const pos = new Float32Array(N * L * 3), col = new Float32Array(N * L * 3), tt = new Float32Array(N * L);
+for (let i = 0; i < N; i++) for (let j = 0; j < L; j++) tt[i * L + j] = j / (L - 1);
+const idx = new Uint32Array(N * (L - 1) * 2);
+for (let i = 0, q = 0; i < N; i++) for (let j = 0; j < L - 1; j++) { idx[q++] = i * L + j; idx[q++] = i * L + j + 1; }
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+geo.setAttribute('color', new THREE.BufferAttribute(col, 3).setUsage(THREE.DynamicDrawUsage));
+geo.setAttribute('aT', new THREE.BufferAttribute(tt, 1));
+geo.setIndex(new THREE.BufferAttribute(idx, 1));
+const lines = new THREE.LineSegments(geo, new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uI: { value: 0.26 } },
+  vertexShader: 'attribute float aT; varying vec3 vC; uniform float uI; void main(){ float f = 1.0 - aT; vC = color * (f * f) * uI; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: 'varying vec3 vC; void main(){ gl_FragColor = vec4(vC, 1.0); }',
+  vertexColors: true,
+}));
+lines.frustumCulled = false; scene.add(lines);
+
+let cur = 0, par = A[0].k0;
+const tmp = new THREE.Color();
+function colorAt(a, ratio, o) {   // ratio: speed / mean speed
+  const t = Math.min(Math.max(ratio / 2.4, 0), 1) * (a.pal.length - 1), i = Math.min(Math.floor(t), a.pal.length - 2);
+  tmp.copy(a.pal[i]).lerp(a.pal[i + 1], t - i); o[0] = tmp.r; o[1] = tmp.g; o[2] = tmp.b;
+}
+const rgb = [0, 0, 0];
+
+// advance particle i by `steps` substeps of the given attractor; returns speed ratio
+function advance(i, a, k, steps, h) {
+  S[0] = px[i] / a.s + a.c[0]; S[1] = py[i] / a.s + a.c[1]; S[2] = pz[i] / a.s + a.c[2];
+  for (let n = 0; n < steps; n++) rk4(a, k, h);
+  px[i] = (S[0] - a.c[0]) * a.s; py[i] = (S[1] - a.c[1]) * a.s; pz[i] = (S[2] - a.c[2]) * a.s;
+  a.f(S[0], S[1], S[2], k, k1);
+  return Math.hypot(k1[0], k1[1], k1[2]) * a.s / a.vm;
+}
+function push(i, a, ratio) {   // shift trail by one vertex, write new head
+  const b = i * L * 3;
+  pos.copyWithin(b + 3, b, b + (L - 1) * 3); col.copyWithin(b + 3, b, b + (L - 1) * 3);
+  pos[b] = px[i]; pos[b + 1] = py[i]; pos[b + 2] = pz[i];
+  colorAt(a, ratio, rgb); col[b] = rgb[0]; col[b + 1] = rgb[1]; col[b + 2] = rgb[2];
+}
+function fillTrail(i) { // collapse trail to the current position (used on reseed)
+  const b = i * L * 3;
+  for (let j = 0; j < L; j++) { pos[b + j * 3] = px[i]; pos[b + j * 3 + 1] = py[i]; pos[b + j * 3 + 2] = pz[i]; }
+}
+
+// seed: random warm-up so particles are spread over the fully formed attractor, then record a real trail
+{
+  const a = A[0];
+  for (let i = 0; i < N; i++) {
+    S.set(a.start); S[0] += Math.random() - 0.5; S[1] += Math.random() - 0.5; S[2] += Math.random() - 0.5;
+    const n = 300 + Math.floor(Math.random() * 1500);
+    for (let m = 0; m < n; m++) rk4(a, a.k0, a.dt);
+    px[i] = (S[0] - a.c[0]) * a.s; py[i] = (S[1] - a.c[1]) * a.s; pz[i] = (S[2] - a.c[2]) * a.s;
+    fillTrail(i);
+    for (let f = 0; f < L; f++) push(i, a, advance(i, a, a.k0, SUB, a.h));
+  }
+  geo.attributes.position.needsUpdate = geo.attributes.color.needsUpdate = true;
+}
+
+// ---------- post ----------
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.32, 0.4, 0.55);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.zoom = Math.min(1, camera.aspect * 1.15); camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+// ---------- interaction ----------
+const nameEl = document.getElementById('name');
+nameEl.textContent = A[0].name;
+let nameTimer = 0, lastSwitch = performance.now();
+function next() {
+  cur = (cur + 1) % A.length; lastSwitch = performance.now();
+  nameEl.style.opacity = 0; clearTimeout(nameTimer);
+  nameTimer = setTimeout(() => { nameEl.textContent = A[cur].name; nameEl.style.opacity = 0.8; }, 500);
+}
+const ptr = { x: 0, y: 0, sx: 0, sy: 0 };
+let down = null;
+const el = renderer.domElement;
+el.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+el.addEventListener('pointerup', e => { if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 5) next(); down = null; });
+addEventListener('pointermove', e => { ptr.x = e.clientX / innerWidth * 2 - 1; ptr.y = -(e.clientY / innerHeight * 2 - 1); });
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+const target = new THREE.Color(), glowCol = new THREE.Color(0x2244ff);
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  if (performance.now() - lastSwitch > 12000) next();
+  ptr.sx += (ptr.x - ptr.sx) * 0.05; ptr.sy += (ptr.y - ptr.sy) * 0.05;
+  const a = A[cur];
+  const k = a.k0 + a.ka * (ptr.sx * 0.8 + ptr.sy * 0.4 + 0.25 * Math.sin(t * 0.35));
+  for (let i = 0; i < N; i++) {
+    const ratio = advance(i, a, k, SUB, a.h);
+    if (!(Math.abs(px[i]) < 30 && Math.abs(py[i]) < 30 && Math.abs(pz[i]) < 30)) { // diverged / NaN -> respawn on a neighbour
+      const j = (Math.random() * N) | 0;
+      px[i] = isFinite(px[j]) ? px[j] : 0.1; py[i] = isFinite(py[j]) ? py[j] : 0.1; pz[i] = isFinite(pz[j]) ? pz[j] : 0.1;
+      if (Math.abs(px[i]) > 30) px[i] = 0.1;
+      fillTrail(i);
+    }
+    push(i, a, ratio);
+  }
+  geo.attributes.position.needsUpdate = geo.attributes.color.needsUpdate = true;
+  target.copy(a.pal[1]); glowCol.lerp(target, 0.03); glowMat.color.copy(glowCol);
+  controls.update();
+  composer.render();
+});
+</script>
+</body>
+</html>
