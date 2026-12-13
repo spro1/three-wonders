@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nebula Drift — Three Wonders</title>
+<meta name="demo:title" content="Nebula Drift">
+<meta name="demo:description" content="A volumetric nebula raymarched in a single GLSL shader, with no library at all.">
+<meta name="demo:tags" content="Raymarching, Volumetrics">
+<meta name="demo:engine" content="webgl2">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+  #msg { inset: 0; display: none; align-items: center; justify-content: center; font-size: 15px; letter-spacing: .12em; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Nebula Drift</h1><p>Drag to look · scroll or pinch for density · click for a supernova</p></div>
+<div class="ui" id="msg">This demo needs WebGL2</div>
+<script>
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, depth: false, powerPreference: 'high-performance' });
+if (!gl) { document.getElementById('msg').style.display = 'flex'; throw new Error('no webgl2'); }
+const small = innerWidth < 700;
+const hdr = !!gl.getExtension('EXT_color_buffer_float');
+
+// ---------- tileable 3D noise texture: 4 independent channels, blurred random (cheap smooth value noise) ----------
+const N = 80;
+function makeNoise() {
+  let s = 1337; const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const V = N * N * N * 4;
+  let a = new Float32Array(V), b = new Float32Array(V);
+  for (let i = 0; i < V; i++) a[i] = rnd();
+  const blur = (src, dst, axis, r) => {
+    const st = [4, 4 * N, 4 * N * N][axis], inv = 1 / (2 * r + 1);
+    for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const c = [x, y, z][axis], base = ((z * N + y) * N + x) * 4 - c * st;
+      for (let ch = 0; ch < 4; ch++) {
+        let sum = 0;
+        for (let k = -r; k <= r; k++) sum += src[base + ((c + k + N) % N) * st + ch];
+        dst[base + c * st + ch] = sum * inv;
+      }
+    }
+  };
+  for (const r of [2, 1]) for (let ax = 0; ax < 3; ax++) { blur(a, b, ax, r); [a, b] = [b, a]; }
+  const out = new Uint8Array(V);
+  for (let ch = 0; ch < 4; ch++) {
+    let m = 0, q = 0, n = V / 4;
+    for (let i = ch; i < V; i += 4) { m += a[i]; q += a[i] * a[i]; }
+    m /= n; const sd = Math.sqrt(q / n - m * m);
+    for (let i = ch; i < V; i += 4) out[i] = Math.max(0, Math.min(255, (0.5 + (a[i] - m) / sd * 0.15) * 255));
+  }
+  return out;
+}
+const noiseTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_3D, noiseTex);
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, N, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, makeNoise());
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+for (const w of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, w, gl.REPEAT);
+
+// ---------- shaders ----------
+const VS = `#version 300 es
+void main(){ vec2 p = vec2((gl_VertexID<<1)&2, gl_VertexID&2); gl_Position = vec4(p*2.-1., 0., 1.); }`;
+
+const COMMON = `#version 300 es
+precision highp float; precision highp sampler3D;
+uniform vec3 uCam; uniform mat3 uRot; uniform float uFov; uniform vec2 uRes; uniform float uTime;
+uniform sampler3D uNoise; uniform float uDens;
+uniform vec4 uStar[4]; uniform vec3 uStarCol[4];
+uniform vec4 uNova; // xyz position, w age in seconds (<0 = none)
+out vec4 o;
+vec4 nz(vec3 p){ return texture(uNoise, p); }
+const mat3 RM = mat3(0.00,0.80,0.60,-0.80,0.36,-0.48,-0.60,-0.48,0.64);
+vec4 fbm(vec3 p){ vec4 s=vec4(0); float a=.5; for(int i=0;i<6;i++){ s+=a*nz(p); p=RM*p*2.03; a*=.5; } return (s/.984-.5)/.09; } // z-scores
+vec3 novaR(){ float a=max(uNova.w,0.); return vec3(a*.5, .15+a*.025, exp(-a/14.)); } // radius, shell width, fade
+// gas: emitting hydrogen/oxygen; dust: absorbing lanes; hue: colour mix
+void field(vec3 p, out float gas, out float dust, out float hue){
+  float env = smoothstep(10., 3., length(p*vec3(1.,1.7,1.)));
+  gas=0.; dust=0.; hue=.5;
+  if(env<=0.) return;
+  vec3 q = p*.085 + vec3(0., 0., uTime*.002);
+  vec4 w = nz(q*.45) + .5*nz(q*1.3+.37);
+  q += (w.xyz/1.5-.5)*.28;
+  if(uNova.w>=0.){ vec3 d=p-uNova.xyz; float l=length(d); vec3 nr=novaR(); q -= d/(l+1e-3)*.02*exp(-pow((l-nr.x)/(nr.y*2.),2.))*nr.z; }
+  vec4 f = fbm(q);
+  float rid = pow(max(1.-abs(f.a)*.5, 0.), 9.);        // crisp sheets / filaments
+  float body = smoothstep(-.2, 1.8, f.r);
+  dust = smoothstep(.75, 1.05, f.g + .25*f.r) * env;   // sharp-edged dark lanes / pillars
+  float edge = smoothstep(.35, .75, f.g + .25*f.r) * (1.-dust/max(env,1e-3)); // ionization fronts on dust edges
+  gas = (body*body*(.1 + 2.2*rid) + edge*1.6*body) * env;
+  hue = clamp(f.b*.3+.5, 0., 1.);
+  for(int k=0;k<4;k++){ vec3 d=p-uStar[k].xyz; float b=uStar[k].w*.12; float c=smoothstep(b*.4, b*1.5, length(d)); gas*=.5+.5*c; float cd=smoothstep(b*1.2, b*3.5, length(d)); dust*=cd*cd; gas*=1.+1.5*exp(-pow(length(d)/b-1.4,2.)*3.); } // wind-blown bubbles with bright rims
+  if(uNova.w>=0.){ float l=length(p-uNova.xyz); float r=novaR().x; float cav=smoothstep(r*.85, r*.35, l)*novaR().z; gas*=1.-.85*cav; dust*=1.-cav; }
+}
+float sigma(float gas, float dust){ return (gas*.35 + dust*4.)*uDens; }
+vec3 rayDir(vec2 fc){ vec2 uv=(fc*2.-uRes)/uRes.y; return normalize(uRot*vec3(uv*uFov, 1.)); }
+`;
+
+const VOL = COMMON + `
+uniform float uSteps; uniform float uFrame; uniform float uOutScale; uniform sampler2D uPrev; uniform float uHist;
+void main(){
+  vec3 ro=uCam, rd=rayDir(gl_FragCoord.xy);
+  vec3 hp=fract(vec3(gl_FragCoord.xy, uFrame)*vec3(.1031,.1030,.0973)); hp+=dot(hp,hp.yxz+33.33);
+  float ign = fract(fract((hp.x+hp.y)*hp.z) + uFrame*.61803398);
+  vec3 col=vec3(0); float T=1.;
+  float t=.1+ign*.12;
+  vec3 Ha=vec3(1.,.10,.16), Mg=vec3(.85,.12,.55), Sii=vec3(.7,.05,.03), Oiii=vec3(.05,.75,.72), Refl=vec3(.35,.55,1.), Gold=vec3(1.,.62,.22);
+  for(int i=0;i<96;i++){
+    if(float(i)>=uSteps || T<.01) break;
+    float dt=(.1+.034*t)*(64./uSteps);
+    vec3 p=ro+rd*t;
+    float gas,dust,hue; field(p,gas,dust,hue);
+    float sg=sigma(gas,dust);
+    if(sg>.002){
+      vec3 L=vec3(0); float ox=0., gold=0.;
+      for(int k=0;k<4;k++){
+        vec3 d=uStar[k].xyz-p; float d2=dot(d,d);
+        float fall=uStar[k].w/(1.+d2*1.4);
+        // light occlusion toward the star: dust density sampled between the gas and the star
+        float sh=smoothstep(.5,.66,nz((p+d*.5)*.085).g);
+        fall*=exp(-sh*sqrt(d2)*.7*uDens);
+        L+=uStarCol[k]*fall; ox+=uStar[k].w*.16*exp(-d2*.12)*(1.-sh); gold+=uStar[k].w*.14*exp(-d2*.45);
+      }
+      if(uNova.w>=0.){
+        vec3 nr=novaR(); vec3 d=uNova.xyz-p; float l=length(d);
+        L+=vec3(.9,.95,1.)*10.*exp(-uNova.w*.7)/(1.+l*l*1.1);
+        float sh=exp(-pow((l-nr.x)/nr.y,2.))*nr.z;
+        vec3 sc=mix(mix(vec3(.15,.8,1.), vec3(1.,.2,.55), smoothstep(1.,7.,uNova.w)), vec3(1.,.3,.06), smoothstep(7.,16.,uNova.w));
+        col+=T*sh*(gas*1.6+.02)*sc*dt;
+      }
+      float lum=dot(L,vec3(.3,.5,.2));
+      vec3 base=mix(mix(Ha,Mg,smoothstep(.35,.75,hue)), Sii, smoothstep(.5,.2,hue)*.6);
+      base=mix(base, Oiii, clamp(ox,0.,1.)*.9);
+      base=mix(base, Gold, clamp(gold,0.,1.));
+      vec3 em = gas*base*(.05+.75*lum/(1.+lum*.2)) + dust*Refl*lum*.05;
+      col+=T*em*dt*uDens;
+      T*=exp(-sg*dt);
+    }
+    t+=dt*(sg>.002?1.:1.7);
+  }
+  o=mix(vec4(col/uOutScale, T), texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0), uHist); // temporal smoothing of the step dither
+}`;
+
+// per-star visibility along the view ray (camera -> star), feeds the diffraction spike brightness
+const VIS = COMMON + `
+void main(){
+  int k=int(gl_FragCoord.x);
+  vec3 d=uStar[k].xyz-uCam; float len=length(d); float tau=0.;
+  for(int i=0;i<32;i++){ vec3 p=uCam+d*((float(i)+.5)/32.); float g,du,h; field(p,g,du,h); tau+=sigma(g,du)*len/32.; }
+  o=vec4(exp(-tau),0.,0.,1.);
+}`;
+
+const COMP = COMMON + `
+uniform sampler2D uNeb; uniform sampler2D uVis; uniform float uNebScale; uniform float uPx;
+float h13(vec3 p){ p=fract(p*.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+vec3 h33(vec3 p){ p=fract(p*vec3(.1031,.1030,.0973)); p+=dot(p,p.yxz+33.33); return fract((p.xxy+p.yxx)*p.zyx); }
+vec3 temp(float t){ return t<.5 ? mix(vec3(1.,.5,.25), vec3(1.,.93,.85), t*2.) : mix(vec3(1.,.93,.85), vec3(.6,.75,1.), t*2.-1.); }
+vec3 layer(vec3 d, float sc, float th, float gain){
+  vec3 p=d*sc, c=floor(p), f=fract(p)-.5;
+  float b=h13(c); if(b<th) return vec3(0);
+  vec3 r=h33(c);
+  float ang=length(f-(r-.5)*.6)/sc;
+  float px=ang/uPx;
+  float I=pow((b-th)/(1.-th),3.)*gain*(.85+.15*sin(uTime*(1.+r.x*3.)+r.y*40.));
+  return temp(r.z)*I*exp(-px*px*.9);
+}
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.); }
+void main(){
+  vec2 fc=gl_FragCoord.xy, uv01=fc/uRes;
+  vec2 tx=1./vec2(textureSize(uNeb,0));
+  vec4 neb=.4*texture(uNeb, uv01)+.15*(texture(uNeb, uv01+tx*vec2(.5,.5))+texture(uNeb, uv01+tx*vec2(-.5,.5))+texture(uNeb, uv01+tx*vec2(.5,-.5))+texture(uNeb, uv01-tx*.5)); neb.rgb*=uNebScale;
+  vec3 rd=rayDir(fc);
+  // background: faint galactic band with a denser star population
+  vec3 bn=normalize(vec3(.3,1.,.2)); float band=exp(-pow(dot(rd,bn)*3.5,2.));
+  vec3 bg=layer(rd,90.,.985,7.)+layer(rd,210.,.97-band*.03,2.5)+layer(rd,420.,.93-band*.08,1.1)+layer(rd.zxy,700.,.9-band*.1,.5);
+  bg+=vec3(.25,.18,.3)*band*.012*(.6+.4*nz(rd*.8).r);
+  vec3 col=neb.rgb+bg*neb.a;
+  // embedded stars: core, halo and diffraction spikes, dimmed by the gas in front of them
+  float aspect=uRes.x/uRes.y;
+  for(int k=0;k<4;k++){
+    vec3 v=transpose(uRot)*(uStar[k].xyz-uCam); if(v.z<.2) continue;
+    vec2 sp=v.xy/(v.z*uFov); vec2 uv=(fc*2.-uRes)/uRes.y;
+    vec2 dp=(uv-sp)*uRes.y*.5; // pixels
+    float vis=texture(uVis, vec2((float(k)+.5)/4.,.5)).r;
+    float I=uStar[k].w*mix(.3,1.,vis)/(1.+v.z*v.z*.02);
+    float r=length(dp), s=uRes.y/720.;
+    float core=exp(-r*r/(5.*s*s))*I*2.5;
+    float halo=I*.1/(1.+r*r/(s*s*90.)) + I*.015*exp(-r/(s*60.));
+    float Ls=65.*s*sqrt(I);
+    float spk=exp(-abs(dp.y)/(.7*s))*exp(-abs(dp.x)/Ls) + exp(-abs(dp.x)/(.7*s))*exp(-abs(dp.y)/Ls);
+    vec2 dq=mat2(.7071,.7071,-.7071,.7071)*dp;
+    spk+=.3*(exp(-abs(dq.y)/(.6*s))*exp(-abs(dq.x)/(Ls*.45)) + exp(-abs(dq.x)/(.6*s))*exp(-abs(dq.y)/(Ls*.45)));
+    col+=uStarCol[k]*(core+halo+spk*I*.35);
+  }
+  if(uNova.w>=0.){ // brief blinding flash at the supernova
+    vec3 v=transpose(uRot)*(uNova.xyz-uCam);
+    if(v.z>.2){ vec2 dp=((fc*2.-uRes)/uRes.y - v.xy/(v.z*uFov))*uRes.y*.5; float s=uRes.y/720.; float I=40.*exp(-uNova.w*1.3);
+      float r=length(dp); col+=vec3(.85,.95,1.)*I*(exp(-r*r/(9.*s*s)) + .05/(1.+r*r/(s*s*400.)) + .25*(exp(-abs(dp.y)/s)*exp(-abs(dp.x)/(160.*s))+exp(-abs(dp.x)/s)*exp(-abs(dp.y)/(160.*s)))); }
+  }
+  col=max(mix(vec3(dot(col,vec3(.3,.5,.2))), col, 1.25),0.);
+  col=aces(col*1.5);
+  vec2 q=uv01-.5; col*=1.-dot(q,q)*.9;
+  col=pow(col, vec3(1./2.2));
+  col+=(h13(vec3(fc, fract(uTime)*317.))-.5)*(.012+col*.05);
+  o=vec4(col,1.);
+}`;
+
+function prog(fs) {
+  const p = gl.createProgram();
+  for (const [t, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name.replace('[0]', ''); u[name] = gl.getUniformLocation(p, name); }
+  return { p, u };
+}
+const P = { vol: prog(VOL), vis: prog(VIS), comp: prog(COMP) };
+gl.bindVertexArray(gl.createVertexArray());
+
+function target(w, h, float) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, float ? gl.RGBA16F : gl.RGBA8, w, h, 0, gl.RGBA, float ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  return { t, f, w, h };
+}
+const visT = target(4, 1, false);
+let neb = null, prev = null, fresh = true, scale = small ? 0.42 : 0.62;
+const NEB_SCALE = hdr ? 1 : 4; // RGBA8 fallback stores colour /4 to keep some headroom
+
+const dpr = Math.min(devicePixelRatio || 1, 1.5);
+function resize() {
+  cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr);
+  const w = Math.max(64, Math.round(cv.width * scale)), h = Math.max(36, Math.round(cv.height * scale));
+  if (neb && neb.w === w && neb.h === h) return;
+  if (neb) for (const n of [neb, prev]) { gl.deleteTexture(n.t); gl.deleteFramebuffer(n.f); }
+  neb = target(w, h, hdr); prev = target(w, h, hdr); fresh = true;
+}
+addEventListener('resize', resize); resize();
+
+// ---------- scene ----------
+const stars = [
+  [0.0, 0.0, 0.0, 8.0, 0.75, 0.85, 1.00],
+  [1.5, 0.55, 0.7, 3.2, 1.00, 0.80, 0.58],
+  [-1.3, -0.45, 1.0, 3.0, 0.80, 0.90, 1.00],
+  [0.5, 1.2, -1.4, 2.4, 1.00, 0.93, 0.82],
+];
+const starPos = new Float32Array(16), starCol = new Float32Array(12);
+stars.forEach((s, i) => { starPos.set(s.slice(0, 4), i * 4); starCol.set(s.slice(4), i * 3); });
+
+let yaw = 0, pitch = 0, vYaw = 0, vPitch = 0, dens = 1, nova = [0, 0, 0, -1], novaT0 = 0;
+const ptrs = new Map(); let downAt = null, pinch0 = 0, dens0 = 1;
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptrs.size === 1) downAt = [e.clientX, e.clientY, 0];
+  if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a[0] - b[0], a[1] - b[1]); dens0 = dens; downAt = null; }
+});
+cv.addEventListener('pointermove', e => {
+  const pr = ptrs.get(e.pointerId); if (!pr) return;
+  const dx = e.clientX - pr[0], dy = e.clientY - pr[1]; ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; dens = Math.min(3, Math.max(0.3, dens0 * pinch0 / Math.max(10, Math.hypot(a[0] - b[0], a[1] - b[1])))); return; }
+  if (downAt) downAt[2] = Math.max(downAt[2], Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]));
+  vYaw = -dx * 0.0035; vPitch = -dy * 0.0035; yaw += vYaw; pitch += vPitch;
+});
+const up = e => {
+  if (!ptrs.delete(e.pointerId)) return;
+  if (downAt && downAt[2] < 5 && ptrs.size === 0) triggerNova(e.clientX, e.clientY);
+  if (ptrs.size === 0) downAt = null;
+};
+cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+cv.addEventListener('wheel', e => { e.preventDefault(); dens = Math.min(3, Math.max(0.3, dens * Math.exp(-e.deltaY * 0.0012))); }, { passive: false });
+
+let cam = [0, 0, 0], rot = new Float32Array(9);
+const FOV = 0.62;
+function triggerNova(x, y) {
+  const u = (x * dpr * 2 - cv.width) / cv.height, v = -(y * dpr * 2 - cv.height) / cv.height;
+  const d = [u * FOV, v * FOV, 1], l = Math.hypot(...d);
+  const w = [0, 1, 2].map(i => (rot[i] * d[0] + rot[3 + i] * d[1] + rot[6 + i] * d[2]) / l);
+  nova = [cam[0] + w[0] * 4.5, cam[1] + w[1] * 4.5, cam[2] + w[2] * 4.5, 0]; novaT0 = performance.now();
+}
+function updateCamera(t) {
+  const a = t * 0.022 + 0.6;
+  cam = [Math.cos(a) * 6.2, Math.sin(a * 0.7) * 0.8, Math.sin(a) * 6.2];
+  const tan = [-Math.sin(a), 0.1 * Math.cos(a * 0.7), Math.cos(a)], inw = [-Math.cos(a), 0, -Math.sin(a)];
+  let f = tan.map((x, i) => x * 0.06 + inw[i] - cam[1] * (i === 1) * 0.12);
+  const nrm = v => { const l = Math.hypot(...v); return v.map(x => x / l); };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  f = nrm(f);
+  let r = nrm(cross([0, 1, 0], f)), u = cross(f, r);
+  // user yaw around up, then pitch around right
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const f1 = f.map((x, i) => x * cy + r[i] * sy), r1 = r.map((x, i) => x * cy - f[i] * sy);
+  const f2 = f1.map((x, i) => x * cp + u[i] * sp), u2 = u.map((x, i) => x * cp - f1[i] * sp);
+  rot.set([...r1, ...u2, ...f2]); // columns: right, up, forward
+}
+
+function setCommon(pr, w, h, t) {
+  const u = pr.u; gl.useProgram(pr.p);
+  gl.uniform3fv(u.uCam, cam); gl.uniformMatrix3fv(u.uRot, false, rot); gl.uniform1f(u.uFov, FOV);
+  gl.uniform2f(u.uRes, w, h); gl.uniform1f(u.uTime, t); gl.uniform1f(u.uDens, dens);
+  gl.uniform4fv(u.uStar, starPos); gl.uniform3fv(u.uStarCol, starCol); gl.uniform4fv(u.uNova, nova);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, noiseTex); gl.uniform1i(u.uNoise, 0);
+}
+
+let frame = 0, last = performance.now(), acc = 0, accN = 0, good = 0;
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const t = now / 1000;
+  if (!ptrs.size) { yaw += vYaw; pitch += vPitch; vYaw *= 0.95; vPitch *= 0.95; }
+  pitch = Math.max(-1.2, Math.min(1.2, pitch));
+  if (nova[3] >= 0) { nova[3] = (now - novaT0) / 1000; if (nova[3] > 40) nova[3] = -1; }
+  updateCamera(t);
+
+  setCommon(P.vis, 4, 1, t);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, visT.f); gl.viewport(0, 0, 4, 1); gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  setCommon(P.vol, neb.w, neb.h, t);
+  gl.uniform1f(P.vol.u.uSteps, small ? 40 : 64); gl.uniform1f(P.vol.u.uFrame, frame % 64); gl.uniform1f(P.vol.u.uOutScale, NEB_SCALE);
+  [neb, prev] = [prev, neb];
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, prev.t); gl.uniform1i(P.vol.u.uPrev, 3);
+  const moving = Math.abs(vYaw) + Math.abs(vPitch) > 0.003 || ptrs.size > 0;
+  gl.uniform1f(P.vol.u.uHist, fresh ? 0 : moving ? 0.25 : 0.65); fresh = false;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, neb.f); gl.viewport(0, 0, neb.w, neb.h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  setCommon(P.comp, cv.width, cv.height, t);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, neb.t); gl.uniform1i(P.comp.u.uNeb, 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, visT.t); gl.uniform1i(P.comp.u.uVis, 2);
+  gl.uniform1f(P.comp.u.uNebScale, NEB_SCALE); gl.uniform1f(P.comp.u.uPx, 2 * FOV / cv.height);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, cv.width, cv.height); gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // adaptive internal resolution to hold ~60fps
+  acc += dt; accN++; frame++;
+  if (accN === 40) {
+    const avg = acc / accN * 1000; acc = 0; accN = 0;
+    if (avg > 21 && scale > 0.3) { scale *= 0.85; good = 0; resize(); }
+    else if (avg < 17.6 && scale < 0.8 && ++good >= 3) { scale *= 1.07; good = 0; resize(); }
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sky Islands — Three Wonders</title>
+<meta name="demo:title" content="Sky Islands">
+<meta name="demo:description" content="A stylised archipelago of floating islands with waterfalls, windmills and drifting clouds.">
+<meta name="demo:tags" content="Stylised rendering, Procedural modelling">
+<meta name="demo:engine" content="playcanvas">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; width: 100%; height: 100%; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; text-shadow: 0 1px 12px rgba(0,0,0,.25); }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .7; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Sky Islands</h1><p>Drag to orbit · scroll to change the time of day · click an island</p></div>
+<canvas id="c"></canvas>
+<script type="module">
+import * as pc from 'https://cdn.jsdelivr.net/npm/playcanvas@2.24.4/build/playcanvas.mjs';
+
+const SMALL = innerWidth < 700;
+const canvas = document.getElementById('c');
+const app = new pc.Application(canvas, { graphicsDeviceOptions: { antialias: false, powerPreference: 'high-performance' } });
+const device = app.graphicsDevice;
+device.maxPixelRatio = Math.min(devicePixelRatio, SMALL ? 1.5 : 2);
+app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
+app.setCanvasResolution(pc.RESOLUTION_AUTO);
+addEventListener('resize', () => app.resizeCanvas());
+
+// ---------- small utils ----------
+const V = (x, y, z) => new pc.Vec3(x, y, z);
+const TAU = Math.PI * 2;
+function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const R0 = rng(7);
+const lerp = (a, b, t) => a + (b - a) * t;
+const mix3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+function hash2(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y) { const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy; const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  return lerp(lerp(hash2(ix, iy), hash2(ix + 1, iy), ux), lerp(hash2(ix, iy + 1), hash2(ix + 1, iy + 1), ux), uy); }
+function mat(t, eul, s) { const q = new pc.Quat().setFromEulerAngles(eul ? eul[0] : 0, eul ? eul[1] : 0, eul ? eul[2] : 0);
+  return new pc.Mat4().setTRS(V(t[0], t[1], t[2]), q, s ? (typeof s === 'number' ? V(s, s, s) : V(s[0], s[1], s[2])) : V(1, 1, 1)); }
+const mul = (a, b) => new pc.Mat4().mul2(a, b);
+function matDir(t, dir, s) { const q = new pc.Quat().setFromDirections(V(0, 1, 0), dir.clone().normalize());
+  return new pc.Mat4().setTRS(V(t[0], t[1], t[2]), q, typeof s === 'number' ? V(s, s, s) : V(s[0], s[1], s[2])); }
+
+// ---------- flat-shaded mesh builder ----------
+class MB {
+  constructor(seed = 1) { this.p = []; this.c = []; this.r = rng(seed); }
+  // a,b,c,hint: local [x,y,z]; normal is forced to point away from hint
+  tri(M, a, b, c, hint, col, jit = 0.1) {
+    const A = M.transformPoint(V(a[0], a[1], a[2])), B = M.transformPoint(V(b[0], b[1], b[2])), C = M.transformPoint(V(c[0], c[1], c[2]));
+    const H = M.transformPoint(V(hint[0], hint[1], hint[2]));
+    const n = new pc.Vec3().cross(new pc.Vec3().sub2(B, A), new pc.Vec3().sub2(C, A));
+    const cen = V((A.x + B.x + C.x) / 3 - H.x, (A.y + B.y + C.y) / 3 - H.y, (A.z + B.z + C.z) / 3 - H.z);
+    const P = n.dot(cen) < 0 ? [A, C, B] : [A, B, C];
+    const k = 1 - jit / 2 + this.r() * jit;
+    const cc = [Math.min(255, col[0] * k * 255), Math.min(255, col[1] * k * 255), Math.min(255, col[2] * k * 255), 255];
+    for (const v of P) { this.p.push(v.x, v.y, v.z); this.c.push(...cc); }
+  }
+  quad(M, a, b, c, d, hint, col, jit) { this.tri(M, a, b, c, hint, col, jit); this.tri(M, a, c, d, hint, col, jit); }
+  // n-sided frustum from y=0..h
+  prism(M, n, r0, r1, h, col, opts = {}) {
+    const ring = (r, y, off) => Array.from({ length: n }, (_, i) => { const a = (i + off) / n * TAU + (opts.rot || 0); return [Math.cos(a) * r, y, Math.sin(a) * r]; });
+    const B = ring(r0, 0, 0), T = ring(r1, h, opts.twist || 0);
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n, hint = [0, h * 0.5, 0], cl = opts.colFn ? opts.colFn(i) : col;
+      if (r1 <= 0) this.tri(M, B[i], B[j], [0, h, 0], [0, 0, 0], cl, opts.jit);
+      else this.quad(M, B[i], B[j], T[j], T[i], [0, h * 0.5, 0], cl, opts.jit);
+      if (r1 > 0 && opts.top !== false) this.tri(M, T[i], T[j], [0, h, 0], [0, -1e3, 0], opts.topCol || col, opts.jit);
+      if (opts.bottom) this.tri(M, B[i], B[j], [0, 0, 0], [0, 1e3, 0], col, opts.jit);
+    }
+  }
+  box(M, col, opts = {}) { // unit box, base at y=0
+    const x = 0.5, P = [[-x, 0, -x], [x, 0, -x], [x, 0, x], [-x, 0, x], [-x, 1, -x], [x, 1, -x], [x, 1, x], [-x, 1, x]], h = [0, 0.5, 0];
+    const F = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+    F.forEach((f, i) => this.quad(M, P[f[0]], P[f[1]], P[f[2]], P[f[3]], h, opts.colFn ? opts.colFn(i) : col, opts.jit));
+  }
+  blob(M, col, opts = {}) { // jittered icosphere radius 1
+    const ico = icosphere(opts.sub ?? 1), seen = new Map(), r = opts.rnd || this.r, j = opts.jitter ?? 0.15;
+    const vs = ico.v.map((v, i) => { const s = 1 + (r() - 0.5) * 2 * j; let y = v[1] * s; if (opts.flat !== undefined) y = Math.max(y, opts.flat); return [v[0] * s, y, v[2] * s]; });
+    for (const f of ico.f) { const a = vs[f[0]], b = vs[f[1]], c = vs[f[2]]; const cy = (a[1] + b[1] + c[1]) / 3;
+      this.tri(M, a, b, c, [0, 0, 0], opts.colFn ? opts.colFn(cy) : col, opts.jit ?? 0.08); }
+  }
+  lathe(M, prof, n, colFn) {
+    for (let k = 0; k < prof.length - 1; k++) for (let i = 0; i < n; i++) {
+      const a0 = i / n * TAU, a1 = (i + 1) / n * TAU, [r0, y0] = prof[k], [r1, y1] = prof[k + 1];
+      const p = (r, y, a) => [Math.cos(a) * r, y, Math.sin(a) * r], hint = [0, (y0 + y1) / 2, 0], col = colFn(k, i);
+      if (r0 < 1e-4) this.tri(M, p(0, y0, 0), p(r1, y1, a1), p(r1, y1, a0), hint, col);
+      else if (r1 < 1e-4) this.tri(M, p(r0, y0, a0), p(r0, y0, a1), p(0, y1, 0), hint, col);
+      else this.quad(M, p(r0, y0, a0), p(r0, y0, a1), p(r1, y1, a1), p(r1, y1, a0), hint, col);
+    }
+  }
+  write(mesh) {
+    const pos = new Float32Array(this.p), nrm = new Float32Array(pos.length);
+    for (let i = 0; i < pos.length; i += 9) {
+      const ax = pos[i + 3] - pos[i], ay = pos[i + 4] - pos[i + 1], az = pos[i + 5] - pos[i + 2], bx = pos[i + 6] - pos[i], by = pos[i + 7] - pos[i + 1], bz = pos[i + 8] - pos[i + 2];
+      let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx; const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+      for (let k = 0; k < 3; k++) { nrm[i + k * 3] = nx; nrm[i + k * 3 + 1] = ny; nrm[i + k * 3 + 2] = nz; }
+    }
+    mesh.setPositions(pos); mesh.setNormals(nrm); mesh.setColors32(new Uint8Array(this.c)); mesh.update(pc.PRIMITIVE_TRIANGLES);
+    return mesh;
+  }
+  mesh() { return this.write(new pc.Mesh(device)); }
+}
+function icosphere(sub) {
+  const t = (1 + Math.sqrt(5)) / 2; let v = [[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]];
+  let f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
+  const norm = p => { const l = Math.hypot(...p); return p.map(x => x / l); }; v = v.map(norm);
+  for (let s = 0; s < sub; s++) { const cache = new Map(), nf = [];
+    const mid = (a, b) => { const k = a < b ? a + '_' + b : b + '_' + a; if (!cache.has(k)) { v.push(norm(v[a].map((x, i) => (x + v[b][i]) / 2))); cache.set(k, v.length - 1); } return cache.get(k); };
+    for (const [a, b, c] of f) { const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a); nf.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]); }
+    f = nf; }
+  return { v, f };
+}
+
+// ---------- materials ----------
+function stdMat(o = {}) {
+  const m = new pc.StandardMaterial();
+  m.diffuse = new pc.Color(1, 1, 1); m.diffuseVertexColor = true; m.vertexColorGamma = true;
+  m.useMetalness = true; m.metalness = 0; m.gloss = o.gloss ?? 0.18;
+  if (o.emissive) { m.emissive = new pc.Color(...o.emissive); m.emissiveIntensity = o.ei ?? 1; }
+  m.update(); return m;
+}
+const matVC = stdMat();
+const matCloud = stdMat({ emissive: [0.3, 0.3, 0.35], ei: 1 });
+const matWindow = stdMat({ emissive: [1, 0.62, 0.28], ei: 1 });
+const matCrystal = stdMat({ emissive: [0.35, 0.8, 1.0], ei: 0.6, gloss: 0.7 });
+const matWater = new pc.StandardMaterial(); matWater.diffuse = new pc.Color(0.2, 0.5, 0.7); matWater.useMetalness = true; matWater.metalness = 0; matWater.gloss = 0.9;
+matWater.emissive = new pc.Color(0.1, 0.25, 0.35); matWater.update();
+
+const GLSL_LIN = `vec3 lin(vec3 c){ return pow(max(c,vec3(0.0)), vec3(2.2)); }
+float h31(vec3 p){ p=fract(p*0.3183099+0.1); p*=17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float h21(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+float vn(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h21(i),h21(i+vec2(1,0)),f.x), mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x), f.y); }`;
+
+function shaderMat(name, vs, fs, attrs, o = {}) {
+  const m = new pc.ShaderMaterial({ uniqueName: name, vertexGLSL: vs, fragmentGLSL: fs, attributes: attrs });
+  m.blendType = o.blend ?? pc.BLEND_NONE; m.depthWrite = o.depthWrite ?? true; m.cull = o.cull ?? pc.CULLFACE_NONE;
+  m.update(); return m;
+}
+
+// sky dome
+const skyMat = shaderMat('skydome', `
+attribute vec3 aPosition; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; varying vec3 vDir;
+void main(){ vDir = aPosition; gl_Position = matrix_viewProjection * (matrix_model * vec4(aPosition,1.0)); }`, `
+${GLSL_LIN}
+uniform vec3 uTop; uniform vec3 uHorizon; uniform vec3 uBottom; uniform vec3 uSunDir; uniform vec3 uSunCol; uniform float uNight; uniform float uTime; uniform float uSunVis;
+varying vec3 vDir;
+void main(){
+  vec3 d = normalize(vDir); float y = d.y;
+  vec3 col = y > 0.0 ? mix(lin(uHorizon), lin(uTop), 1.0 - exp(-y * 12.0)) : mix(lin(uHorizon), lin(uBottom), 1.0 - exp(y * 7.0));
+  float sd = max(dot(d, uSunDir), 0.0);
+  vec3 sc = lin(uSunCol);
+  col += sc * (pow(sd, 14.0) * 0.22 + pow(sd, 64.0) * 0.5) * uSunVis;
+  col += sc * smoothstep(0.9991, 0.9995, sd) * 3.0 * uSunVis;
+  float md = max(dot(d, -uSunDir), 0.0);
+  col += (vec3(1.0,0.97,0.9) * smoothstep(0.9993, 0.9996, md) * 1.6 + vec3(0.3,0.4,0.8) * pow(md, 40.0) * 0.25) * uNight;
+  vec3 g = d * 160.0; vec3 id = floor(g); float h = h31(id);
+  vec3 o = vec3(h31(id+1.7), h31(id+3.1), h31(id+5.3)) - 0.5;
+  float st = step(0.975, h) * smoothstep(0.22, 0.0, length(fract(g) - 0.5 - o*0.5));
+  st *= 0.55 + 0.45 * sin(uTime * (1.0 + h*3.0) + h * 80.0);
+  col += vec3(0.9,0.93,1.0) * st * uNight * smoothstep(-0.02, 0.2, y) * 1.4;
+  gl_FragColor = vec4(col, 1.0);
+}`, { aPosition: pc.SEMANTIC_POSITION }, { cull: pc.CULLFACE_FRONT });
+
+// waterfall ribbon
+const waterfallMat = shaderMat('waterfall', `
+attribute vec3 aPosition; attribute vec2 aUv0; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; uniform vec3 view_position;
+varying vec2 vUv; varying float vDist;
+void main(){ vec4 wp = matrix_model * vec4(aPosition,1.0); vUv = aUv0; vDist = length(wp.xyz - view_position); gl_Position = matrix_viewProjection * wp; }`, `
+${GLSL_LIN}
+uniform float uTime; uniform float uLen; uniform vec3 uLight; uniform vec3 uFog; uniform float uFogD;
+varying vec2 vUv; varying float vDist;
+void main(){
+  float f = vUv.y - uTime * 2.6;
+  float n = vn(vec2(vUv.x * 7.0, f * 0.9)) * 0.6 + vn(vec2(vUv.x * 15.0, f * 2.1)) * 0.4;
+  vec3 col = mix(lin(vec3(0.42,0.72,0.92)), lin(vec3(0.95,0.99,1.0)), smoothstep(0.42, 0.78, n));
+  col *= lin(uLight);
+  float edge = smoothstep(0.0, 0.18, vUv.x) * smoothstep(1.0, 0.82, vUv.x);
+  float a = edge * (0.7 + 0.3 * n) * smoothstep(uLen, uLen - 12.0, vUv.y) * smoothstep(0.0, 0.6, vUv.y);
+  float fg = 1.0 - exp(-uFogD * uFogD * vDist * vDist);
+  col = mix(col, lin(uFog), fg);
+  gl_FragColor = vec4(col * 1.15, min(1.0, a * 1.1));
+}`, { aPosition: pc.SEMANTIC_POSITION, aUv0: pc.SEMANTIC_TEXCOORD0 }, { blend: pc.BLEND_NORMAL, depthWrite: false });
+
+// lighthouse beam
+const beamMat = shaderMat('beam', `
+attribute vec3 aPosition; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; varying float vT;
+void main(){ vT = 0.5 + aPosition.y / 26.0; gl_Position = matrix_viewProjection * (matrix_model * vec4(aPosition,1.0)); }`, `
+uniform float uI; varying float vT;
+void main(){ float a = (1.0 - vT) * (1.0 - vT) * uI; gl_FragColor = vec4(vec3(1.0,0.8,0.45) * a, a); }`,
+{ aPosition: pc.SEMANTIC_POSITION }, { blend: pc.BLEND_ADDITIVE, depthWrite: false });
+
+// sprites: mist, fireflies, birds, burst petals/birds
+const spriteVS = `
+attribute vec3 aPosition; attribute vec4 aData; attribute vec4 aExtra;
+uniform mat4 matrix_viewProjection; uniform mat4 matrix_view; uniform vec3 view_position;
+uniform float uTime; uniform float uNight; uniform float uBurstT; uniform vec3 uBurstO;
+varying vec2 vUv; varying vec4 vCol; varying float vType; varying float vFlap; varying float vDist;
+void main(){
+  vec2 c = aData.xy; float s = aData.z; float type = aData.w;
+  vec3 p = aPosition; float size = 0.5; vec4 col = vec4(1.0); float flap = 0.0;
+  if (type < 0.5) {            // mist
+    float t = fract(uTime * aExtra.x + s);
+    p += vec3(sin(s*40.0) * 2.5 * t, t * aExtra.y, cos(s*40.0) * 2.5 * t);
+    size = aExtra.z * (0.45 + t); col = vec4(1.0, 1.0, 1.0, sin(3.1416 * t) * aExtra.w);
+  } else if (type < 1.5) {     // firefly
+    p += vec3(sin(uTime*0.7 + s*30.0), sin(uTime*0.9 + s*17.0) * 0.5, cos(uTime*0.6 + s*23.0)) * 1.3;
+    size = 0.13; float bl = 0.5 + 0.5 * sin(uTime * 2.7 + s * 50.0);
+    col = vec4(1.0, 0.85, 0.4, uNight * bl * bl);
+  } else if (type < 2.5) {     // flock bird: aExtra = radius, speed, bob, phase
+    float a = uTime * aExtra.y + aExtra.w;
+    p += vec3(cos(a), 0.0, sin(a)) * aExtra.x + vec3(0.0, sin(uTime * 0.6 + s * 6.0) * aExtra.z, 0.0);
+    flap = sin(uTime * 10.0 + s * 40.0); size = 0.42; col = vec4(0.09, 0.08, 0.12, 1.0);
+  } else if (type < 3.5) {     // burst petal: aExtra = dir, speed
+    float t = uBurstT;
+    p = uBurstO + aExtra.xyz * aExtra.w * (1.0 - exp(-t * 1.4)) * 2.2 + vec3(sin(t*2.5 + s*20.0) * 0.6, -0.35 * t, cos(t*2.2 + s*13.0) * 0.6);
+    size = 0.16; flap = t * 5.0 + s * 10.0;
+    col = vec4(mix(vec3(1.0,0.58,0.72), vec3(1.0,0.95,0.85), fract(s*7.0)), smoothstep(4.5, 2.5, t) * step(0.0, t));
+  } else {                     // burst bird
+    float t = uBurstT;
+    p = uBurstO + aExtra.xyz * aExtra.w * t + vec3(0.0, t * 1.2, 0.0);
+    flap = sin(uTime * 13.0 + s * 30.0); size = 0.45;
+    col = vec4(0.09, 0.08, 0.12, smoothstep(7.0, 5.0, t) * step(0.0, t));
+  }
+  vec3 right = vec3(matrix_view[0][0], matrix_view[1][0], matrix_view[2][0]);
+  vec3 up = vec3(matrix_view[0][1], matrix_view[1][1], matrix_view[2][1]);
+  vec3 wp = p + (right * c.x + up * c.y) * size;
+  vUv = c; vCol = col; vType = type; vFlap = flap; vDist = length(wp - view_position);
+  gl_Position = matrix_viewProjection * vec4(wp, 1.0);
+}`;
+const spriteFS = `
+${GLSL_LIN}
+uniform vec3 uLight; uniform vec3 uFog; uniform float uFogD; uniform float uAdd;
+varying vec2 vUv; varying vec4 vCol; varying float vType; varying float vFlap; varying float vDist;
+void main(){
+  float a;
+  vec3 rgb = lin(vCol.rgb);
+  bool bird = (vType > 1.5 && vType < 2.5) || vType > 3.5;
+  if (bird) {
+    vec2 q = vec2(abs(vUv.x), vUv.y);
+    vec2 A = vec2(0.0, -0.1), B = vec2(0.95, 0.12 + vFlap * 0.38);
+    vec2 pa = q - A, ba = B - A; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    float d = length(pa - ba * h); float th = 0.13 * (1.0 - h * 0.75);
+    a = smoothstep(th, th - 0.06, d);
+  } else if (vType > 2.5) {
+    float cs = cos(vFlap), sn = sin(vFlap); vec2 q = mat2(cs, -sn, sn, cs) * vUv;
+    a = smoothstep(1.0, 0.8, length(q * vec2(1.0, 1.9))); rgb *= lin(uLight);
+  } else {
+    float r = dot(vUv, vUv); a = pow(max(0.0, 1.0 - r), 2.0);
+    if (vType < 0.5) rgb *= lin(uLight); else rgb *= 3.0;
+  }
+  a *= vCol.a; if (a < 0.003) discard;
+  float fg = 1.0 - exp(-uFogD * uFogD * vDist * vDist);
+  rgb = mix(rgb, lin(uFog), fg * (1.0 - uAdd));
+  gl_FragColor = uAdd > 0.5 ? vec4(rgb * a, a) : vec4(rgb, a);
+}`;
+const spriteAttrs = { aPosition: pc.SEMANTIC_POSITION, aData: pc.SEMANTIC_ATTR10, aExtra: pc.SEMANTIC_ATTR11 };
+const spriteMatA = shaderMat('spriteA', spriteVS, spriteFS, spriteAttrs, { blend: pc.BLEND_NORMAL, depthWrite: false });
+const spriteMatB = shaderMat('spriteB', spriteVS, spriteFS, spriteAttrs, { blend: pc.BLEND_ADDITIVE, depthWrite: false });
+spriteMatA.setParameter('uAdd', 0); spriteMatB.setParameter('uAdd', 1);
+const spritesA = [], spritesB = [];
+function addSprite(list, pos, type, extra) { list.push({ pos, type, extra, seed: R0() }); }
+function spriteMesh(list) {
+  const n = list.length, P = new Float32Array(n * 12), D = new Float32Array(n * 16), E = new Float32Array(n * 16), I = new Uint32Array(n * 6);
+  const C = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  list.forEach((s, i) => { for (let k = 0; k < 4; k++) { const v = i * 4 + k; P.set(s.pos, v * 3); D.set([C[k][0], C[k][1], s.seed, s.type], v * 4); E.set(s.extra, v * 4); }
+    I.set([i * 4, i * 4 + 1, i * 4 + 2, i * 4, i * 4 + 2, i * 4 + 3], i * 6); });
+  const m = new pc.Mesh(device); m.setPositions(P); m.setVertexStream(pc.SEMANTIC_ATTR10, D, 4); m.setVertexStream(pc.SEMANTIC_ATTR11, E, 4); m.setIndices(I); m.update();
+  return m;
+}
+
+// ---------- scene setup ----------
+const world = new pc.Entity('world'); app.root.addChild(world);
+function addMesh(parent, mesh, material, o = {}) {
+  const e = new pc.Entity(); const mi = new pc.MeshInstance(mesh, material);
+  if (o.nocull) mi.cull = false;
+  e.addComponent('render', { meshInstances: [mi], castShadows: o.cast ?? true, receiveShadows: o.receive ?? true });
+  parent.addChild(e); return e;
+}
+
+const cam = new pc.Entity('cam');
+cam.addComponent('camera', { fov: SMALL ? 52 : 40, nearClip: 0.5, farClip: 2500, clearColor: new pc.Color(0, 0, 0) });
+app.root.addChild(cam);
+
+const sun = new pc.Entity('sun');
+sun.addComponent('light', { type: 'directional', castShadows: true, shadowResolution: SMALL ? 1024 : 2048, shadowDistance: 130,
+  shadowType: pc.SHADOW_PCF5_32F, shadowBias: 0.25, normalOffsetBias: 0.06, intensity: 1.6 });
+app.root.addChild(sun);
+const rim = new pc.Entity('rim');
+rim.addComponent('light', { type: 'directional', castShadows: false, intensity: 0.7, color: new pc.Color(1, 0.85, 0.75) });
+app.root.addChild(rim);
+
+const sky = addMesh(app.root, pc.Mesh.fromGeometry(device, new pc.SphereGeometry({ radius: 1, latitudeBands: 40, longitudeBands: 40 })), skyMat, { cast: false, receive: false });
+sky.setLocalScale(1200, 1200, 1200);
+
+app.scene.fog.type = pc.FOG_EXP2;
+app.scene.fog.density = 0.0045;
+
+// ---------- prefab meshes ----------
+const TREE = {};
+{
+  const trunkCol = [0.45, 0.3, 0.2];
+  const mk = (seed, fn) => { const mb = new MB(seed); fn(mb, rng(seed)); return mb.mesh(); };
+  const blobTree = (cols, n, stretch = 1) => (mb, r) => {
+    mb.prism(mat([0, 0, 0]), 5, 0.17, 0.11, 1.4 * stretch, trunkCol);
+    for (let i = 0; i < n; i++) { const a = r() * TAU, d = i ? 0.45 : 0, s = (i ? 0.7 : 1.0) * (0.85 + r() * 0.3);
+      mb.blob(mat([Math.cos(a) * d, (1.7 + (i ? r() * 0.5 : 0.2)) * stretch, Math.sin(a) * d], null, [s, s * 0.9 * stretch, s]), cols[i % cols.length], { rnd: r, jitter: 0.18 }); }
+  };
+  TREE.round = [mk(11, blobTree([[0.38, 0.62, 0.25], [0.5, 0.7, 0.28]], 3)), mk(12, blobTree([[0.3, 0.55, 0.28], [0.45, 0.66, 0.3]], 2))];
+  TREE.blossom = [mk(13, blobTree([[0.98, 0.62, 0.72], [1.0, 0.78, 0.84]], 3)), mk(14, blobTree([[0.95, 0.55, 0.68], [1, 0.86, 0.88]], 2))];
+  TREE.autumn = [mk(15, blobTree([[0.95, 0.52, 0.18], [0.98, 0.72, 0.25]], 3)), mk(16, blobTree([[0.86, 0.36, 0.2], [0.98, 0.62, 0.22]], 2))];
+  TREE.poplar = [mk(17, (mb, r) => { mb.prism(mat([0, 0, 0]), 5, 0.14, 0.1, 1.0, trunkCol); mb.blob(mat([0, 2.1, 0], null, [0.6, 1.6, 0.6]), [0.55, 0.72, 0.3], { rnd: r }); }),
+                 mk(18, (mb, r) => { mb.prism(mat([0, 0, 0]), 5, 0.14, 0.1, 1.0, trunkCol); mb.blob(mat([0, 2.0, 0], null, [0.55, 1.45, 0.55]), [0.62, 0.76, 0.32], { rnd: r }); })];
+  const pine = (cols) => (mb, r) => { mb.prism(mat([0, 0, 0]), 5, 0.15, 0.1, 0.9, trunkCol);
+    [[1.1, 1.5, 0.5], [0.85, 1.3, 1.25], [0.58, 1.15, 1.95]].forEach(([rr, h, y], i) => mb.prism(mat([0, y, 0], [0, r() * 60, 0]), 7, rr, 0, h, cols[i % 2], { bottom: true })); };
+  TREE.pine = [mk(19, pine([[0.16, 0.42, 0.3], [0.2, 0.5, 0.33]])), mk(20, pine([[0.2, 0.46, 0.28], [0.15, 0.38, 0.27]]))];
+}
+// windmill sails
+const sailMesh = (() => { const mb = new MB(30);
+  for (let i = 0; i < 4; i++) { const R = mat([0, 0, 0], [0, 0, i * 90]);
+    mb.box(mul(R, mat([0, 0, 0], null, [0.12, 3.2, 0.12])), [0.5, 0.35, 0.25]);
+    mb.box(mul(R, mat([0.32, 0.6, -0.02], null, [0.55, 2.5, 0.04])), [0.96, 0.92, 0.84]); }
+  mb.prism(mat([0, 0, -0.3], [90, 0, 0]), 6, 0.22, 0.22, 0.5, [0.4, 0.3, 0.25]);
+  return mb.mesh(); })();
+// clouds
+const CLOUDS = [];
+for (let k = 0; k < 6; k++) { const mb = new MB(40 + k), r = rng(40 + k); const n = 4 + Math.floor(r() * 4);
+  for (let i = 0; i < n; i++) { const x = (i / (n - 1) - 0.5) * 5 + (r() - 0.5), s = 1.0 + Math.sin(i / (n - 1) * Math.PI) * 1.1 + r() * 0.4;
+    mb.blob(mat([x, s * 0.1, (r() - 0.5) * 1.5], [0, r() * 360, 0], [s, s * 0.85, s]), null, { rnd: r, jitter: 0.12, flat: -0.35,
+      colFn: cy => cy < -0.2 ? [0.82, 0.83, 0.93] : [1.0, 0.99, 0.98], jit: 0.04 }); }
+  CLOUDS.push(mb.mesh()); }
+
+// ---------- islands ----------
+const ISL = [
+  { pos: [0, 0, 0], R: 13, seed: 101, houses: 5, trees: 20, windmill: true, pond: true, species: ['round', 'round', 'autumn', 'poplar', 'blossom'] },
+  { pos: [31, -3, 10], R: 8.5, seed: 202, lighthouse: true, houses: 1, trees: 7, species: ['round', 'poplar', 'pine'] },
+  { pos: [-28, 2.5, -6], R: 8, seed: 303, houses: 1, trees: 16, pond: true, species: ['pine', 'pine', 'round', 'pine'] },
+  { pos: [7, -12, -27], R: 7, seed: 404, houses: 2, trees: 9, pond: true, species: ['blossom', 'blossom', 'poplar'] },
+  { pos: [-9, 4.5, 27], R: 6.5, seed: 505, houses: 2, trees: 6, windmill: true, species: ['autumn', 'round', 'autumn'] },
+  { pos: [25, 9, -21], R: 3.8, seed: 606, trees: 2, species: ['blossom'], crystals: 10 },
+  { pos: [-33, -13, 24], R: 4.6, seed: 707, trees: 5, species: ['pine', 'autumn'], houses: 1 },
+];
+const BRIDGES = [[0, 1], [0, 2], [0, 4]];
+const swayers = [], spinners = [];
+
+function buildIsland(I) {
+  const r = rng(I.seed), R = I.R, s1 = r() * TAU, s2 = r() * TAU, s3 = r() * TAU;
+  I.outline = a => R * (1 + 0.1 * Math.sin(3 * a + s1) + 0.06 * Math.sin(5 * a + s2) + 0.035 * Math.sin(9 * a + s3));
+  const amp = 0.8 + R * 0.09, nx = r() * 50, nz = r() * 50;
+  const pa = r() * TAU, pr = R * 0.17 + 0.6, pcx = Math.cos(pa) * R * 0.42, pcz = Math.sin(pa) * R * 0.42;
+  const base = (x, z) => { const q = Math.min(1, Math.hypot(x, z) / I.outline(Math.atan2(z, x)));
+    const n = vnoise(x * 0.16 + nx, z * 0.16 + nz) * 0.75 + vnoise(x * 0.4 + nz, z * 0.4 + nx) * 0.25;
+    return amp * n * (1 - q * q) + 0.5 * (1 - q * q * q); };
+  const pondH = I.pond ? base(pcx, pcz) : 0;
+  I.height = (x, z) => { let h = base(x, z); if (I.pond) { const d = Math.hypot(x - pcx, z - pcz);
+      h = lerp(h, pondH, sstep(pr * 1.6, pr * 1.0, d)); if (d < pr * 0.95) h = pondH - 0.45; } return h; };
+  if (I.pond) Object.assign(I, { pa, pr, pcx, pcz, pondH });
+
+  const ent = new pc.Entity('island'); ent.setLocalPosition(...I.pos); world.addChild(ent); I.ent = ent;
+  const mb = new MB(I.seed), mw = new MB(I.seed + 1), mc = new MB(I.seed + 2), M0 = new pc.Mat4();
+  const NS = 40, NR = 10, top = [];
+  for (let i = 0; i <= NR; i++) { top.push([]); for (let j = 0; j < NS; j++) { const a = j / NS * TAU + (i % 2) * 0.5 / NS * TAU, rr = I.outline(a) * i / NR;
+      const x = Math.cos(a) * rr, z = Math.sin(a) * rr; top[i].push([x, I.height(x, z), z]); } }
+  const grassCol = (p, edge) => { const t = hash2(p[0] * 3.1, p[2] * 2.7); const hl = sstep(0, amp + 0.5, p[1]);
+    let c = mix3([0.36, 0.6, 0.24], [0.56, 0.74, 0.3], hl * 0.7 + t * 0.4); if (t > 0.93) c = [0.66, 0.78, 0.36];
+    if (edge) c = mix3(c, [0.42, 0.56, 0.24], 0.4); return c; };
+  const DOWN = [0, -1e4, 0];
+  for (let i = 0; i < NR; i++) for (let j = 0; j < NS; j++) { const j1 = (j + 1) % NS;
+    const a = top[i][j], b = top[i][j1], c = top[i + 1][j1], d = top[i + 1][j];
+    const cen = [(a[0] + c[0]) / 2, (a[1] + c[1]) / 2, (a[2] + c[2]) / 2];
+    const inPond = I.pond && Math.hypot(cen[0] - pcx, cen[2] - pcz) < pr * 1.05;
+    const col = inPond ? [0.55, 0.47, 0.33] : grassCol(cen, i === NR - 1);
+    if (i === 0) mb.tri(M0, a, c, d, DOWN, col); else { mb.tri(M0, a, b, c, DOWN, col); mb.tri(M0, a, c, d, DOWN, grassCol([cen[0] + 1, cen[1], cen[2]], i === NR - 1)); } }
+  // cliff lip + inverted cone underside
+  const depth = R * 1.25 + 2, NU = 7, rings = [top[NR]];
+  rings.push(top[NR].map(p => [p[0] * 1.015, p[1] - 0.45, p[2] * 1.015]));
+  for (let k = 1; k <= NU; k++) { const t = k / NU; const f = Math.pow(1 - t, 0.85) * (k === NU ? 0 : 1);
+    rings.push(top[NR].map((p, j) => { const jj = 0.85 + 0.3 * hash2(j * 1.7 + I.seed, k * 3.3); return [p[0] * f * jj * 0.98, -0.45 - depth * Math.pow(t, 1.15) + (hash2(j, k) - 0.5) * 0.5, p[2] * f * jj * 0.98]; })); }
+  const strata = [[0.34, 0.52, 0.22], [0.56, 0.42, 0.32], [0.5, 0.4, 0.36], [0.58, 0.5, 0.46], [0.44, 0.4, 0.44], [0.5, 0.44, 0.5], [0.4, 0.36, 0.42], [0.34, 0.31, 0.38], [0.3, 0.28, 0.35]];
+  for (let k = 0; k < rings.length - 1; k++) for (let j = 0; j < NS; j++) { const j1 = (j + 1) % NS;
+    const a = rings[k][j], b = rings[k][j1], c = rings[k + 1][j1], d = rings[k + 1][j], ay = (a[1] + c[1]) / 2, hint = [0, ay + (k === 0 ? -0.3 : 0.5), 0];
+    const col = strata[Math.min(k, strata.length - 1)];
+    mb.tri(M0, a, b, c, hint, col); mb.tri(M0, a, c, d, hint, col); }
+  // hanging roots and crystals
+  for (let i = 0; i < R * 2.2; i++) { const k = 2 + Math.floor(r() * 3), j = Math.floor(r() * NS), p = rings[k][j];
+    const L = 1.5 + r() * 4, M = mat([p[0] * 0.97, p[1] + 0.2, p[2] * 0.97], [180 + (r() - 0.5) * 20, r() * 360, (r() - 0.5) * 20]);
+    mb.prism(M, 4, 0.12, 0, L, r() < 0.4 ? [0.3, 0.5, 0.25] : [0.42, 0.3, 0.22], { bottom: true }); }
+  const nCr = I.crystals || Math.round(R * 0.5);
+  for (let i = 0; i < nCr; i++) { const k = 3 + Math.floor(r() * (NU - 3)), j = Math.floor(r() * NS), p = rings[k][j];
+    const out = V(p[0], 0, p[2]).normalize(); const hue = r() < 0.5 ? [0.45, 0.85, 1.0] : [0.75, 0.55, 1.0];
+    for (let c = 0; c < 3; c++) { const dir = V(out.x * 0.7 + (r() - 0.5) * 0.6, -0.8 - r() * 0.4, out.z * 0.7 + (r() - 0.5) * 0.6);
+      const s = 0.5 + r() * 0.7, M = matDir([p[0] * 0.95, p[1], p[2] * 0.95], dir, [s * 0.5, s, s * 0.5]);
+      mc.prism(M, 6, 0.35, 0.35, 0.8, hue, { top: false }); mc.prism(mul(M, mat([0, 0.8, 0])), 6, 0.35, 0, 0.7, hue.map(x => Math.min(1, x * 1.15))); } }
+
+  // placement
+  const used = [];
+  if (I.pond) used.push([pcx, pcz, pr * 1.6]);
+  const place = (rad, qmax = 0.72) => { for (let t = 0; t < 80; t++) { const a = r() * TAU, q = Math.sqrt(r()) * qmax, rr = I.outline(a) * q, x = Math.cos(a) * rr, z = Math.sin(a) * rr;
+      if (used.every(u => Math.hypot(u[0] - x, u[1] - z) > u[2] + rad)) { used.push([x, z, rad]); return [x, I.height(x, z), z]; } } return null; };
+
+  if (I.lighthouse) { const p = place(1.6, 0.3) || [0, I.height(0, 0), 0];
+    const y0 = p[1] - 0.2;
+    mb.prism(mat([p[0], y0, p[2]]), 10, 1.4, 1.3, 0.5, [0.6, 0.58, 0.55]);
+    for (let s = 0; s < 5; s++) mb.prism(mat([p[0], y0 + 0.5 + s * 1.0, p[2]]), 10, 0.95 - s * 0.07, 0.95 - (s + 1) * 0.07, 1.0, s % 2 ? [0.95, 0.93, 0.88] : [0.85, 0.22, 0.2], { top: false });
+    const yt = y0 + 5.5; mb.prism(mat([p[0], yt, p[2]]), 10, 1.0, 1.0, 0.18, [0.3, 0.28, 0.3]);
+    mw.prism(mat([p[0], yt + 0.18, p[2]]), 8, 0.5, 0.5, 0.75, [1, 0.85, 0.5]);
+    mb.prism(mat([p[0], yt + 0.93, p[2]]), 8, 0.7, 0, 0.8, [0.8, 0.2, 0.18], { bottom: true });
+    const beam = new pc.Entity(); beam.setLocalPosition(p[0], yt + 0.55, p[2]); ent.addChild(beam);
+    const cone = pc.Mesh.fromGeometry(device, new pc.ConeGeometry({ baseRadius: 0.3, peakRadius: 3.2, height: 26, heightSegments: 1, capSegments: 12 }));
+    for (const sgn of [1, -1]) { const b = addMesh(beam, cone, beamMat, { cast: false, receive: false }); b.setLocalEulerAngles(0, 0, 90 * sgn); b.setLocalPosition(-13 * sgn, 0, 0); }
+    spinners.push({ e: beam, axis: 'y', speed: 40 }); }
+
+  if (I.windmill) { const p = place(1.8, 0.55); if (p) { const y0 = p[1] - 0.3, ry = r() * 360, M = mat([p[0], y0, p[2]], [0, ry, 0]);
+    mb.prism(M, 8, 1.15, 0.75, 4.6, [0.95, 0.9, 0.8]);
+    mb.prism(mul(M, mat([0, 4.6, 0])), 8, 0.95, 0, 1.3, [0.75, 0.3, 0.22], { bottom: true });
+    mb.box(mul(M, mat([0, 0, 1.0], null, [0.55, 1.0, 0.3])), [0.45, 0.3, 0.2]);
+    mw.box(mul(M, mat([0, 2.6, 0.87], [-8, 0, 0], [0.4, 0.5, 0.1])), [1, 0.8, 0.5]);
+    const hub = new pc.Entity(); hub.setLocalPosition(...M.transformPoint(V(0, 4.75, 1.05)).toArray()); hub.setLocalEulerAngles(0, ry, 0); ent.addChild(hub);
+    const sails = addMesh(hub, sailMesh, matVC); spinners.push({ e: sails, axis: 'z', speed: 35 + r() * 20 }); } }
+
+  const roofCols = [[0.8, 0.3, 0.24], [0.3, 0.45, 0.65], [0.85, 0.5, 0.25], [0.35, 0.55, 0.5], [0.65, 0.3, 0.4]];
+  const wallCols = [[0.97, 0.92, 0.82], [0.95, 0.85, 0.7], [0.9, 0.88, 0.86], [0.98, 0.9, 0.78]];
+  for (let h = 0; h < (I.houses || 0); h++) { const p = place(1.4); if (!p) break;
+    const w = 1.4 + r() * 0.6, d = 1.2 + r() * 0.4, ht = 1.0 + r() * 0.5, M = mat([p[0], p[1] - 0.25, p[2]], [0, r() * 360, 0]);
+    mb.box(mul(M, mat([0, 0, 0], null, [w, ht + 0.25, d])), wallCols[h % 4]);
+    const rc = roofCols[Math.floor(r() * roofCols.length)], RM = mul(M, mat([0, ht + 0.25, 0])), W = w / 2 + 0.15, D = d / 2 + 0.2, H = 0.75 + r() * 0.3;
+    mb.quad(RM, [-W, 0, D], [W, 0, D], [W, H, 0], [-W, H, 0], [0, 0, 0], rc); mb.quad(RM, [-W, 0, -D], [W, 0, -D], [W, H, 0], [-W, H, 0], [0, 0, 0], rc.map(x => x * 0.85));
+    const gw = wallCols[h % 4].map(x => x * 0.92);
+    mb.tri(RM, [-w / 2, 0, d / 2], [-w / 2, 0, -d / 2], [-w / 2, H * 0.92, 0], [0, H * 0.3, 0], gw); mb.tri(RM, [w / 2, 0, d / 2], [w / 2, 0, -d / 2], [w / 2, H * 0.92, 0], [0, H * 0.3, 0], gw);
+    mb.quad(RM, [-W, -0.02, D], [W, -0.02, D], [W, -0.02, -D], [-W, -0.02, -D], [0, 1, 0], [0.4, 0.3, 0.25]);
+    mb.box(mul(M, mat([w * 0.25, ht + 0.4, -d * 0.2], null, [0.25, 0.9, 0.25])), [0.6, 0.45, 0.4]);
+    mb.box(mul(M, mat([-w * 0.2, 0.2, d / 2], null, [0.32, 0.6, 0.06])), [0.42, 0.27, 0.18]);
+    for (const [wx, wz, sx, sz] of [[w * 0.18, d / 2, 0.28, 0.05], [-w / 2, 0, 0.05, 0.28], [w / 2, -d * 0.1, 0.05, 0.28], [-w * 0.2, -d / 2, 0.28, 0.05], [w * 0.2, -d / 2, 0.28, 0.05]])
+      mw.box(mul(M, mat([wx, 0.45 + ht * 0.25, wz], null, [sx, 0.3, sz])), [1, 0.8, 0.5]); }
+
+  // rocks
+  for (let i = 0; i < R * 0.4; i++) { const p = place(0.6, 0.9); if (!p) break; const s = 0.3 + r() * 0.4;
+    mb.blob(mat([p[0], p[1], p[2]], [0, r() * 360, 0], [s * 1.3, s, s]), [0.62, 0.6, 0.6], { sub: 0, jitter: 0.25 }); }
+  // flowers sprinkle
+  for (let i = 0; i < R * 3; i++) { const a = r() * TAU, rr = I.outline(a) * Math.sqrt(r()) * 0.85, x = Math.cos(a) * rr, z = Math.sin(a) * rr;
+    if (I.pond && Math.hypot(x - pcx, z - pcz) < pr * 1.2) continue; const fc = [[1, 0.9, 0.4], [1, 0.6, 0.7], [0.95, 0.95, 1], [0.7, 0.6, 1]][Math.floor(r() * 4)];
+    mb.blob(mat([x, I.height(x, z) + 0.08, z], null, 0.09), fc, { sub: 0, jitter: 0.2 }); }
+
+  addMesh(ent, mb.mesh(), matVC);
+  if (mw.p.length) addMesh(ent, mw.mesh(), matWindow, { cast: false });
+  if (mc.p.length) addMesh(ent, mc.mesh(), matCrystal, { cast: false });
+
+  // trees
+  for (let t = 0; t < (I.trees || 0) * (SMALL ? 0.7 : 1); t++) { const p = place(0.9, 0.82); if (!p) break;
+    const sp = I.species[Math.floor(r() * I.species.length)], variants = TREE[sp];
+    const e = addMesh(ent, variants[Math.floor(r() * variants.length)], matVC); const s = 0.75 + r() * 0.55;
+    e.setLocalPosition(p[0], p[1] - 0.1, p[2]); e.setLocalScale(s, s, s); const ry = r() * 360; e.setLocalEulerAngles(0, ry, 0);
+    swayers.push({ e, ry, ph: r() * TAU, amp: sp === 'pine' ? 1.5 : 2.6 }); }
+
+  // pond water + stream + waterfall
+  if (I.pond) {
+    const wm = new MB(5); wm.prism(mat([pcx, pondH - 0.12, pcz]), 14, pr * 1.06, pr * 1.06, 0.01, [1, 1, 1], { top: true });
+    const we = new pc.Entity(); const mi = new pc.MeshInstance(wm.mesh(), matWater); we.addComponent('render', { meshInstances: [mi], castShadows: false }); ent.addChild(we);
+    const dir = V(Math.cos(pa), 0, Math.sin(pa)), side = V(-dir.z, 0, dir.x), rim = I.outline(pa);
+    const pts = []; const r0 = Math.hypot(pcx, pcz) + pr * 0.7;
+    for (let k = 0; k <= 6; k++) { const rr = lerp(r0, rim * 0.995, k / 6), x = dir.x * rr, z = dir.z * rr; pts.push([x, k === 0 ? pondH - 0.08 : Math.max(I.height(x, z), 0) + 0.18, z]); }
+    const Hd = depth + 16;
+    for (let k = 1; k <= 22; k++) { const s = k / 22, rr = rim + 0.3 + 1.6 * Math.pow(s, 0.35); pts.push([dir.x * rr, -Hd * Math.pow(s, 1.25), dir.z * rr]); }
+    const P = [], U = [], IDX = []; let L = 0;
+    pts.forEach((p, k) => { if (k) L += Math.hypot(p[0] - pts[k - 1][0], p[1] - pts[k - 1][1], p[2] - pts[k - 1][2]);
+      const w = k <= 6 ? 0.6 + k * 0.08 : 1.1 + (k - 6) * 0.09;
+      P.push(p[0] - side.x * w, p[1], p[2] - side.z * w, p[0] + side.x * w, p[1], p[2] + side.z * w); U.push(0, L, 1, L);
+      if (k) { const b = (k - 1) * 2; IDX.push(b, b + 1, b + 3, b, b + 3, b + 2); } });
+    const m = new pc.Mesh(device); m.setPositions(new Float32Array(P)); m.setUvs(0, new Float32Array(U)); m.setIndices(new Uint32Array(IDX)); m.update();
+    const wfe = addMesh(ent, m, waterfallMat, { cast: false, receive: false }); wfe.render.meshInstances[0].setParameter('uLen', L);
+    const end = pts[pts.length - 1];
+    for (let i = 0; i < (SMALL ? 14 : 28); i++) addSprite(spritesA, [I.pos[0] + end[0] + (R0() - 0.5) * 3, I.pos[1] + end[1] + 3 + R0() * 4, I.pos[2] + end[2] + (R0() - 0.5) * 3], 0, [0.05 + R0() * 0.05, 5, 3.0, 0.32]);
+    for (let i = 0; i < 6; i++) { const q = pts[7]; addSprite(spritesA, [I.pos[0] + q[0], I.pos[1] + q[1] - 1, I.pos[2] + q[2]], 0, [0.25 + R0() * 0.1, 1.5, 0.7, 0.35]); }
+  }
+  // fireflies
+  for (let i = 0; i < R * (SMALL ? 1.2 : 2.5); i++) { const a = R0() * TAU, rr = I.outline(a) * Math.sqrt(R0()) * 0.85, x = Math.cos(a) * rr, z = Math.sin(a) * rr;
+    addSprite(spritesB, [I.pos[0] + x, I.pos[1] + I.height(x, z) + 0.6 + R0() * 1.6, I.pos[2] + z], 1, [0, 0, 0, 0]); }
+}
+ISL.forEach(buildIsland);
+
+// ---------- rope bridges ----------
+const bridgeMesh = new pc.Mesh(device);
+function edgePoint(I, toward) { const lp = [toward[0] - I.ent.getLocalPosition().x, toward[2] - I.ent.getLocalPosition().z]; const a = Math.atan2(lp[1], lp[0]);
+  const rr = I.outline(a) * 0.9, x = Math.cos(a) * rr, z = Math.sin(a) * rr, p = I.ent.getLocalPosition(), s = I.ent.getLocalScale();
+  return [p.x + x, p.y + (I.height(x, z) + 0.05) * s.y, p.z + z]; }
+function rebuildBridges() {
+  const mb = new MB(77), Mi = new pc.Mat4();
+  for (const [ia, ib] of BRIDGES) { const A = ISL[ia], B = ISL[ib], pa = A.ent.getLocalPosition(), pb = B.ent.getLocalPosition();
+    const a = edgePoint(A, [pb.x, pb.y, pb.z]), b = edgePoint(B, [pa.x, pa.y, pa.z]);
+    const len = Math.hypot(b[0] - a[0], b[2] - a[2]), n = Math.max(6, Math.round(len / 0.42)), dir = V(b[0] - a[0], 0, b[2] - a[2]).normalize(), yaw = Math.atan2(dir.x, dir.z) * 180 / Math.PI;
+    const at = t => [lerp(a[0], b[0], t), lerp(a[1], b[1], t) - Math.sin(Math.PI * t) * len * 0.1, lerp(a[2], b[2], t)];
+    for (let i = 0; i <= n; i++) { const t = i / n, p = at(t), p2 = at(Math.min(1, t + 0.01)), p1 = at(Math.max(0, t - 0.01));
+      const pitch = -Math.atan2(p2[1] - p1[1], Math.hypot(p2[0] - p1[0], p2[2] - p1[2])) * 180 / Math.PI;
+      mb.box(mat([p[0], p[1] - 0.08, p[2]], [pitch, yaw, (hash2(i, ia) - 0.5) * 6], [1.1, 0.09, 0.3]), hash2(i, ib) > 0.5 ? [0.62, 0.45, 0.3] : [0.55, 0.38, 0.25]); }
+    for (const sd of [-0.58, 0.58]) { const off = [dir.z * sd, 0, -dir.x * sd];
+      for (const [p, t] of [[a, 0], [b, 1]]) mb.prism(mat([p[0] + off[0], p[1] - 0.3, p[2] + off[2]]), 5, 0.08, 0.07, 1.3, [0.45, 0.32, 0.22]);
+      for (let i = 0; i < n; i++) { const p = at(i / n), q = at((i + 1) / n), A1 = [p[0] + off[0], p[1] + 0.85 + Math.sin(Math.PI * i / n) * len * 0.03, p[2] + off[2]], B1 = [q[0] + off[0], q[1] + 0.85 + Math.sin(Math.PI * (i + 1) / n) * len * 0.03, q[2] + off[2]];
+        const d = V(B1[0] - A1[0], B1[1] - A1[1], B1[2] - A1[2]); mb.prism(matDir(A1, d, [1, d.length(), 1]), 4, 0.035, 0.035, 1, [0.7, 0.58, 0.4], { top: false });
+        if (i % 2 === 0) { const dv = V(0, -(A1[1] - p[1] + 0.05), 0); mb.prism(matDir(A1, V(0, -1, 0), [1, -dv.y, 1]), 3, 0.02, 0.02, 1, [0.7, 0.58, 0.4], { top: false }); } } } }
+  return mb.write(bridgeMesh);
+}
+rebuildBridges(); addMesh(world, bridgeMesh, matVC);
+
+// ---------- clouds ----------
+const clouds = [];
+function cloud(r, y, s, speed) { const e = addMesh(world, CLOUDS[Math.floor(R0() * CLOUDS.length)], matCloud, { cast: false });
+  e.setLocalScale(s, s, s); const c = { e, a: R0() * TAU, r, y, speed, rot: R0() * 360 }; clouds.push(c); return c; }
+for (let i = 0; i < (SMALL ? 8 : 14); i++) cloud(55 + R0() * 90, 14 + R0() * 22, 1.6 + R0() * 1.8, 0.006 + R0() * 0.008);
+for (let i = 0; i < (SMALL ? 6 : 12); i++) cloud(38 + R0() * 22, -12 + R0() * 9, 0.8 + R0() * 0.9, 0.01 + R0() * 0.01);
+for (let i = 0; i < (SMALL ? 14 : 30); i++) cloud(R0() * 170, -42 - R0() * 14, 3 + R0() * 3.5, 0.003 + R0() * 0.004);
+
+// ---------- balloon + airship ----------
+const balloon = new pc.Entity(); world.addChild(balloon);
+{ const mb = new MB(91), C = [[0.9, 0.3, 0.25], [0.98, 0.82, 0.4], [0.95, 0.93, 0.86], [0.3, 0.55, 0.7]];
+  mb.lathe(mat([0, 0, 0]), [[0.35, 0], [0.9, 0.55], [1.5, 1.45], [1.75, 2.45], [1.62, 3.35], [1.15, 4.05], [0.5, 4.38], [0, 4.45]], 14, (k, i) => C[i % 2 ? 1 : (i % 4 ? 0 : 3)]);
+  mb.box(mat([0, -1.7, 0], null, [0.75, 0.6, 0.75]), [0.55, 0.38, 0.22]);
+  for (const [x, z] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) { const A = [x * 0.33, -1.1, z * 0.33], d = V(x * 0.0, 1.15, z * 0.0).add(V(x * 0.02, 0, z * 0.02)); mb.prism(matDir(A, d, [1, d.length(), 1]), 3, 0.02, 0.02, 1, [0.3, 0.25, 0.2], { top: false }); }
+  addMesh(balloon, mb.mesh(), matVC); balloon.setLocalScale(1.1, 1.1, 1.1); }
+const airship = new pc.Entity(); world.addChild(airship); let prop;
+{ const mb = new MB(92), prof = []; for (let k = 0; k <= 10; k++) { const y = -4 + k * 0.8; prof.push([1.35 * Math.sqrt(Math.max(0, 1 - (y / 4) ** 2)) * (y < 0 ? 1 : 1 - 0.1 * y / 4), y]); }
+  const Rx = mat([0, 0, 0], [90, 0, 0]);
+  mb.lathe(Rx, prof, 12, (k, i) => (k === 4 || k === 5) ? [0.3, 0.6, 0.6] : [0.95, 0.9, 0.8]);
+  for (let f = 0; f < 4; f++) mb.box(mul(mat([0, 0, -3.1], [0, 0, f * 90 + 45]), mat([0, 0.3, 0], null, [0.08, 1.4, 1.3])), [0.8, 0.3, 0.25]);
+  mb.box(mat([0, -1.75, 0.2], null, [0.7, 0.55, 1.8]), [0.55, 0.4, 0.3]);
+  mb.box(mat([0, -1.35, 0.2], null, [0.06, 0.3, 0.06]), [0.3, 0.3, 0.3]);
+  addMesh(airship, mb.mesh(), matVC);
+  const wm = new MB(93); for (let i = 0; i < 3; i++) wm.box(mat([0.36, -1.55, -0.3 + i * 0.5], null, [0.03, 0.2, 0.25]), [1, 0.8, 0.5]), wm.box(mat([-0.36, -1.55, -0.3 + i * 0.5], null, [0.03, 0.2, 0.25]), [1, 0.8, 0.5]);
+  addMesh(airship, wm.mesh(), matWindow, { cast: false });
+  const pm = new MB(94); pm.box(mat([0, -0.9, 0], null, [0.12, 1.8, 0.05]), [0.35, 0.28, 0.22]);
+  prop = addMesh(airship, pm.mesh(), matVC); prop.setLocalPosition(0, 0, -4.15); }
+
+// ---------- birds ----------
+const flocks = [[0, 12, 0, 18, 0.12], [-28, 14, -6, 9, -0.16], [31, 9, 10, 10, 0.18], [5, 4, -27, 9, -0.14]];
+for (const [cx, cy, cz, rad, sp] of flocks) for (let i = 0; i < (SMALL ? 6 : 11); i++)
+  addSprite(spritesA, [cx + (R0() - 0.5) * 4, cy + (R0() - 0.5) * 2.5, cz + (R0() - 0.5) * 4], 2, [rad + (R0() - 0.5) * 2, sp * (0.95 + R0() * 0.1), 0.6, R0() * 0.6]);
+// burst particles
+for (let i = 0; i < (SMALL ? 40 : 80); i++) { const d = V(R0() - 0.5, R0() * 0.9 + 0.2, R0() - 0.5).normalize(); addSprite(spritesA, [0, 0, 0], 3, [d.x, d.y, d.z, 2 + R0() * 3]); }
+for (let i = 0; i < 12; i++) { const a = R0() * TAU, d = V(Math.cos(a), 0.3 + R0() * 0.5, Math.sin(a)).normalize(); addSprite(spritesA, [0, 0, 0], 4, [d.x, d.y, d.z, 3 + R0() * 2.5]); }
+addMesh(app.root, spriteMesh(spritesA), spriteMatA, { cast: false, receive: false, nocull: true });
+addMesh(app.root, spriteMesh(spritesB), spriteMatB, { cast: false, receive: false, nocull: true });
+
+// ---------- post: tone mapping, bloom, vignette ----------
+const frame = new pc.CameraFrame(app, cam.camera);
+frame.rendering.toneMapping = pc.TONEMAP_NEUTRAL;
+frame.rendering.samples = SMALL ? 1 : 4;
+frame.bloom.intensity = 0.025;
+frame.bloom.blurLevel = 14;
+frame.vignette.intensity = 0.5; frame.vignette.inner = 0.45; frame.vignette.outer = 1.1; frame.vignette.curvature = 0.6;
+frame.grading.enabled = true; frame.grading.saturation = 1.12; frame.grading.contrast = 1.04; frame.grading.brightness = 1.0;
+frame.update();
+
+// ---------- time of day ----------
+let theta = location.hash ? parseFloat(location.hash.slice(1)) || 2.35 : 2.35; // golden hour, sun descending
+const PAL = {
+  top: { day: [0.24, 0.5, 0.88], set: [0.16, 0.22, 0.55], night: [0.03, 0.05, 0.17] },
+  hor: { day: [1.0, 0.82, 0.68], set: [1.0, 0.56, 0.38], night: [0.13, 0.15, 0.34] },
+  bot: { day: [0.42, 0.58, 0.82], set: [0.42, 0.36, 0.62], night: [0.03, 0.03, 0.08] },
+  sun: { day: [1.0, 0.88, 0.7], set: [1.0, 0.66, 0.42], night: [0.55, 0.65, 1.0] },
+  amb: { day: [0.48, 0.5, 0.62], set: [0.58, 0.47, 0.6], night: [0.22, 0.26, 0.45] },
+};
+function pal(k, d, n) { const p = PAL[k]; return mix3(mix3(p.set, p.day, d), p.night, n); }
+const tmpQ = new pc.Quat(), env = {};
+function updateSky(t) {
+  const el = 0.48 * Math.sin(theta) - 0.04, az = 0.9 + theta * 0.25;
+  const sd = V(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az));
+  const day = sstep(0.04, 0.35, sd.y), night = 1 - sstep(-0.2, 0.02, sd.y);
+  const top = pal('top', day, night), hor = pal('hor', day, night), bot = pal('bot', day, night), amb = pal('amb', day, night);
+  const sunC = pal('sun', day, night);
+  skyMat.setParameter('uTop', top); skyMat.setParameter('uHorizon', hor); skyMat.setParameter('uBottom', bot);
+  skyMat.setParameter('uSunDir', [sd.x, sd.y, sd.z]); skyMat.setParameter('uSunCol', mix3([1, 0.6, 0.35], [1, 0.9, 0.75], day));
+  skyMat.setParameter('uNight', night); skyMat.setParameter('uTime', t); skyMat.setParameter('uSunVis', sstep(-0.12, 0.0, sd.y));
+  // light: sun above, moon below
+  const ld = sd.y > -0.02 ? sd.clone() : sd.clone().mulScalar(-1); if (ld.y < 0.12) ld.y = 0.12; ld.normalize();
+  sun.setRotation(tmpQ.setFromDirections(V(0, -1, 0), ld.clone().mulScalar(-1)));
+  const sunI = night > 0.5 ? 1.0 * (night - 0.5) * 2 : (1 - night * 2) * (0.6 + 1.6 * sstep(-0.03, 0.25, sd.y));
+  sun.light.color = new pc.Color(...sunC); sun.light.intensity = sunI;
+  app.scene.ambientLight = new pc.Color(...amb);
+  const fog = mix3(hor, top, 0.25); app.scene.fog.color = new pc.Color(...fog);
+  matCloud.emissive = new pc.Color(...mix3(hor, [0.8, 0.8, 0.85], 0.4).map(x => x * (0.35 - night * 0.22))); matCloud.update();
+  matWindow.emissiveIntensity = 0.8 + night * 3.2 + (1 - day) * 1.0; matWindow.update();
+  matCrystal.emissiveIntensity = 0.15 + night * 1.6; matCrystal.update();
+  matWater.emissive = new pc.Color(...mix3(hor, top, 0.6).map(x => x * 0.35)); matWater.update();
+  const light = amb.map((x, i) => Math.min(1.2, x * 1.2 + sunC[i] * sunI * 0.3));
+  const fogD = 0.0045;
+  for (const m of [waterfallMat, spriteMatA, spriteMatB]) { m.setParameter('uLight', light); m.setParameter('uFog', fog); m.setParameter('uFogD', fogD); m.setParameter('uTime', t); m.setParameter('uNight', night); }
+  beamMat.setParameter('uI', 0.03 + night * 0.25);
+  rim.light.color = new pc.Color(...mix3(hor, [0.7, 0.8, 1], night)); rim.light.intensity = 0.55 * (1 - night * 0.5);
+  env.night = night;
+}
+
+// ---------- camera control ----------
+const camS = { yaw: 0.5, pitch: 0.17, dist: SMALL ? 95 : 78, vy: 0, vp: 0, idle: 99 };
+const target = V(0, -3, 0);
+let down = null;
+canvas.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, moved: false }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => { if (!down) return; const dx = e.clientX - down.lx, dy = e.clientY - down.ly; down.lx = e.clientX; down.ly = e.clientY;
+  if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) down.moved = true;
+  if (down.moved) { camS.vy = -dx * 0.005; camS.vp = dy * 0.004; camS.yaw += camS.vy; camS.pitch += camS.vp; camS.idle = 0; } });
+canvas.addEventListener('pointerup', e => { if (down && !down.moved) pick(e.clientX, e.clientY); down = null; });
+canvas.addEventListener('pointercancel', () => { down = null; });
+canvas.addEventListener('wheel', e => { e.preventDefault(); theta += e.deltaY * 0.0015; }, { passive: false });
+
+let burstStart = -99; const burstO = V(0, 0, 0);
+function pick(x, y) {
+  const near = cam.camera.screenToWorld(x, y, cam.camera.nearClip), far = cam.camera.screenToWorld(x, y, cam.camera.farClip);
+  const d = far.clone().sub(near).normalize(); let best = null, bt = 1e9;
+  for (const I of ISL) { const p = I.ent.getPosition();
+    for (const [oy, rad] of [[0.5, I.R * 0.95], [-I.R * 0.55, I.R * 0.75]]) { const c = V(p.x, p.y + oy, p.z), oc = near.clone().sub(c);
+      const b = oc.dot(d), cc = oc.dot(oc) - rad * rad, h = b * b - cc; if (h < 0) continue; const t = -b - Math.sqrt(h); if (t > 0 && t < bt) { bt = t; best = I; } } }
+  if (!best) return;
+  best.bounce = now; const p = best.ent.getPosition(); burstO.set(p.x, p.y + best.height(0, 0) + 1.5, p.z); burstStart = now;
+}
+
+// ---------- loop ----------
+let now = 0;
+app.on('update', dt => {
+  dt = Math.min(dt, 0.05); now += dt;
+  theta += dt * TAU / 150;
+  updateSky(now);
+  // camera
+  camS.idle += dt;
+  if (!down) { camS.vy *= Math.pow(0.04, dt); camS.vp *= Math.pow(0.04, dt); camS.yaw += camS.vy; camS.pitch += camS.vp; }
+  const auto = sstep(2, 5, camS.idle); camS.yaw += dt * 0.045 * auto;
+  camS.pitch = Math.min(0.85, Math.max(-0.25, camS.pitch));
+  const ty = target.y + Math.sin(now * 0.35) * 0.8, cp = Math.cos(camS.pitch);
+  const cpos = V(Math.sin(camS.yaw) * cp * camS.dist, ty + Math.sin(camS.pitch) * camS.dist + Math.sin(now * 0.5) * 0.4, Math.cos(camS.yaw) * cp * camS.dist);
+  cam.setPosition(cpos); cam.lookAt(V(0, ty, 0));
+  sky.setPosition(cpos);
+  const back = V(-cpos.x, 0, -cpos.z).normalize(); const rd = V(back.x, -0.35, back.z).normalize().mulScalar(-1);
+  rim.setRotation(tmpQ.setFromDirections(V(0, -1, 0), rd));
+  // islands: float + bounce
+  let anyB = false;
+  for (const I of ISL) { const tb = I.bounce !== undefined ? now - I.bounce : 99; let off = 0, sq = 1;
+    if (tb < 2.5) { anyB = true; off = Math.sin(tb * 9) * Math.exp(-tb * 2.6) * 0.9; sq = 1 - Math.sin(tb * 9 + 0.6) * Math.exp(-tb * 3) * 0.06; }
+    I.ent.setLocalPosition(I.pos[0], I.pos[1] + off, I.pos[2]); I.ent.setLocalScale(1 / Math.sqrt(sq), sq, 1 / Math.sqrt(sq)); }
+  if (anyB || bridgeDirty) { rebuildBridges(); bridgeDirty = anyB; }
+  spriteMatA.setParameter('uBurstT', now - burstStart); spriteMatA.setParameter('uBurstO', [burstO.x, burstO.y, burstO.z]);
+  // wind
+  for (const s of swayers) { const w = Math.sin(now * 1.3 + s.ph) * s.amp + Math.sin(now * 2.9 + s.ph * 2) * s.amp * 0.3;
+    s.e.setLocalEulerAngles(w, s.ry, w * 0.6); }
+  for (const s of spinners) { if (s.axis === 'z') s.e.rotateLocal(0, 0, s.speed * dt); else s.e.rotateLocal(0, s.speed * dt, 0); }
+  // clouds
+  for (const c of clouds) { c.a += c.speed * dt; c.e.setLocalPosition(Math.cos(c.a) * c.r, c.y + Math.sin(now * 0.2 + c.r) * 0.5, Math.sin(c.a) * c.r); c.e.setLocalEulerAngles(0, c.rot - c.a * 57.3, 0); }
+  // balloon, airship
+  const ba = now * 0.025 + 1.0; balloon.setLocalPosition(Math.cos(ba) * 40, 11 + Math.sin(now * 0.4) * 1.2, Math.sin(ba) * 40); balloon.setLocalEulerAngles(Math.sin(now * 0.7) * 2, now * 4, Math.cos(now * 0.6) * 2);
+  const aa = -now * 0.03 + 4.0, ap = V(Math.cos(aa) * 58, 19 + Math.sin(now * 0.3) * 1.5, Math.sin(aa) * 40), an = V(Math.cos(aa - 0.01) * 58, 0, Math.sin(aa - 0.01) * 40);
+  airship.setLocalPosition(ap); airship.setLocalEulerAngles(Math.sin(now * 0.5) * 2, Math.atan2(an.x - ap.x, an.z - ap.z) * 57.3, 0);
+  prop.rotateLocal(0, 0, 900 * dt);
+});
+let bridgeDirty = false;
+updateSky(0);
+app.start();
+</script>
+</body>
+</html>

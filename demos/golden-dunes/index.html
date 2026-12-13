@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Golden Dunes — Three Wonders</title>
+<meta name="demo:title" content="Golden Dunes">
+<meta name="demo:description" content="Wind-carved sand dunes at golden hour, with drifting sand and long shadows.">
+<meta name="demo:tags" content="Procedural terrain, Custom shaders">
+<meta name="demo:engine" content="playcanvas">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .ui { position: fixed; pointer-events: none; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  #back { top: 18px; left: 22px; pointer-events: auto; color: rgba(255,255,255,0.8); text-decoration: none; font-size: 14px; letter-spacing: 0.06em; }
+  #back:hover { color: #fff; }
+  #title { left: 24px; bottom: 22px; }
+  #title h1 { margin: 0; font-weight: 200; font-size: clamp(26px, 4.4vw, 52px); letter-spacing: 0.32em; text-transform: uppercase; color: rgba(255,255,255,0.9); }
+  #title p { margin: 8px 0 0 3px; font-size: 13px; letter-spacing: 0.05em; color: rgba(255,255,255,0.55); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="title" class="ui"><h1>Golden Dunes</h1><p>Drag to look around · scroll for time of day · click for a gust of wind</p></div>
+<script type="module">
+import * as pc from 'https://cdn.jsdelivr.net/npm/playcanvas@2.24.4/build/playcanvas.mjs';
+
+const MOBILE = innerWidth < 700;
+const DEG = Math.PI / 180;
+const canvas = document.getElementById('c');
+const app = new pc.Application(canvas, { graphicsDeviceOptions: { antialias: false, alpha: false } });
+const device = app.graphicsDevice;
+device.maxPixelRatio = Math.min(window.devicePixelRatio || 1, MOBILE ? 1.5 : 2);
+app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
+app.setCanvasResolution(pc.RESOLUTION_AUTO);
+window.addEventListener('resize', () => app.resizeCanvas());
+
+// ---------------------------------------------------------------- CPU noise + dune height field
+const hash2 = (x, z) => {
+  let h = Math.imul(x, 374761393) + Math.imul(z, 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+};
+function vnoise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z), fx = x - ix, fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx), uz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz), b = hash2(ix + 1, iz), c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+  return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+function fbm(x, z, oct) {
+  let s = 0, a = 0.5, n = 0;
+  for (let i = 0; i < oct; i++) { s += a * vnoise(x, z); n += a; x = x * 2.03 + 17.1; z = z * 2.03 - 9.7; a *= 0.5; }
+  return s / n;
+}
+const smooth = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+const lerp = (a, b, t) => a + (b - a) * t;
+const WIND = [-0.8, 0.6]; { const l = Math.hypot(...WIND); WIND[0] /= l; WIND[1] /= l; } // sand blows toward +z
+const W2 = [0.45, 0.89];
+function profile(ph, a) { // asymmetric dune: gentle windward rise, sharp crest, steep slip face
+  const t = ph - Math.floor(ph);
+  if (t < a) { const u = t / a; return u * u * (1.6 - 0.6 * u); }
+  const u = (t - a) / (1 - a); return (1 - u) * (1 - u);
+}
+function height(x, z) {
+  const swell = (fbm(x * 0.0007, z * 0.0007, 3) - 0.5) * 70;
+  const r = Math.hypot(x * 0.85, (z + 200) * 1.0);
+  const fade = smooth(1650, 950, r);
+  if (fade <= 0) return swell;
+  const wx = (fbm(x * 0.0019, z * 0.0019, 2) - 0.5) * 170;
+  const wz = (fbm(x * 0.0019 + 31.7, z * 0.0019 - 12.3, 2) - 0.5) * 170;
+  const px = x + wx, pz = z + wz;
+  const s = px * WIND[0] + pz * WIND[1], c = -px * WIND[1] + pz * WIND[0];
+  const ph = s / 235 + (vnoise(c * 0.0042, 3.1) - 0.5) * 1.3;
+  const amp = 21 * (0.45 + 0.85 * vnoise(c * 0.0036 + 5.0, Math.floor(ph) * 7.13));
+  const p1 = profile(ph, 0.72) * amp;
+  const s2 = px * W2[0] + pz * W2[1];
+  const p2 = profile(s2 / 88 + vnoise(px * 0.01, pz * 0.01) * 0.8, 0.68) * 4.5 * (1 - profile(ph, 0.72) * 0.7);
+  return swell + fade * (p1 + p2);
+}
+
+// ---------------------------------------------------------------- terrain grid (dense core, geometric outskirts)
+function axis(min, max, step, growth, outer) {
+  const a = [];
+  for (let v = min; v <= max + 1e-6; v += step) a.push(v);
+  let s = step, v = min; const lo = [];
+  while (v > min - outer) { s *= growth; v -= s; lo.push(v); }
+  s = step; v = a[a.length - 1]; const hi = [];
+  while (v < max + outer) { s *= growth; v += s; hi.push(v); }
+  return lo.reverse().concat(a, hi);
+}
+const STEP = MOBILE ? 7 : 4, GROW = MOBILE ? 1.07 : 1.045;
+const XS = axis(-660, 660, STEP, GROW, 6500), ZS = axis(-660, 300, STEP, GROW, 6500);
+const NX = XS.length, NZ = ZS.length, NV = NX * NZ;
+const H = new Float32Array(NV);
+for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) H[j * NX + i] = height(XS[i], ZS[j]);
+
+const pos = new Float32Array(NV * 3), nrm = new Float32Array(NV * 3), uv = new Float32Array(NV * 2);
+for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
+  const k = j * NX + i;
+  pos[k * 3] = XS[i]; pos[k * 3 + 1] = H[k]; pos[k * 3 + 2] = ZS[j];
+  const i0 = Math.max(i - 1, 0), i1 = Math.min(i + 1, NX - 1), j0 = Math.max(j - 1, 0), j1 = Math.min(j + 1, NZ - 1);
+  const dx = (H[j * NX + i1] - H[j * NX + i0]) / (XS[i1] - XS[i0]);
+  const dz = (H[j1 * NX + i] - H[j0 * NX + i]) / (ZS[j1] - ZS[j0]);
+  const l = Math.hypot(dx, 1, dz);
+  nrm[k * 3] = -dx / l; nrm[k * 3 + 1] = 1 / l; nrm[k * 3 + 2] = -dz / l;
+  uv[k * 2] = (i + 0.5) / NX; uv[k * 2 + 1] = (j + 0.5) / NZ;
+}
+const idx = new Uint32Array((NX - 1) * (NZ - 1) * 6);
+{ let n = 0; for (let j = 0; j < NZ - 1; j++) for (let i = 0; i < NX - 1; i++) {
+  const a = j * NX + i, b = a + 1, c = a + NX, d = c + 1;
+  idx[n++] = a; idx[n++] = c; idx[n++] = b; idx[n++] = b; idx[n++] = c; idx[n++] = d;
+} }
+
+// helper height map (uniform 8 m) for marching soft shadows towards the sun / moon
+const HS = 8, HX0 = -1500, HZ0 = -1750, HNX = 376, HNZ = 290;
+const HM = new Float32Array(HNX * HNZ);
+for (let j = 0; j < HNZ; j++) for (let i = 0; i < HNX; i++) HM[j * HNX + i] = height(HX0 + i * HS, HZ0 + j * HS);
+function hm(x, z) {
+  const fx = (x - HX0) / HS, fz = (z - HZ0) / HS;
+  const i = Math.floor(fx), j = Math.floor(fz);
+  if (i < 0 || j < 0 || i >= HNX - 1 || j >= HNZ - 1) return -1e9;
+  const tx = fx - i, tz = fz - j, k = j * HNX + i;
+  const a = HM[k], b = HM[k + 1], c = HM[k + HNX], d = HM[k + HNX + 1];
+  return a + (b - a) * tx + (c - a) * tz + (a - b - c + d) * tx * tz;
+}
+const shadowTex = new pc.Texture(device, { width: NX, height: NZ, format: pc.PIXELFORMAT_R8, mipmaps: false,
+  minFilter: pc.FILTER_LINEAR, magFilter: pc.FILTER_LINEAR, addressU: pc.ADDRESS_CLAMP_TO_EDGE, addressV: pc.ADDRESS_CLAMP_TO_EDGE });
+const shadowBuf = new Uint8Array(NV);
+let shadowJob = null, shadowDir = null;
+function shadowRows(job, rows) {
+  const { lx, lz, tanE } = job;
+  const end = Math.min(job.row + rows, NZ);
+  for (let j = job.row; j < end; j++) for (let i = 0; i < NX; i++) {
+    const k = j * NX + i, x = XS[i], z = ZS[j];
+    if (x < HX0 || x > HX0 + HS * (HNX - 1) || z < HZ0 || z > HZ0 + HS * (HNZ - 1)) { shadowBuf[k] = 255; continue; }
+    const h0 = H[k] + 0.4;
+    let t = 2, res = 1;
+    for (let s = 0; s < 46; s++) {
+      const th = hm(x + lx * t, z + lz * t);
+      if (th < -1e8) break;
+      res = Math.min(res, 16 * (h0 + t * tanE - th) / t);
+      if (res < -0.3) break;
+      t += 1 + t * 0.09;
+    }
+    const v = Math.min(Math.max((res + 0.15) / 1.15, 0), 1);
+    shadowBuf[k] = Math.round(v * v * (3 - 2 * v) * 255);
+  }
+  job.row = end;
+  if (end >= NZ) { const d = shadowTex.lock(); d.set(shadowBuf); shadowTex.unlock(); return true; }
+  return false;
+}
+function startShadow(dir) {
+  const hl = Math.hypot(dir[0], dir[2]);
+  shadowJob = { lx: dir[0] / hl, lz: dir[2] / hl, tanE: Math.max(dir[1], 0.01) / hl, row: 0 };
+  shadowDir = dir.slice();
+}
+
+// ---------------------------------------------------------------- shared GLSL
+const COMMON = `
+uniform vec3 view_position;
+uniform vec3 uSunDir, uSunCol, uMoonDir, uMoonCol, uZenith, uHorizon, uGlow, uSkyAmb, uGroundAmb;
+uniform float uTime, uGust, uFogK, uStars, uKeyMoon;
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec3 hash32(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); p3 += dot(p3, p3.yxz + 33.33); return fract((p3.xxy + p3.yzz) * p3.zyx); }
+vec3 hash33(vec3 p3){ p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973)); p3 += dot(p3, p3.yxz + 33.33); return fract((p3.xxy + p3.yxx) * p3.zyx); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+  return mix(mix(hash12(i), hash12(i+vec2(1,0)), f.x), mix(hash12(i+vec2(0,1)), hash12(i+vec2(1,1)), f.x), f.y); }
+vec3 skyBase(vec3 d){
+  float el = d.y;
+  float up = clamp(el, 0.0, 1.0);
+  vec3 c = mix(uZenith, uHorizon, pow(1.0 - up, 4.5));
+  float mu = max(dot(d, uSunDir), 0.0);
+  float az = max(dot(normalize(d.xz + 1e-5), normalize(uSunDir.xz + 1e-5)), 0.0);
+  c += uGlow * (pow(az, 3.0) * pow(1.0 - up, 7.0) * 0.7 + pow(mu, 10.0) * 0.45 + pow(mu, 120.0) * 1.0);
+  float mm = max(dot(d, uMoonDir), 0.0);
+  c += uMoonCol * (pow(mm, 40.0) * 0.12 + pow(mm, 600.0) * 0.5);
+  if (el < 0.0) c = mix(c, uHorizon * 0.8, clamp(-el * 6.0, 0.0, 1.0));
+  return c;
+}
+vec3 fogApply(vec3 col, vec3 wp){
+  vec3 v = wp - view_position; float d = length(v); vec3 dir = v / max(d, 1e-3);
+  float hf = exp(-max(wp.y + 20.0, 0.0) * 0.006);
+  float f = 1.0 - exp(-d * uFogK * (0.45 + 0.55 * hf));
+  vec3 fc = skyBase(normalize(vec3(dir.x, max(dir.y, 0.0) * 0.4 + 0.015, dir.z)));
+  // wind-blown sand haze during gusts
+  float g = uGust * (1.0 - exp(-d / 90.0)) * (0.35 + 0.65 * vnoise(wp.xz * 0.012 + vec2(0.0, -uTime * 0.9)));
+  vec3 sandHaze = vec3(0.75, 0.45, 0.24) * (uSunCol * 0.35 + uSkyAmb * 1.2 + uGroundAmb);
+  col = mix(col, sandHaze, clamp(g * 0.55, 0.0, 0.8));
+  return mix(col, fc, f);
+}
+`;
+// the engine's uniform parser wants one uniform per declaration
+const splitU = (src) => src.replace(/uniform\s+(\w+)\s+([^;]+);/g, (m, t, names) => names.split(',').map((n) => `uniform ${t} ${n.trim()};`).join('\n'));
+const shaderMat = (name, vs, fs, attributes) => new pc.ShaderMaterial({ uniqueName: name, vertexGLSL: splitU(vs), fragmentGLSL: splitU(fs), attributes });
+
+// ---------------------------------------------------------------- sky dome
+const skyMat = shaderMat('GDSky', `
+attribute vec3 aPosition;
+uniform mat4 matrix_viewProjection;
+uniform vec3 view_position;
+varying vec3 vDir;
+void main(){ vDir = aPosition; gl_Position = matrix_viewProjection * vec4(view_position + aPosition * 15000.0, 1.0); }
+`, COMMON + `
+varying vec3 vDir;
+void main(){
+  vec3 d = normalize(vDir);
+  vec3 c = skyBase(d);
+  float mu = dot(d, uSunDir);
+  float R = 0.026;
+  float r = acos(clamp(mu, -1.0, 1.0)) / R;
+  float disk = 1.0 - smoothstep(0.96, 1.0, r);
+  c += uSunCol * vec3(1.0, 0.5, 0.2) * disk * (1.0 - 0.4 * r * r) * 1.6;
+  c += uSunCol * exp(-r * 0.7) * 0.18;
+  // moon
+  float mr = acos(clamp(dot(d, uMoonDir), -1.0, 1.0)) / 0.017;
+  if (mr < 1.0) {
+    vec2 q = vec2(dot(d, normalize(cross(uMoonDir, vec3(0,1,0)))), d.y - uMoonDir.y) / 0.017;
+    float lit = smoothstep(-0.25, 0.3, q.x * 0.8 + 0.35);
+    float crater = 0.85 + 0.15 * vnoise(q * 3.0 + 4.0);
+    c += uMoonCol * 9.0 * lit * crater * (1.0 - smoothstep(0.92, 1.0, mr));
+  }
+  // stars
+  if (uStars > 0.001 && d.y > -0.02) {
+    vec3 p = d * 300.0; vec3 cell = floor(p); vec3 h = hash33(cell);
+    vec3 sp = cell + 0.5 + (h - 0.5) * 0.6;
+    float st = smoothstep(0.42, 0.0, length(p - sp)) * step(0.86, h.x);
+    float tw = 0.6 + 0.4 * sin(uTime * (1.5 + h.y * 4.0) + h.z * 30.0);
+    vec3 sc = mix(vec3(0.7, 0.8, 1.0), vec3(1.0, 0.85, 0.7), h.z);
+    float bright = pow(h.y, 3.0) * 3.0 + 0.25;
+    c += sc * st * tw * bright * uStars * smoothstep(-0.02, 0.15, d.y);
+    // faint milky band
+    float band = exp(-pow(dot(d, normalize(vec3(0.5, 0.35, -0.8))) * 3.2, 2.0));
+    c += vec3(0.05, 0.06, 0.09) * band * (0.4 + 0.6 * vnoise(d.xz * 12.0 + d.y * 7.0)) * uStars;
+  }
+  gl_FragColor = vec4(c, 1.0);
+}
+`, { aPosition: pc.SEMANTIC_POSITION });
+skyMat.cull = pc.CULLFACE_NONE; skyMat.depthWrite = false; skyMat.update();
+const sky = new pc.Entity('sky');
+sky.addComponent('render', { meshInstances: [new pc.MeshInstance(pc.Mesh.fromGeometry(device, new pc.SphereGeometry({ radius: 1, latitudeBands: 48, longitudeBands: 64 })), skyMat)], layers: [pc.LAYERID_SKYBOX] });
+sky.render.meshInstances[0].cull = false;
+app.root.addChild(sky);
+
+// ---------------------------------------------------------------- sand terrain
+const sandMat = shaderMat('GDSand', `
+attribute vec3 aPosition; attribute vec3 aNormal; attribute vec2 aUv;
+uniform mat4 matrix_model, matrix_viewProjection;
+varying vec3 vW, vN; varying vec2 vUv;
+void main(){ vec4 w = matrix_model * vec4(aPosition, 1.0); vW = w.xyz; vN = aNormal; vUv = aUv; gl_Position = matrix_viewProjection * w; }
+`, COMMON + `
+uniform sampler2D uShadow;
+varying vec3 vW, vN; varying vec2 vUv;
+void main(){
+  vec3 N0 = normalize(vN);
+  vec3 toV = view_position - vW; float dist = length(toV); vec3 V = toV / dist;
+  float slope = 1.0 - N0.y;
+  // wind ripples: two scales, filtered by pixel footprint
+  vec2 p = vW.xz;
+  float warp = vnoise(p * 0.11) * 2.6 + vnoise(p * 0.43) * 0.7;
+  vec2 g1 = vec2(0.55, 3.1);
+  float ph1 = dot(p, g1) + warp * 3.0;
+  float ph2 = dot(p, vec2(-1.4, 9.0)) + warp * 6.0 + vnoise(p * 1.7) * 2.0;
+  float aa1 = 1.0 - smoothstep(0.3, 1.3, fwidth(ph1));
+  float aa2 = 1.0 - smoothstep(0.3, 1.3, fwidth(ph2));
+  float rip = (1.0 - smoothstep(0.12, 0.5, slope)) * (0.55 + 0.45 * vnoise(p * 0.05));
+  float d1 = cos(ph1) + 0.45 * cos(2.0 * ph1 + 0.7);
+  float d2 = cos(ph2);
+  vec2 gr = normalize(g1) * d1 * 0.2 * aa1 + normalize(vec2(-1.4, 9.0)) * d2 * 0.1 * aa2;
+  vec3 N = normalize(N0 - vec3(gr.x, 0.0, gr.y) * rip);
+  // albedo: warm sand, crests paler, wind streak variation
+  float big = vnoise(p * 0.004) * 0.6 + vnoise(p * 0.02) * 0.4;
+  vec3 alb = mix(vec3(0.6, 0.25, 0.08), vec3(0.72, 0.35, 0.12), big);
+  alb = mix(alb, vec3(0.8, 0.44, 0.2), smoothstep(8.0, 40.0, vW.y + 10.0 * big) * 0.5);
+  alb *= 0.92 + 0.16 * hash12(floor(p * 23.0));
+  alb = mix(alb, vec3(dot(alb, vec3(0.3, 0.5, 0.2))), uStars * 0.75); // night vision desaturates
+  float sh = texture2D(uShadow, vUv).r;
+  float sunSh = mix(sh, 1.0, uKeyMoon), moonSh = mix(1.0, sh, uKeyMoon * 0.7);
+  // sun: wrapped diffuse with warm subsurface-like terminator
+  float ndl = dot(N, uSunDir);
+  float wrap = clamp((ndl + 0.3) / 1.3, 0.0, 1.0);
+  float term = smoothstep(0.0, 0.25, wrap) * (1.0 - smoothstep(0.25, 0.6, wrap));
+  vec3 sun = uSunCol * (pow(wrap, 1.5) + vec3(0.55, 0.18, 0.05) * term) * sunSh;
+  float fwd = pow(max(dot(-V, uSunDir), 0.0), 5.0);
+  float rim = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+  sun += uSunCol * vec3(1.0, 0.55, 0.25) * fwd * rim * 0.6 * sunSh;
+  // moon
+  float mdl = clamp((dot(N, uMoonDir) + 0.2) / 1.2, 0.0, 1.0);
+  vec3 moon = uMoonCol * mdl * moonSh;
+  vec3 amb = uSkyAmb * (0.6 + 0.4 * N.y) + uGroundAmb * (0.6 - 0.4 * N.y) * (0.5 + 0.5 * sh);
+  // bright sky around the low sun lights shadowed sand that faces it (keeps ripples readable in shade)
+  amb += uGlow * 0.4 * pow(max(dot(N, normalize(vec3(uSunDir.x, 0.25, uSunDir.z))) * 0.8 + 0.2, 0.0), 1.5);
+  vec3 col = alb * (sun + moon + amb);
+  // grain sparkle: random micro-facets, twinkle as the view moves
+  vec2 gp = p * 7.0;
+  vec2 cell = floor(gp);
+  vec3 h = hash32(cell);
+  float grain = smoothstep(0.32, 0.05, length(fract(gp) - 0.5 - (h.xy - 0.5) * 0.4));
+  vec3 gn = normalize(N + (hash32(cell + 19.7) - 0.5) * 1.6);
+  float fp = 1.0 - smoothstep(0.35, 0.9, length(fwidth(gp)));
+  float glS = pow(max(dot(gn, normalize(uSunDir + V)), 0.0), 900.0);
+  float glM = pow(max(dot(gn, normalize(uMoonDir + V)), 0.0), 900.0);
+  col += (uSunCol * glS * sunSh + uMoonCol * glM * moonSh * 3.0) * grain * step(0.55, h.z) * fp * 60.0;
+  col = fogApply(col, vW);
+  gl_FragColor = vec4(col, 1.0);
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aNormal: pc.SEMANTIC_NORMAL, aUv: pc.SEMANTIC_TEXCOORD0 });
+sandMat.setParameter('uShadow', shadowTex);
+sandMat.update();
+const tMesh = new pc.Mesh(device);
+tMesh.setPositions(pos); tMesh.setNormals(nrm); tMesh.setUvs(0, uv); tMesh.setIndices(idx); tMesh.update();
+const terrain = new pc.Entity('terrain');
+terrain.addComponent('render', { meshInstances: [new pc.MeshInstance(tMesh, sandMat)] });
+app.root.addChild(terrain);
+
+// ---------------------------------------------------------------- distant mesas
+const mesaMat = shaderMat('GDMesa', `
+attribute vec3 aPosition; attribute vec3 aNormal;
+uniform mat4 matrix_model, matrix_viewProjection;
+varying vec3 vW, vN;
+void main(){ vec4 w = matrix_model * vec4(aPosition, 1.0); vW = w.xyz; vN = aNormal; gl_Position = matrix_viewProjection * w; }
+`, COMMON + `
+varying vec3 vW, vN;
+void main(){
+  vec3 N = normalize(vN);
+  float strata = 0.5 + 0.5 * sin(vW.y * 0.21 + vnoise(vW.xz * 0.01) * 3.0);
+  vec3 alb = mix(vec3(0.42, 0.17, 0.08), vec3(0.58, 0.30, 0.15), strata);
+  float wrap = clamp((dot(N, uSunDir) + 0.2) / 1.2, 0.0, 1.0);
+  vec3 col = alb * (uSunCol * wrap + uMoonCol * clamp(dot(N, uMoonDir), 0.0, 1.0) + uSkyAmb * (0.5 + 0.5 * N.y) + uGroundAmb * 0.5);
+  gl_FragColor = vec4(mix(col, fogApply(col, vW), 0.82), 1.0); // a touch less haze so they read as silhouettes
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aNormal: pc.SEMANTIC_NORMAL });
+{
+  const P = [], I = [];
+  const mesas = [
+    [-3000, -3900, 330, 290], [-1500, -4700, 170, 230], [600, -4600, 420, 260], [1500, -4300, 110, 300],
+    [3600, -3800, 360, 240], [-4600, -2700, 300, 200], [-500, -3800, 70, 190], [2700, -5600, 600, 360], [-3800, -5600, 520, 320], [4900, -2200, 250, 170],
+  ];
+  const SEG = 48;
+  const prof = [[-60, 1.9], [0.08, 1.55], [0.42, 1.12], [0.5, 1.02], [0.93, 1.0], [1, 0.96]];
+  for (const [cx, cz, R, Hm] of mesas) {
+    const base = P.length / 3;
+    const rn = [];
+    for (let a = 0; a < SEG; a++) { const t = a / SEG * Math.PI * 2; rn.push(R * (0.45 + 1.0 * fbm(Math.cos(t) * 1.6 + cx * 0.01, Math.sin(t) * 1.6 + cz * 0.01, 2))); }
+    for (const [yf, rf] of prof) for (let a = 0; a < SEG; a++) {
+      const t = a / SEG * Math.PI * 2, y = yf < 0 ? yf : yf * Hm;
+      const r = rn[a] * rf * (1 + 0.06 * Math.sin(y * 0.3 + a * 2.3));
+      P.push(cx + Math.cos(t) * r, y + height(cx, cz) * 0, cz + Math.sin(t) * r);
+    }
+    for (let l = 0; l < prof.length - 1; l++) for (let a = 0; a < SEG; a++) {
+      const b = (a + 1) % SEG, i0 = base + l * SEG + a, i1 = base + l * SEG + b, i2 = i0 + SEG, i3 = i1 + SEG;
+      I.push(i0, i2, i1, i1, i2, i3);
+    }
+    const top = P.length / 3; P.push(cx, Hm, cz);
+    const ring = base + (prof.length - 1) * SEG;
+    for (let a = 0; a < SEG; a++) I.push(top, ring + (a + 1) % SEG, ring + a);
+  }
+  const m = new pc.Mesh(device);
+  m.setPositions(P); m.setNormals(pc.calculateNormals(P, I)); m.setIndices(I); m.update();
+  const e = new pc.Entity('mesas'); e.addComponent('render', { meshInstances: [new pc.MeshInstance(m, mesaMat)] });
+  app.root.addChild(e);
+}
+
+// ---------------------------------------------------------------- silhouettes: caravan + birds
+const silMat = shaderMat('GDSil', `
+attribute vec3 aPosition; attribute vec3 aNormal;
+uniform mat4 matrix_model, matrix_viewProjection;
+varying vec3 vW, vN;
+void main(){ vec4 w = matrix_model * vec4(aPosition, 1.0); vW = w.xyz; vN = normalize(mat3(matrix_model) * aNormal); gl_Position = matrix_viewProjection * w; }
+`, COMMON + `
+varying vec3 vW, vN;
+void main(){
+  vec3 N = normalize(vN); vec3 V = normalize(view_position - vW);
+  float rim = pow(1.0 - abs(dot(N, V)), 3.0) * (0.3 + 0.7 * max(dot(-V, uSunDir), 0.0));
+  vec3 col = vec3(0.03, 0.017, 0.01) * (uSkyAmb * 4.0 + 0.2) + uSunCol * (0.06 * max(dot(N, uSunDir), 0.0) + rim * 0.5) + uMoonCol * rim * 0.3;
+  gl_FragColor = vec4(fogApply(col, vW), 1.0);
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aNormal: pc.SEMANTIC_NORMAL });
+const GEO = { box: pc.Mesh.fromGeometry(device, new pc.BoxGeometry()), sphere: pc.Mesh.fromGeometry(device, new pc.SphereGeometry({ latitudeBands: 10, longitudeBands: 14 })),
+  cyl: pc.Mesh.fromGeometry(device, new pc.CylinderGeometry({ capSegments: 12 })), cone: pc.Mesh.fromGeometry(device, new pc.ConeGeometry({ capSegments: 12 })) };
+function part(parent, geo, p, s, r = [0, 0, 0]) {
+  const e = new pc.Entity();
+  e.addComponent('render', { meshInstances: [new pc.MeshInstance(GEO[geo], silMat)] });
+  e.setLocalPosition(...p); e.setLocalScale(...s); e.setLocalEulerAngles(...r);
+  parent.addChild(e); return e;
+}
+function pivot(parent, p) { const e = new pc.Entity(); e.setLocalPosition(...p); parent.addChild(e); return e; }
+function person(parent, p, sitting) {
+  const g = pivot(parent, p);
+  part(g, 'cone', [0, 0.85, 0], [0.55, 1.2, 0.5]);
+  part(g, 'sphere', [0.03, 1.6, 0], [0.26, 0.28, 0.26]);
+  part(g, 'sphere', [0.0, 1.66, 0], [0.34, 0.12, 0.34]);
+  const legs = [];
+  if (!sitting) for (const z of [-0.1, 0.1]) { const l = pivot(g, [0, 0.4, z]); part(l, 'box', [0, -0.2, 0], [0.12, 0.42, 0.12]); legs.push(l); }
+  else g.setLocalScale(0.85, 0.85, 0.85);
+  part(g, 'box', [0.28, 1.2, 0], [0.04, 1.5, 0.04], [0, 0, -12]); // staff
+  return { g, legs };
+}
+function camel(parent) {
+  const g = pivot(parent, [0, 0, 0]);
+  part(g, 'sphere', [0, 1.85, 0], [1.9, 0.95, 0.78]);
+  part(g, 'sphere', [-0.1, 2.35, 0], [0.95, 0.75, 0.62]);
+  part(g, 'box', [1.08, 2.25, 0], [0.32, 1.15, 0.3], [0, 0, -38]);
+  part(g, 'box', [1.5, 2.72, 0], [0.6, 0.28, 0.27], [0, 0, -8]);
+  part(g, 'box', [-0.98, 1.7, 0], [0.08, 0.6, 0.08], [0, 0, 12]);
+  const legs = [];
+  for (const [x, z] of [[0.62, 0.24], [0.62, -0.24], [-0.62, 0.24], [-0.62, -0.24]]) {
+    const l = pivot(g, [x, 1.55, z]); part(l, 'box', [0, -0.78, 0], [0.17, 1.58, 0.17]); legs.push(l);
+  }
+  return { g, legs };
+}
+function makeCaravan(n) {
+  const members = [];
+  for (let k = 0; k < n; k++) {
+    const root = pivot(app.root, [0, 0, 0]); root.setLocalScale(1.3, 1.3, 1.3);
+    const isCamel = k % 3 !== 0;
+    const m = isCamel ? camel(root) : person(root, [0, 0, 0], false);
+    if (isCamel && k % 2) person(m.g, [-0.1, 2.75, 0], true);
+    members.push({ root, legs: m.legs, camel: isCamel, z: null, y: null, off: k * 5.5 + (isCamel ? 0 : 1.5), phase: Math.random() * 6 });
+  }
+  return members;
+}
+const caravan = makeCaravan(MOBILE ? 7 : 10);
+let carFace = 0, carZ = null;
+const birds = [];
+for (let b = 0; b < 6; b++) {
+  const g = pivot(app.root, [0, 0, 0]);
+  part(g, 'box', [0, 0, 0], [0.5, 0.12, 0.14]);
+  const wl = pivot(g, [0, 0, 0.06]), wr = pivot(g, [0, 0, -0.06]);
+  part(wl, 'box', [0, 0, 0.5], [0.26, 0.03, 1.0]);
+  part(wr, 'box', [0, 0, -0.5], [0.26, 0.03, 1.0]);
+  g.setLocalScale(1.4, 1.4, 1.4);
+  birds.push({ g, wl, wr, r: 22 + Math.random() * 30, h: 34 + Math.random() * 24, sp: (0.18 + Math.random() * 0.12) * (b % 3 ? 1 : -1), ph: Math.random() * 6.28, fl: Math.random() * 6 });
+}
+
+// ---------------------------------------------------------------- wind-blown sand streaming off crests
+const crest = [];
+for (let i = 1; i < NX - 1; i++) {
+  if (XS[i] < -660 || XS[i] > 660) continue;
+  for (let j = 2; j < NZ - 6; j++) {
+    if (ZS[j] < -620 || ZS[j] > 260) continue;
+    const k = j * NX + i, h = H[k];
+    if (h >= H[k - NX] && h > H[k + NX] && h - H[k + 5 * NX] > 3.5 && h - H[k - 3 * NX] > 0.4) crest.push(XS[i], h, ZS[j]);
+  }
+}
+const NP = MOBILE ? 4500 : 10000;
+const pPos = new Float32Array(NP * 12), pCorner = new Float32Array(NP * 8), pSeed = new Float32Array(NP * 16), pIdx = new Uint32Array(NP * 6);
+const CORN = [-1, 0, 1, 0, 1, 1, -1, 1];
+const nCrest = crest.length / 3;
+for (let q = 0; q < NP; q++) {
+  const c = Math.floor(Math.random() * nCrest) * 3;
+  const x = crest[c] + (Math.random() - 0.5) * STEP * 1.2, y = crest[c + 1] - 0.3, z = crest[c + 2] + (Math.random() - 0.5) * 1.5;
+  const s = [Math.random(), Math.random(), Math.random(), Math.random()];
+  for (let v = 0; v < 4; v++) {
+    pPos.set([x, y, z], (q * 4 + v) * 3); pCorner.set([CORN[v * 2], CORN[v * 2 + 1]], (q * 4 + v) * 2); pSeed.set(s, (q * 4 + v) * 4);
+  }
+  pIdx.set([q * 4, q * 4 + 1, q * 4 + 2, q * 4, q * 4 + 2, q * 4 + 3], q * 6);
+}
+const partMat = shaderMat('GDSandStream', `
+attribute vec3 aPosition; attribute vec2 aCorner; attribute vec4 aSeed;
+uniform mat4 matrix_viewProjection;
+uniform vec3 view_position, uWindV;
+uniform float uTime, uGust;
+varying vec2 vUv; varying float vA; varying vec3 vW;
+void main(){
+  float life = 2.6 + aSeed.x * 3.4;
+  float age = fract(uTime / life + aSeed.y);
+  float act = step(aSeed.z, 0.32 + 0.68 * uGust);
+  float spd = (4.5 + 10.0 * uGust) * (0.55 + 0.9 * aSeed.w);
+  float tt = age * life;
+  vec3 p = aPosition + uWindV * spd * tt;
+  p.y += 0.3 + (0.9 + 3.5 * uGust) * sin(age * 3.1416) * (0.4 + aSeed.x) - tt * tt * 0.25;
+  p.x += sin(uTime * 0.9 + aSeed.w * 40.0) * tt * 0.5;
+  vec3 dir = normalize(uWindV + vec3(0.0, 0.05, 0.0));
+  vec3 toC = view_position - p; float dist = length(toC); toC /= dist;
+  vec3 side = normalize(cross(dir, toC));
+  float len = (16.0 + 18.0 * uGust) * (0.5 + aSeed.x);
+  float wid = (0.5 + 0.9 * aSeed.y) * (1.0 + 0.8 * uGust);
+  p += dir * (aCorner.y - 0.5) * len + side * aCorner.x * wid;
+  vA = act * sin(age * 3.1416) * smoothstep(560.0, 240.0, dist) * smoothstep(40.0, 110.0, dist);
+  vUv = aCorner; vW = p;
+  gl_Position = matrix_viewProjection * vec4(p, 1.0);
+}
+`, COMMON + `
+varying vec2 vUv; varying float vA; varying vec3 vW;
+void main(){
+  float e = 1.0 - vUv.x * vUv.x;
+  float a = vA * e * e * pow(max(sin(vUv.y * 3.1416), 0.0), 1.5) * (0.13 + 0.1 * uGust);
+  vec3 V = normalize(view_position - vW);
+  float fwd = pow(max(dot(-V, uSunDir), 0.0), 4.0);
+  vec3 col = vec3(0.85, 0.55, 0.32) * (uSunCol * (0.45 + 2.4 * fwd) + uSkyAmb * 1.3 + uGroundAmb + uMoonCol * 0.7);
+  col = fogApply(col, vW);
+  gl_FragColor = vec4(col * a, a);
+}
+`, { aPosition: pc.SEMANTIC_POSITION, aCorner: pc.SEMANTIC_TEXCOORD0, aSeed: pc.SEMANTIC_TEXCOORD1 });
+partMat.blendType = pc.BLEND_PREMULTIPLIED; partMat.depthWrite = false; partMat.cull = pc.CULLFACE_NONE; partMat.update();
+{
+  const m = new pc.Mesh(device);
+  m.setPositions(pPos); m.setUvs(0, pCorner); m.setVertexStream(pc.SEMANTIC_TEXCOORD1, pSeed, 4); m.setIndices(pIdx); m.update();
+  const mi = new pc.MeshInstance(m, partMat); mi.cull = false;
+  const e = new pc.Entity('sand'); e.addComponent('render', { meshInstances: [mi] }); app.root.addChild(e);
+}
+
+// ---------------------------------------------------------------- camera + post (CameraFrame)
+const cam = new pc.Entity('camera');
+cam.addComponent('camera', { clearColor: new pc.Color(0, 0, 0), fov: 48, nearClip: 1, farClip: 20000 });
+app.root.addChild(cam);
+const frame = new pc.CameraFrame(app, cam.camera);
+frame.rendering.toneMapping = pc.TONEMAP_ACES;
+frame.rendering.samples = MOBILE ? 1 : 4;
+frame.bloom.intensity = 0.022;
+frame.bloom.blurLevel = 16;
+frame.vignette.intensity = 0.55; frame.vignette.inner = 0.45; frame.vignette.outer = 1.25; frame.vignette.curvature = 0.6;
+frame.grading.enabled = true; frame.grading.saturation = 1.12; frame.grading.contrast = 1.06;
+frame.update();
+
+// ---------------------------------------------------------------- time of day
+const mixc = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const scl = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const norm = (a) => { const l = Math.hypot(...a); return [a[0] / l, a[1] / l, a[2] / l]; };
+const SUN_AZ = norm([-1, 0, -1]);
+const MOON_DIR = norm([-0.08, 0.17, -0.98]);
+const U = {};
+const setU = (n, v) => device.scope.resolve(n).setValue(v);
+function lighting(tod) {
+  const e = 9 - 22 * tod - 7 * tod * tod;
+  const el = e * DEG;
+  U.uSunDir = [SUN_AZ[0] * Math.cos(el), Math.sin(el), SUN_AZ[2] * Math.cos(el)];
+  const day = smooth(-2.5, 3, e), t1 = smooth(4, -3, e), t2 = smooth(-4, -14, e);
+  U.uSunCol = scl(mixc([1.9, 0.42, 0.08], [2.6, 1.08, 0.32], smooth(0, 9, e)), day);
+  const g3 = (a, b, c) => mixc(mixc(a, b, t1), c, t2);
+  U.uZenith = g3([0.045, 0.085, 0.22], [0.035, 0.04, 0.12], [0.003, 0.006, 0.02]);
+  U.uHorizon = g3([0.72, 0.29, 0.1], [0.45, 0.17, 0.16], [0.012, 0.022, 0.05]);
+  U.uGlow = g3([1.05, 0.3, 0.06], [1.1, 0.3, 0.1], [0, 0, 0]);
+  U.uSkyAmb = g3([0.12, 0.14, 0.3], [0.07, 0.065, 0.15], [0.012, 0.026, 0.075]);
+  U.uGroundAmb = g3([0.11, 0.048, 0.02], [0.09, 0.045, 0.035], [0.004, 0.006, 0.012]);
+  U.uMoonCol = scl([0.26, 0.45, 1.05], 0.8 * smooth(-5, -15, e));
+  U.uMoonDir = MOON_DIR;
+  U.uStars = smooth(-7, -16, e);
+  U.uKeyMoon = e < -4 ? 1 : 0;
+  return U.uKeyMoon ? MOON_DIR : U.uSunDir;
+}
+let tod = 0.04, todTarget = tod;
+startShadow(lighting(tod));
+while (!shadowRows(shadowJob, NZ)) {}
+shadowJob = null;
+
+// ---------------------------------------------------------------- input
+let yawOff = 0, pitchOff = 0, lastInput = -1e9, gust = 0, gustT = 0;
+let down = null;
+canvas.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, moved: 0 }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', (e) => {
+  if (!down) return;
+  const dx = e.clientX - down.lx, dy = e.clientY - down.ly; down.lx = e.clientX; down.ly = e.clientY;
+  down.moved = Math.max(down.moved, Math.hypot(e.clientX - down.x, e.clientY - down.y));
+  yawOff += dx * 0.15; pitchOff = Math.min(Math.max(pitchOff + dy * 0.1, -25), 30); lastInput = performance.now();
+});
+const up = () => { if (down && down.moved < 5) gustT = 1; down = null; };
+canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', () => { down = null; });
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); todTarget = Math.min(Math.max(todTarget + e.deltaY * 0.0005, 0), 1); }, { passive: false });
+
+// ---------------------------------------------------------------- frame loop
+let time = 60, camSm = null; // start at a well-composed point of the glide
+function crestZ(x, z0, range, step) {
+  let best = z0, bh = -1e9;
+  for (let z = z0 - range; z <= z0 + range; z += step) { const h = height(x, z); if (h > bh) { bh = h; best = z; } }
+  return [best, bh];
+}
+app.on('update', (dt) => {
+  dt = Math.min(dt, 0.1);
+  time += dt;
+  // time of day + shadows (recomputed progressively when the key light moves)
+  tod += (todTarget - tod) * Math.min(dt * 2.5, 1);
+  const key = lighting(tod);
+  if (!shadowJob && (key[0] - shadowDir[0]) ** 2 + (key[1] - shadowDir[1]) ** 2 + (key[2] - shadowDir[2]) ** 2 > 2.5e-5) startShadow(key);
+  if (shadowJob && shadowRows(shadowJob, MOBILE ? 60 : 90)) shadowJob = null;
+  // gust
+  gust = Math.max(gust + (gustT - gust) * Math.min(dt * 6, 1), 0); gustT = Math.max(gustT - dt * 0.28, 0);
+  const g = Math.max(gust, 0.12 + 0.12 * Math.sin(time * 0.37) * Math.sin(time * 0.13));
+  // camera glide
+  const cx = 430 * Math.sin(time * 0.006), cz = 95 + 35 * Math.sin(time * 0.017);
+  let gh = -1e9;
+  for (const [ox, oz] of [[0, 0], [12, 0], [-12, 0], [0, -14], [0, 12], [8, -22], [-8, -22]]) gh = Math.max(gh, height(cx + ox, cz + oz));
+  let ah = -1e9; // keep the view open: stay above the dunes just ahead
+  for (let oz = 30; oz <= 150; oz += 15) ah = Math.max(ah, height(cx - oz * 0.15, cz - oz) - oz * 0.06);
+  const cy = Math.max(gh + 34, ah + 22) + 3 * Math.sin(time * 0.07);
+  if (!camSm) camSm = [cx, cy, cz];
+  camSm[0] = cx; camSm[2] = cz; camSm[1] += (cy - camSm[1]) * Math.min(dt * 0.8, 1);
+  if (performance.now() - lastInput > 6000) { yawOff *= 1 - Math.min(dt * 0.15, 1); pitchOff *= 1 - Math.min(dt * 0.15, 1); }
+  cam.setPosition(camSm[0], camSm[1], camSm[2]);
+  cam.setEulerAngles(-6 - pitchOff + Math.sin(time * 0.05) * 1.2, (innerWidth < innerHeight ? 38 : 22) + Math.sin(time * 0.031) * 8 + yawOff, 0);
+  // caravans walk along a crest (wrapped around the camera so one is always nearby)
+  { // the caravan keeps pace with the gliding camera, ambling a little ahead and behind
+    const lead = 430 * Math.sin(time * 0.006) + 35 + 28 * Math.sin(time * 0.013);
+    const vel = 430 * 0.006 * Math.cos(time * 0.006) + 28 * 0.013 * Math.cos(time * 0.013);
+    carFace += ((vel >= 0 ? 0 : 180) - carFace) * Math.min(dt * 0.8, 1);
+    const dirS = Math.cos(carFace * DEG), gait = Math.min(Math.abs(vel) / 1.4, 1.6);
+    { // highest ridge in a band ahead; small bonus near the previous pick avoids hopping between ridges
+      let best = cz - 210, bh = -1e9;
+      let hp = height(lead, cz - 282), hc = height(lead, cz - 280);
+      for (let z = cz - 280; z <= cz - 130; z += 2) { // true crests only: local max with a slip face downwind
+        const hn = height(lead, z + 2);
+        if (hc >= hp && hc >= hn && hc - height(lead, z + 14) > 2) { const sc = hc + (carZ !== null && Math.abs(z - carZ) < 10 ? 4 : 0); if (sc > bh) { bh = sc; best = z; } }
+        hp = hc; hc = hn;
+      }
+      carZ = carZ === null ? best : carZ + (best - carZ) * Math.min(dt * 1.5, 1);
+    }
+    const lz = carZ;
+    for (const m of caravan) {
+      const x = lead - m.off * dirS;
+      const [z, h] = crestZ(x, lz, 9, 1);
+      if (m.z === null || Math.abs(m.z - z) > 30 || Math.abs(m.x - x) > 50) { m.z = z; m.y = h; }
+      m.z += (z - m.z) * Math.min(dt * 2, 1); m.y += (h - m.y) * Math.min(dt * 3, 1); m.x = x;
+      m.root.setPosition(x, m.y - 0.15, m.z); m.root.setEulerAngles(0, carFace, 0);
+      m.ph = (m.ph || m.phase) + dt * gait * (m.camel ? 3.4 : 4.4); const w = m.ph;
+      m.legs.forEach((l, li) => l.setLocalEulerAngles(0, 0, Math.sin(w + (li % 2 ? Math.PI : 0) + (li > 1 ? Math.PI * 0.5 : 0)) * (m.camel ? 22 : 28) * Math.min(gait, 1)));
+    }
+  }
+  // birds circling ahead
+  const bc = [cx - 40, gh + 0, cz - 150];
+  for (const b of birds) {
+    const a = time * b.sp + b.ph;
+    const x = bc[0] + Math.cos(a) * b.r, z = bc[2] + Math.sin(a) * b.r, y = bc[1] + b.h + Math.sin(time * 0.4 + b.ph) * 3;
+    b.g.setPosition(x, y, z);
+    b.g.setEulerAngles(Math.sin(a) * 8, -a * 180 / Math.PI + (b.sp > 0 ? 180 : 0), (b.sp > 0 ? 1 : -1) * 18);
+    const f = Math.sin(time * 7 + b.fl) * 32 * (0.5 + 0.5 * Math.sin(time * 0.6 + b.fl) > 0.3 ? 1 : 0.15);
+    b.wl.setLocalEulerAngles(f, 0, 0); b.wr.setLocalEulerAngles(-f, 0, 0);
+  }
+  // uniforms
+  for (const n in U) setU(n, U[n]);
+  setU('uTime', time); setU('uGust', g); setU('uFogK', 0.00017);
+  setU('uWindV', [WIND[0], 0, WIND[1]]);
+});
+app.start();
+</script>
+</body>
+</html>

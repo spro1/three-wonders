@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slime Network — Three Wonders</title>
+<meta name="demo:title" content="Slime Network">
+<meta name="demo:description" content="Two million slime-mould agents weave living networks, simulated in WebGPU compute shaders.">
+<meta name="demo:tags" content="Compute shaders, Physarum">
+<meta name="demo:engine" content="webgpu">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  #ui { position: fixed; inset: 0; pointer-events: none; color: rgba(255,255,255,0.9);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+        font-weight: 200; }
+  #ui a { pointer-events: auto; position: absolute; top: 20px; left: 24px; color: rgba(255,255,255,0.7);
+          text-decoration: none; font-size: 13px; letter-spacing: 0.18em; transition: color .3s; }
+  #ui a:hover { color: #fff; }
+  .title { position: absolute; left: 24px; bottom: 26px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5vw, 54px); letter-spacing: 0.32em;
+              text-transform: uppercase; }
+  .title p { margin: 8px 0 0 3px; font-size: 12px; letter-spacing: 0.22em; opacity: 0.55; }
+  .title, #preset { text-shadow: 0 0 18px #000, 0 0 6px #000; }
+  #preset { position: absolute; right: 24px; bottom: 28px; font-size: 11px; letter-spacing: 0.3em;
+            text-transform: uppercase; opacity: 0.6; transition: opacity .6s; text-align: right; }
+  #preset span { display: block; font-size: 9px; opacity: 0.6; margin-bottom: 4px; }
+  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center;
+         color: rgba(255,255,255,0.8); font: 200 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+         letter-spacing: 0.12em; padding: 24px; background: radial-gradient(circle at 50% 45%, #10202a 0%, #000 70%); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="msg"></div>
+<div id="ui">
+  <a href="../../">← Gallery</a>
+  <div class="title">
+    <h1>Slime Network</h1>
+    <p>Hold to attract · click to scatter &amp; change preset</p>
+  </div>
+  <div id="preset"><span>preset</span><b style="font-weight:300" id="pname"></b></div>
+</div>
+<script type="module">
+const msg = t => { const m = document.getElementById('msg'); m.textContent = t; m.style.display = 'flex'; };
+const NOGPU = 'This demo needs WebGPU (recent Chrome, Edge or Safari)';
+
+const SMALL = innerWidth < 700;
+const N = SMALL ? 500000 : 2000000;
+
+// Each preset: per species [sensorAngle rad, sensorDist px, turn rad/step, speed px/step], repel, decay, palette (low/mid/high per species) + background.
+const PRESETS = [
+  { name: 'Bioluminescence', repel: 0.55, decay: 0.90, exp: 1.0,
+    sp: [[0.45, 10, 0.32, 1.1], [0.75, 16, 0.45, 1.35], [0.32, 24, 0.22, 1.7]],
+    pal: [['#02303a', '#12c4b4', '#c8fff2'], ['#1c0838', '#7f45ff', '#ecd6ff'], ['#2e1500', '#e8a024', '#fff3c8']],
+    bg: '#020409' },
+  { name: 'Ember Mycelium', repel: 0.7, decay: 0.91, exp: 1.0,
+    sp: [[0.6, 12, 0.5, 1.2], [0.35, 20, 0.25, 1.5], [0.9, 8, 0.6, 1.0]],
+    pal: [['#3a0606', '#e2401c', '#ffd7a8'], ['#2e1800', '#ff9a1e', '#fff1c4'], ['#22051c', '#c2286e', '#ffc4de']],
+    bg: '#070203' },
+  { name: 'Abyssal Ice', repel: 0.45, decay: 0.92, exp: 0.95,
+    sp: [[0.4, 18, 0.3, 1.5], [0.55, 11, 0.4, 1.15], [0.25, 28, 0.18, 1.9]],
+    pal: [['#041a3a', '#2a86ff', '#d6ecff'], ['#032c33', '#26e0e6', '#e0ffff'], ['#1e0a36', '#c04cff', '#f6deff']],
+    bg: '#01030a' },
+  { name: 'Verdigris', repel: 0.65, decay: 0.905, exp: 1.0,
+    sp: [[0.5, 14, 0.38, 1.25], [0.8, 9, 0.55, 1.05], [0.3, 22, 0.24, 1.6]],
+    pal: [['#06281a', '#2fd08a', '#d8ffe8'], ['#2c1408', '#d8763a', '#ffe2c4'], ['#280a20', '#e0607e', '#ffd8e2']],
+    bg: '#020604' },
+];
+const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+
+const WGSL_COMMON = /* wgsl */`
+struct P {
+  a: vec4f,        // simW, simH, time, frame
+  ptr: vec4f,      // pointer px, py (sim px), hold, burst
+  burst: vec4f,    // bx, by (sim px), radius, agent count
+  sp: array<vec4f, 3>,
+  g: vec4f,        // repel, deposit, decay, diffuse mix
+  pal: array<vec4f, 9>,
+  bg: vec4f,       // rgb, exposure
+};
+@group(0) @binding(0) var<uniform> P_: P;
+fn pcg(v: u32) -> u32 { let s = v * 747796405u + 2891336453u; let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
+fn rnd(v: u32) -> f32 { return f32(pcg(v)) / 4294967296.0; }
+`;
+
+const WGSL_AGENTS = WGSL_COMMON + /* wgsl */`
+@group(0) @binding(1) var<storage, read_write> ag: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> dep: array<atomic<u32>>;
+@group(0) @binding(3) var trail: texture_2d<f32>;
+
+fn dims() -> vec2i { return vec2i(i32(P_.a.x), i32(P_.a.y)); }
+fn sense(p: vec2f, ang: f32, dist: f32, w: vec3f) -> f32 {
+  let d = dims();
+  let q = vec2i(floor(p + vec2f(cos(ang), sin(ang)) * dist));
+  let c = ((q % d) + d) % d;
+  return dot(textureLoad(trail, c, 0).rgb, w);
+}
+
+@compute @workgroup_size(256)
+fn init(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= u32(P_.burst.w)) { return; }
+  let D = P_.a.xy;
+  let s = i % 3u;
+  let th = rnd(i * 3u + 11u) * 6.2831853;
+  // whole screen, each species biased to its own lobe so the colours start apart and then intertwine
+  let c = D * (0.5 + 0.18 * vec2f(cos(f32(s) * 2.094 + 0.5), sin(f32(s) * 2.094 + 0.5)));
+  let r = sqrt(rnd(i * 3u + 12u)) * length(D) * 0.42;
+  var p = c + vec2f(cos(th), sin(th)) * r;
+  p = p - D * floor(p / D);
+  ag[i] = vec4f(p / D, th + 3.14159265 + (rnd(i * 3u + 13u) - 0.5) * 1.2, f32(s));
+}
+
+@compute @workgroup_size(256)
+fn tick(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= u32(P_.burst.w)) { return; }
+  let D = P_.a.xy;
+  var a = ag[i];
+  let s = u32(a.w);
+  let sp = P_.sp[s];
+  var w = vec3f(-P_.g.x);
+  w[s] = 1.0;
+  var p = a.xy * D;
+  var ang = a.z;
+  let fL = sense(p, ang + sp.x, sp.y, w);
+  let fC = sense(p, ang, sp.y, w);
+  let fR = sense(p, ang - sp.x, sp.y, w);
+  let r = rnd(i * 1664525u + u32(P_.a.w) * 1013904223u);
+  if (fC > fL && fC > fR) {
+  } else if (fC < fL && fC < fR) {
+    ang += (r - 0.5) * 2.0 * sp.z;
+  } else if (fL > fR) {
+    ang += sp.z * (0.6 + 0.4 * r);
+  } else {
+    ang -= sp.z * (0.6 + 0.4 * r);
+  }
+  // pointer attraction (shortest wrapped vector)
+  if (P_.ptr.z > 0.5) {
+    var v = P_.ptr.xy - p;
+    v -= D * round(v / D);
+    let dl = length(v);
+    let Rp = min(D.x, D.y) * 0.45;
+    if (dl < Rp && dl > 1.0) {
+      let tgt = atan2(v.y, v.x);
+      var dA = tgt - ang;
+      dA -= 6.2831853 * round(dA / 6.2831853);
+      ang += dA * 0.12 * (1.0 - dl / Rp);
+    }
+  }
+  var spd = sp.w;
+  // click burst: fling outward
+  if (P_.ptr.w > 0.01) {
+    var v = p - P_.burst.xy;
+    v -= D * round(v / D);
+    let dl = length(v);
+    if (dl < P_.burst.z) {
+      let k = 1.0 - dl / P_.burst.z;
+      ang = atan2(v.y, v.x) + (r - 0.5) * 0.5;
+      spd += P_.ptr.w * k * 14.0 * (0.5 + r);
+    }
+  }
+  p += vec2f(cos(ang), sin(ang)) * spd;
+  p = p - D * floor(p / D);
+  let c = min(vec2u(p), vec2u(D) - 1u);
+  atomicAdd(&dep[(c.y * u32(D.x) + c.x) * 3u + s], 1u);
+  ag[i] = vec4f(p / D, ang, a.w);
+}
+`;
+
+const WGSL_DIFFUSE = WGSL_COMMON + /* wgsl */`
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> dep: array<atomic<u32>>;
+@group(0) @binding(3) var dst: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let d = vec2i(i32(P_.a.x), i32(P_.a.y));
+  let c = vec2i(id.xy);
+  if (c.x >= d.x || c.y >= d.y) { return; }
+  var sum = vec3f(0.0);
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      sum += textureLoad(src, ((c + vec2i(x, y)) % d + d) % d, 0).rgb;
+    }
+  }
+  let o = textureLoad(src, c, 0).rgb;
+  let k = u32(c.y * d.x + c.x) * 3u;
+  let dp = vec3f(f32(atomicExchange(&dep[k], 0u)), f32(atomicExchange(&dep[k + 1u], 0u)), f32(atomicExchange(&dep[k + 2u], 0u)));
+  let v = (mix(o, sum / 9.0, P_.g.w) + dp * P_.g.y) * P_.g.z;
+  textureStore(dst, c, vec4f(min(v, vec3f(400.0)), 1.0));
+}
+`;
+
+const WGSL_RENDER = WGSL_COMMON + /* wgsl */`
+@group(0) @binding(1) var tr: texture_2d<f32>;
+@group(0) @binding(2) var sm: sampler;
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  var o: VO; o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0); o.uv = vec2f(p.x, 1.0 - p.y); return o;
+}
+fn dens(uv: vec2f) -> vec3f { return 1.0 - exp(-textureSampleLevel(tr, sm, uv, 0.0).rgb * 0.09 * P_.bg.w); }
+fn H(uv: vec2f) -> f32 { let d = dens(uv); return d.r + d.g + d.b; }
+fn ramp(s: u32, x: f32) -> vec3f {
+  let lo = P_.pal[s * 3u].rgb; let mi = P_.pal[s * 3u + 1u].rgb; let hi = P_.pal[s * 3u + 2u].rgb;
+  return mix(mix(lo, mi, smoothstep(0.0, 0.55, x)), hi, smoothstep(0.6, 1.0, x));
+}
+@fragment fn fs(i: VO) -> @location(0) vec4f {
+  let uv = i.uv;
+  let px = 1.0 / P_.a.xy;
+  let d = dens(uv);
+  let h = d.r + d.g + d.b;
+  let e = px * 1.25;
+  let hx = H(uv + vec2f(e.x, 0.0)) - H(uv - vec2f(e.x, 0.0));
+  let hy = H(uv + vec2f(0.0, e.y)) - H(uv - vec2f(0.0, e.y));
+  let n = normalize(vec3f(-hx * 2.2, hy * 2.2, 1.0));
+  let L = normalize(vec3f(-0.55, 0.65, 0.75));
+  let diff = max(dot(n, L), 0.0);
+  let spec = pow(max(dot(n, normalize(L + vec3f(0.0, 0.0, 1.0))), 0.0), 36.0);
+
+  var col = vec3f(0.0);
+  var hiC = vec3f(0.0);
+  for (var s = 0u; s < 3u; s++) {
+    let x = d[s];
+    col += ramp(s, x) * pow(x, 0.9);
+    hiC += P_.pal[s * 3u + 2u].rgb * x;
+  }
+  col *= 0.45 + 0.85 * diff;
+  col += spec * hiC * 0.35;
+  // soft glow: ring taps of density
+  var g = vec3f(0.0);
+  for (var k = 0; k < 10; k++) {
+    let a = f32(k) * 2.39996;
+    let r = 3.0 + f32(k) * 1.6;
+    let dd = dens(uv + vec2f(cos(a), sin(a)) * r * px);
+    for (var s = 0u; s < 3u; s++) { g += P_.pal[s * 3u + 1u].rgb * dd[s]; }
+  }
+  col += g * 0.028;
+  // background + depth shadow below veins
+  let sh = H(uv + vec2f(2.5, -2.5) * px);
+  let vig = smoothstep(1.25, 0.25, length((uv - 0.5) * vec2f(1.0, P_.a.y / P_.a.x) * 1.6));
+  var bg = P_.bg.rgb * (0.6 + 0.9 * vig) * (1.0 - 0.5 * clamp(sh, 0.0, 1.0));
+  col = bg + col;
+  col *= (0.35 + 0.65 * vig) * (1.0 - 0.45 * smoothstep(0.7, 1.0, uv.y) * smoothstep(0.6, 0.0, uv.x));
+  col = 1.0 - exp(-col * 1.35);
+  return vec4f(col, 1.0);
+}
+`;
+
+async function main() {
+  if (!navigator.gpu) return msg(NOGPU);
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) return msg(NOGPU);
+  const device = await adapter.requestDevice({ requiredLimits: {
+    maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 256 << 20),
+    maxBufferSize: Math.min(adapter.limits.maxBufferSize, 256 << 20) } });
+  device.lost.then(i => { if (i.reason !== 'destroyed') msg('The GPU device was lost. Reload the page to restart.'); });
+  device.addEventListener('uncapturederror', e => console.error(e.error.message));
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+
+  const agentBuf = device.createBuffer({ size: N * 16, usage: GPUBufferUsage.STORAGE });
+  const uni = device.createBuffer({ size: 17 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const U = new Float32Array(17 * 4);
+
+  const mod = code => device.createShaderModule({ code });
+  const agMod = mod(WGSL_AGENTS);
+  const initPipe = device.createComputePipeline({ layout: 'auto', compute: { module: agMod, entryPoint: 'init' } });
+  const stepPipe = device.createComputePipeline({ layout: 'auto', compute: { module: agMod, entryPoint: 'tick' } });
+  const diffPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(WGSL_DIFFUSE), entryPoint: 'main' } });
+  const rMod = mod(WGSL_RENDER);
+  const renderPipe = device.createRenderPipeline({ layout: 'auto',
+    vertex: { module: rMod, entryPoint: 'vs' }, fragment: { module: rMod, entryPoint: 'fs', targets: [{ format }] } });
+  const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+
+  let W = 0, Hh = 0, tex = [], depBuf, groups;
+  function resize() {
+    const dpr = Math.min(devicePixelRatio || 1, 1.5);
+    canvas.width = Math.round(innerWidth * dpr); canvas.height = Math.round(innerHeight * dpr);
+    const area = innerWidth * innerHeight, maxCells = SMALL ? 400000 : 1100000;
+    const sc = Math.min(1, Math.sqrt(maxCells / area));
+    const nW = Math.max(64, Math.round(innerWidth * sc)), nH = Math.max(64, Math.round(innerHeight * sc));
+    if (nW === W && nH === Hh) return;
+    W = nW; Hh = nH;
+    tex.forEach(t => t.destroy()); depBuf?.destroy();
+    tex = [0, 1].map(() => device.createTexture({ size: [W, Hh], format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }));
+    depBuf = device.createBuffer({ size: W * Hh * 12, usage: GPUBufferUsage.STORAGE });
+    const bg = (pipe, entries) => device.createBindGroup({ layout: pipe.getBindGroupLayout(0),
+      entries: entries.map((resource, binding) => ({ binding, resource })) });
+    groups = [0, 1].map(k => ({
+      step: bg(stepPipe, [{ buffer: uni }, { buffer: agentBuf }, { buffer: depBuf }, tex[k].createView()]),
+      diff: bg(diffPipe, [{ buffer: uni }, tex[k].createView(), { buffer: depBuf }, tex[1 - k].createView()]),
+      render: bg(renderPipe, [{ buffer: uni }, tex[1 - k].createView(), sampler]),
+    }));
+    groups.init = bg(initPipe, [{ buffer: uni }, { buffer: agentBuf }]);
+  }
+  resize();
+  addEventListener('resize', resize);
+
+  // pointer: hold attracts, a short still click bursts + switches preset
+  let hold = false, ptr = [0, 0], down = null, burst = 0, bpos = [0, 0];
+  const toSim = e => [e.clientX / innerWidth * W, e.clientY / innerHeight * Hh];
+  canvas.addEventListener('pointerdown', e => { hold = true; ptr = toSim(e); down = { x: e.clientX, y: e.clientY, t: performance.now() }; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener('pointermove', e => { ptr = toSim(e); });
+  const up = e => {
+    hold = false;
+    if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 5 && performance.now() - down.t < 400) {
+      burst = 1; bpos = toSim(e); setPreset(preset + 1);
+    }
+    down = null;
+  };
+  canvas.addEventListener('pointerup', up);
+  canvas.addEventListener('pointercancel', () => { hold = false; down = null; });
+
+  let preset = 0, cur = null;
+  const pname = document.getElementById('pname');
+  const target = p => ({ sp: p.sp.map(s => s.slice()), repel: p.repel, decay: p.decay, exp: p.exp,
+    pal: p.pal.flat().map(hex), bg: hex(p.bg) });
+  function setPreset(i) { preset = (i + PRESETS.length) % PRESETS.length; pname.textContent = PRESETS[preset].name; if (!cur) cur = target(PRESETS[preset]); }
+  setPreset(0);
+
+  let frame = 0, ping = 0;
+  const t0 = performance.now();
+  function writeUniforms(t) {
+    // ease current parameters toward preset, then add slow drift so the network keeps reorganising
+    const tg = target(PRESETS[preset]), k = 0.03, L = (a, b) => a + (b - a) * k;
+    cur.repel = L(cur.repel, tg.repel); cur.decay = L(cur.decay, tg.decay); cur.exp = L(cur.exp, tg.exp);
+    cur.sp.forEach((s, i) => s.forEach((v, j) => s[j] = L(v, tg.sp[i][j])));
+    cur.pal.forEach((c, i) => c.forEach((v, j) => c[j] = L(v, tg.pal[i][j])));
+    cur.bg.forEach((v, j) => cur.bg[j] = L(v, tg.bg[j]));
+    U.set([W, Hh, t, frame], 0);
+    U.set([ptr[0], ptr[1], hold ? 1 : 0, burst], 4);
+    U.set([bpos[0], bpos[1], Math.min(W, Hh) * 0.3, N], 8);
+    cur.sp.forEach((s, i) => U.set([
+      s[0] * (1 + 0.35 * Math.sin(t * 0.07 + i * 2.1)),
+      s[1] * (1 + 0.3 * Math.sin(t * 0.053 + i * 1.3 + 1)),
+      s[2] * (1 + 0.25 * Math.sin(t * 0.041 + i * 0.7 + 2)),
+      s[3]], 12 + i * 4));
+    U.set([cur.repel * (1 + 0.3 * Math.sin(t * 0.03)), SMALL ? 0.22 : 0.12, cur.decay, 0.55], 24);
+    cur.pal.forEach((c, i) => U.set([...c, 1], 28 + i * 4));
+    U.set([...cur.bg, cur.exp * (SMALL ? 0.9 : 1)], 64);
+    device.queue.writeBuffer(uni, 0, U);
+  }
+
+  const wgA = Math.ceil(N / 256);
+  writeUniforms(0);
+  {
+    const enc = device.createCommandEncoder();
+    const p = enc.beginComputePass(); p.setPipeline(initPipe); p.setBindGroup(0, groups.init); p.dispatchWorkgroups(wgA); p.end();
+    device.queue.submit([enc.finish()]);
+  }
+
+  function loop() {
+    const t = (performance.now() - t0) / 1000;
+    writeUniforms(t);
+    const enc = device.createCommandEncoder();
+    const g = groups[ping];
+    const cp = enc.beginComputePass();
+    cp.setPipeline(stepPipe); cp.setBindGroup(0, g.step); cp.dispatchWorkgroups(wgA);
+    cp.setPipeline(diffPipe); cp.setBindGroup(0, g.diff); cp.dispatchWorkgroups(Math.ceil(W / 16), Math.ceil(Hh / 16));
+    cp.end();
+    const rp = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
+    rp.setPipeline(renderPipe); rp.setBindGroup(0, g.render); rp.draw(3); rp.end();
+    device.queue.submit([enc.finish()]);
+    ping = 1 - ping; frame++; burst *= 0.88; if (burst < 0.01) burst = 0;
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+main().catch(e => { console.error(e); msg(NOGPU); });
+</script>
+</body>
+</html>

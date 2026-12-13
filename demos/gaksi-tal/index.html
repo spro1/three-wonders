@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gaksi Tal — Three Wonders</title>
+<meta name="demo:title" content="Gaksi Tal">
+<meta name="demo:description" content="The Korean bride mask of the Hahoe mask dance, carved in light among drifting hanji and dancing sleeves.">
+<meta name="demo:tags" content="SDF Raymarching, Ribbon Simulation">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; z-index: 2; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Gaksi Tal</h1><p>Drag to orbit · move to lead the sleeves · click to strike the drum</p></div>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const small = innerWidth < 700;
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, small ? 1.25 : 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.1, 100);
+const target = new THREE.Vector3(0, -0.08, 0);
+
+// Shared lighting (world space). Key = warm stage spot, moon = cool rim from the window side, accent = obangsaek rim.
+const KEY_DIR = new THREE.Vector3(-0.45, 0.72, 0.62).normalize();
+const MOON_DIR = new THREE.Vector3(0.78, 0.32, -0.55).normalize();
+const ACC_DIR = new THREE.Vector3(-0.82, 0.05, -0.5).normalize();
+const KEY_COL = new THREE.Color(1.0, 0.80, 0.58);
+const MOON_COL = new THREE.Color(0.42, 0.52, 0.85);
+// 오방색: blue, red, yellow, white, black (black as ink-indigo so the rim still reads)
+const OBANG = [[0.10, 0.32, 1.0], [1.0, 0.14, 0.07], [1.0, 0.68, 0.12], [0.92, 0.9, 0.84], [0.22, 0.2, 0.42]].map(c => new THREE.Color(...c));
+const accent = OBANG[1].clone();
+let accIdx = 1;
+
+const U = {
+  uTime: { value: 0 }, uPulse: { value: 0 }, uAccent: { value: accent },
+  uKeyDir: { value: KEY_DIR }, uMoonDir: { value: MOON_DIR }, uAccDir: { value: ACC_DIR },
+  uKeyCol: { value: KEY_COL }, uMoonCol: { value: MOON_COL },
+};
+
+const NOISE = /* glsl */`
+float hash2(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float hash3(vec3 p){p=fract(p*0.3183099+.1);p*=17.0;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+float noise2(vec2 x){vec2 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+  return mix(mix(hash2(i),hash2(i+vec2(1,0)),f.x),mix(hash2(i+vec2(0,1)),hash2(i+vec2(1,1)),f.x),f.y);}
+float noise3(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+  return mix(mix(mix(hash3(i),hash3(i+vec3(1,0,0)),f.x),mix(hash3(i+vec3(0,1,0)),hash3(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(hash3(i+vec3(0,0,1)),hash3(i+vec3(1,0,1)),f.x),mix(hash3(i+vec3(0,1,1)),hash3(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm2(vec2 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*noise2(p);p=p*2.03+17.1;a*=.5;}return s;}
+float fbm3(vec3 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*noise3(p);p=p*2.03+17.1;a*=.5;}return s;}
+vec2 vor2(vec2 x){vec2 n=floor(x),f=fract(x);float f1=8.,f2=8.;
+  for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 g=vec2(i,j);vec2 o=vec2(hash2(n+g),hash2(n+g+31.7));
+    float d=length(g+o-f);if(d<f1){f2=f1;f1=d;}else if(d<f2)f2=d;}
+  return vec2(f1,f2-f1);}
+`;
+
+// ---------------------------------------------------------------- the mask: SDF raymarched inside a proxy box
+const STEPS = small ? 60 : 90;
+const maskMat = new THREE.ShaderMaterial({
+  uniforms: { ...U, uModel: { value: new THREE.Matrix4() }, uInvModel: { value: new THREE.Matrix4() }, uProj: { value: new THREE.Matrix4() } },
+  vertexShader: `varying vec3 vLocal; void main(){ vLocal=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: /* glsl */`
+precision highp float;
+uniform mat4 uModel, uInvModel, uProj;
+uniform float uTime, uPulse;
+uniform vec3 uAccent, uKeyDir, uMoonDir, uAccDir, uKeyCol, uMoonCol;
+varying vec3 vLocal;
+${NOISE}
+float smin(float a,float b,float k){float h=clamp(.5+.5*(b-a)/k,0.,1.);return mix(b,a,h)-k*h*(1.-h);}
+float smax(float a,float b,float k){return -smin(-a,-b,k);}
+float sdEll(vec3 p,vec3 r){float k0=length(p/r);float k1=length(p/(r*r));return k0*(k0-1.)/k1;}
+float sdCap(vec3 p,vec3 a,vec3 b,float r,out float h){vec3 pa=p-a,ba=b-a;h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.);return length(pa-ba*h)-r;}
+vec3 warpQ(vec3 p){ // hand-carved asymmetry
+  return vec3(p.x+0.016*sin(p.y*2.7+0.6)+0.01*p.y, p.y+0.006*sin(p.x*5.), p.z);
+}
+float slit2(vec3 q){
+  float ax=abs(q.x);
+  float u=ax-0.255; float e=u/0.15;
+  float yc=0.07-0.55*u*u-0.07*u;
+  float th=0.023*sqrt(max(1.-e*e,0.));
+  return max(abs(q.y-yc)-th,(abs(e)-1.)*0.15);
+}
+float gMat; float gS;
+float braid(vec3 s){
+  // chain of capsules along the hairline and down the side of the face (mirrored)
+  vec3 P[6];
+  P[0]=vec3(0.07,0.70,0.40); P[1]=vec3(0.34,0.60,0.37); P[2]=vec3(0.58,0.34,0.25);
+  P[3]=vec3(0.71,-0.08,0.14); P[4]=vec3(0.69,-0.60,0.13); P[5]=vec3(0.62,-1.08,0.15);
+  float d=1e5, acc=0., best=0.;
+  for(int i=0;i<5;i++){
+    float h; float r=mix(0.078,0.062,float(i)/4.);
+    float di=sdCap(s,P[i],P[i+1],r,h);
+    float len=length(P[i+1]-P[i]);
+    if(di<d){d=di;best=acc+h*len;}
+    acc+=len;
+  }
+  // looped tie at the end of the braid
+  vec3 c=s-vec3(0.62,-1.2,0.15);
+  float tor=length(vec2(length(c.xy)-0.1,c.z))-0.042;
+  if(tor<d){best=acc+atan(c.y,c.x)*0.1;}
+  d=smin(d,tor,0.03);
+  gS=best;
+  // plaited strands
+  d+=0.014*abs(sin(best*30.+10.*(s.z-0.4*s.x)+4.*s.y))-0.006;
+  return d;
+}
+float map(vec3 p){
+  float bnd=sdEll(p-vec3(0.,-0.15,0.05),vec3(0.98,1.5,0.72));
+  if(bnd>0.25) return bnd;
+  vec3 q=warpQ(p);
+  float nar=1.-0.2*smoothstep(0.0,-1.0,q.y);
+  float face=sdEll(vec3(q.x/nar,q.y,q.z)-vec3(0.,0.02,0.),vec3(0.68,1.0,0.5))*nar;
+  face=max(face,-p.z-0.1);
+  float ax=abs(q.x); vec3 s=vec3(ax,q.y,q.z); float h;
+  face=smin(face,length(s-vec3(0.29,-0.25,0.21))-0.25,0.14);          // cheeks
+  face=smin(face,sdEll(q-vec3(0.,0.42,0.12),vec3(0.45,0.3,0.36)),0.1); // forehead
+  face=smax(face,-(length(s-vec3(0.25,0.06,0.63))-0.18),0.07);         // eye sockets
+  float nose=sdCap(q,vec3(0.,0.2,0.448),vec3(0.,-0.2,0.553),0.04,h);
+  nose=smin(nose,length(q-vec3(0.,-0.232,0.532))-0.058,0.05);
+  nose=smin(nose,length(s-vec3(0.064,-0.262,0.47))-0.048,0.04);
+  face=smin(face,nose,0.07);
+  face=smax(face,-(length(s-vec3(0.042,-0.29,0.5))-0.016),0.01);       // nostrils
+  float lips=sdEll(q-vec3(0.,-0.485,0.39),vec3(0.105,0.042,0.05));
+  face=smin(face,lips,0.035);
+  float ll=max(abs(q.y-(-0.487+0.9*q.x*q.x))-0.0035,ax-0.095);
+  face=smax(face,-max(ll,0.38-q.z),0.006);                            // lip parting line
+  face=smin(face,length(q-vec3(0.,-0.78,0.24))-0.14,0.12);            // chin
+  float sl=max(slit2(q)*0.8,0.30-q.z);
+  face=smax(face,-sl,0.006);                                           // eye slits
+  gMat=0.;
+  // carved hair cap above an arched hairline, parted in the centre
+  float hl=0.6-0.55*q.x*q.x;
+  float hair=max(sdEll(q-vec3(0.,0.04,-0.02),vec3(0.715,1.045,0.525)),hl-q.y);
+  hair+=0.022*exp(-q.x*q.x/0.0007);
+  hair+=0.002*sin(atan(q.x,1.25-q.y)*70.);
+  float d=face;
+  if(hair<d){d=hair;gMat=1.;}
+  float b=braid(s);
+  if(b<d+0.004){gMat=1.;}
+  d=smin(d,b,0.012);
+  return d;
+}
+vec3 calcN(vec3 p){vec2 e=vec2(1.,-1.)*0.0012;
+  return normalize(e.xyy*map(p+e.xyy)+e.yyx*map(p+e.yyx)+e.yxy*map(p+e.yxy)+e.xxx*map(p+e.xxx));}
+float calcAO(vec3 p,vec3 n){float o=0.,s=1.;for(int i=1;i<=4;i++){float h=0.03*float(i);o+=(h-map(p+n*h))*s;s*=.65;}return clamp(1.-3.*o,0.,1.);}
+float calcSh(vec3 ro,vec3 rd){float r=1.,t=0.012;for(int i=0;i<24;i++){float h=map(ro+rd*t);r=min(r,9.*h/t);t+=clamp(h,0.01,0.12);if(r<0.01||t>1.6)break;}return clamp(r,0.,1.);}
+float chisel(vec2 uv){vec2 v=vor2(uv);return v.x*v.x;}
+void main(){
+  vec3 lc=(uInvModel*vec4(cameraPosition,1.)).xyz;
+  vec3 rd=normalize(vLocal-lc), ro=vLocal;
+  float t=0.; bool hit=false;
+  for(int i=0;i<${STEPS};i++){float d=map(ro+rd*t); if(d<0.0006){hit=true;break;} t+=d*0.8; if(t>3.2)break;}
+  if(!hit) discard;
+  vec3 p=ro+rd*t;
+  map(p); float mat=gMat; float bs=gS;
+  vec3 n=calcN(p);
+  vec3 q=warpQ(p); float ax=abs(q.x);
+  float occ=calcAO(p,n);
+  // chisel scallops: perturb the normal with the gradient of a cellular dish pattern
+  vec2 cuv=q.xy*vec2(10.,6.5)+vec2(n.x*3.,0.);
+  float c0=chisel(cuv), cx=chisel(cuv+vec2(0.02,0.)), cy=chisel(cuv+vec2(0.,0.02));
+  vec2 g=vec2(cx-c0,cy-c0)/0.02*vec2(10.,6.5);
+  float chk=mat>0.5?0.008:0.005;
+  n=normalize(n-vec3(g*chk,0.));
+  float grain=fbm3(vec3(q.x*6.,q.y*60.+fbm3(p*4.)*6.,q.z*6.));
+  vec3 wood=vec3(0.30,0.16,0.07)*(0.7+0.6*grain);
+  vec3 alb; float specA, gloss; float dotM=0., slitM=0.;
+  if(mat<0.5){
+    float age=fbm3(p*3.2+1.3);
+    alb=mix(vec3(0.74,0.62,0.45),vec3(0.52,0.38,0.22),smoothstep(0.3,0.78,age));
+    alb*=mix(vec3(1.),vec3(0.82,0.66,0.46),smoothstep(0.35,0.75,length(q.xy*vec2(1.35,0.9))));  // varnish yellowed toward the edges
+    alb*=0.9+0.14*grain;                                        // grain showing through thin paint
+    alb*=mix(0.55,1.,occ);                                     // grime in hollows
+    vec2 vr=vor2(q.xy*24.+2.5*vec2(fbm2(q.xy*3.),fbm2(q.xy*3.+5.)));
+    float crack=(1.-smoothstep(0.,0.06,vr.y))*smoothstep(0.42,0.62,fbm3(p*2.2+7.));
+    alb*=1.-0.28*crack;
+    float wear=smoothstep(0.66,0.82,fbm3(p*6.+3.)+0.3*(occ-0.7))*(1.-smoothstep(0.55,0.75,q.y));
+    alb=mix(alb,wood,wear*0.85);
+    // painted brows
+    float ub=ax-0.255; float yb=0.215-0.6*ub*ub-0.03*ub;
+    float brow=(1.-smoothstep(0.0025,0.0065,abs(q.y-yb)))*(1.-smoothstep(0.11,0.14,abs(ub)));
+    alb=mix(alb,vec3(0.05,0.04,0.035),brow*0.8*(1.-wear));
+    // yeonji-gonji and lips
+    float r1=length(p.xy-vec2(0.,0.40));
+    float r2=length(vec2(abs(p.x),p.y)-vec2(0.31,-0.27));
+    dotM=(1.-smoothstep(0.046,0.051,min(r1,r2)))*step(0.15,p.z);
+    float lip=(1.-smoothstep(0.8,1.0,length((q.xy-vec2(0.,-0.487))/vec2(0.118,0.05))))*step(0.33,q.z);
+    vec3 red=vec3(0.52,0.04,0.025)*(0.8+0.3*fbm3(p*20.));
+    alb=mix(alb,red,lip*(1.-0.5*wear));
+    float sl=slit2(q);
+    slitM=1.-smoothstep(-0.002,0.003,sl);
+    alb=mix(alb,alb*0.45,1.-smoothstep(0.,0.012,sl));          // darkened carved rim
+    specA=0.28; gloss=48.;
+  } else {
+    alb=vec3(0.016,0.013,0.012);
+    float wear=smoothstep(0.66,0.82,fbm3(p*7.+11.)+0.3*(occ-0.7));
+    alb=mix(alb,wood*0.6,wear*0.6);
+    specA=0.22; gloss=60.;
+  }
+  vec3 nw=normalize(mat3(uModel)*n);
+  vec3 pw=(uModel*vec4(p,1.)).xyz;
+  vec3 v=normalize(cameraPosition-pw);
+  vec3 lkl=normalize(mat3(uInvModel)*uKeyDir);
+  float shd=calcSh(p+n*0.004,lkl);
+  float pulse=1.+0.28*uPulse;
+  float dk=max(dot(nw,uKeyDir),0.);
+  float nv=max(dot(nw,v),0.);
+  vec3 kc=uKeyCol*2.35*pulse;
+  vec3 col=alb*kc*dk*shd;
+  col+=alb*uMoonCol*0.5*max(dot(nw,uMoonDir),0.);
+  col+=alb*vec3(0.11,0.085,0.07)*max(dot(nw,normalize(vec3(0.6,-0.25,1.))),0.)*occ;
+  col+=alb*vec3(0.03,0.026,0.026)*occ;
+  float fr=0.04+0.96*pow(1.-nv,5.);
+  vec3 hk=normalize(uKeyDir+v);
+  col+=kc*pow(max(dot(nw,hk),0.),gloss)*specA*(gloss+8.)/40.*dk*shd;
+  col+=kc*0.6*fr*pow(max(dot(nw,hk),0.),20.)*shd*specA;
+  vec3 hm=normalize(uMoonDir+v);
+  col+=uMoonCol*pow(max(dot(nw,hm),0.),gloss)*specA*0.5;
+  float rimF=pow(1.-nv,2.6);
+  col+=rimF*occ*(uMoonCol*0.9*smoothstep(-0.25,0.7,dot(nw,uMoonDir))
+               +uAccent*(0.5+0.9*uPulse)*smoothstep(-0.35,0.7,dot(nw,uAccDir)));
+  // the three yeonji-gonji share one flat lacquer red so they read identical
+  col=mix(col,vec3(0.6,0.045,0.03)*(1.+0.15*uPulse)+kc*0.05*pow(max(dot(nw,hk),0.),40.),dotM);
+  col*=1.-0.97*slitM;                                            // the open slits are dark inside
+  // depth so the sleeves can pass in front of and behind the carved surface
+  vec4 cp=uProj*viewMatrix*vec4(pw,1.);
+  gl_FragDepth=0.5*cp.z/cp.w+0.5;
+  gl_FragColor=vec4(col,1.);
+}`,
+});
+const maskGeo = new THREE.BoxGeometry(2.0, 2.95, 1.0);
+maskGeo.translate(0, -0.15, 0.27);
+const mask = new THREE.Mesh(maskGeo, maskMat);
+const maskGroup = new THREE.Group();
+maskGroup.add(mask);
+scene.add(maskGroup);
+
+// ---------------------------------------------------------------- back wall: moonlit lattice window in hanji
+const wallMat = new THREE.ShaderMaterial({
+  uniforms: U, depthWrite: false,
+  vertexShader: `varying vec2 vP; void main(){ vP=position.xy; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: /* glsl */`
+uniform float uTime,uPulse; uniform vec3 uAccent,uMoonCol;
+varying vec2 vP;
+${NOISE}
+float box(vec2 p,vec2 b){vec2 d=abs(p)-b;return length(max(d,0.))+min(max(d.x,d.y),0.);}
+void main(){
+  vec2 P=vP;
+  vec3 col=vec3(0.005,0.004,0.005)*(0.7+0.6*fbm2(P*0.6));
+  // warm spill of the stage light behind the mask
+  col+=vec3(0.06,0.032,0.016)*exp(-dot(P-vec2(-0.6,-0.6),P-vec2(-0.6,-0.6))/9.)*(1.+0.4*uPulse);
+  vec2 wc=vec2(4.0,1.3), wh=vec2(1.75,2.2);
+  vec2 w=P-wc;
+  float inW=box(w,wh);
+  // moon glow diffused behind the paper
+  vec2 mp=vec2(4.6,2.3);
+  float mg=1.2*exp(-dot(P-mp,P-mp)/0.8)+0.3*exp(-dot(P-mp,P-mp)/6.);
+  float fib=fbm2(P*vec2(3.,9.))*0.6+fbm2(P*22.)*0.4;
+  float fibers=1.-smoothstep(0.,0.03,abs(fbm2(P*5.)-0.5));
+  vec3 paper=uMoonCol*(0.02+0.3*mg)*(0.8+0.35*fib+0.12*fibers);
+  paper+=vec3(0.025,0.018,0.01)*fib;
+  // 정자살 lattice with heavier frame and a central cross
+  vec2 g=abs(fract(w/0.42+0.5)-0.5)*0.42;
+  float bars=1.-smoothstep(0.016,0.024,min(g.x,g.y));
+  float cross=1.-smoothstep(0.035,0.045,min(abs(w.x),abs(w.y)));
+  float frame=smoothstep(-0.16,-0.15,inW);
+  float wood=max(max(bars,cross),frame);
+  vec3 win=mix(paper,vec3(0.008,0.006,0.005),wood);
+  float edge=1.-smoothstep(0.,0.01,inW);
+  col=mix(col,win,edge);
+  // moonlight leaking round the window frame onto the wall
+  col+=uMoonCol*0.05*exp(-max(inW,0.)*2.5)*(1.-edge);
+  // wall texture
+  col*=0.85+0.3*fbm2(P*1.5+3.);
+  gl_FragColor=vec4(col,1.);
+}`,
+});
+const wall = new THREE.Mesh(new THREE.PlaneGeometry(34, 20), wallMat);
+wall.position.set(0, 0, -8);
+wall.renderOrder = -2;
+scene.add(wall);
+
+// ---------------------------------------------------------------- hanji screen panels with faint dancheong bands
+const panelMat = new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  vertexShader: `varying vec2 vUv; varying vec3 vW; void main(){ vUv=uv; vW=(modelMatrix*vec4(position,1.)).xyz; gl_Position=projectionMatrix*viewMatrix*vec4(vW,1.); }`,
+  fragmentShader: /* glsl */`
+uniform float uTime,uPulse; uniform vec3 uAccent,uMoonCol;
+varying vec2 vUv; varying vec3 vW;
+${NOISE}
+vec3 obang(float i){
+  i=mod(i,5.);
+  return i<1.?vec3(0.03,0.16,0.42):i<2.?vec3(0.55,0.07,0.04):i<3.?vec3(0.62,0.42,0.06):i<4.?vec3(0.62,0.6,0.55):vec3(0.02,0.02,0.025);
+}
+void main(){
+  vec2 uv=vUv; vec2 S=vec2(1.5,3.8); vec2 P=uv*S;
+  float fib=fbm2(P*7.+vW.z)*0.6+fbm2(P*30.)*0.4;
+  float strands=1.-smoothstep(0.,0.03,abs(fbm2(P*4.+vW.x)-0.5));
+  // light behind the paper: warm from below, cool moon from above
+  float flick=0.9+0.1*sin(uTime*1.3+vW.x*3.)*sin(uTime*2.1+vW.z);
+  vec2 lp=(uv-vec2(0.5,0.42))*S;
+  float lamp=exp(-dot(lp,lp)/1.3)*flick;                       // a lamp glowing behind the paper
+  float warm=0.35*exp(-pow((uv.y-0.1)/0.45,2.))+lamp;
+  float depthF=smoothstep(-6.2,-2.4,vW.z);
+  vec3 back=vec3(0.36,0.19,0.08)*warm*(0.55+0.6*depthF)+uMoonCol*0.08*uv.y;
+  back=mix(back,back*vec3(0.7,0.8,1.1),1.-depthF);
+  back*=0.55+0.45*fib+0.35*strands;
+  back*=1.+0.35*uPulse;
+  vec3 col=back; float a=0.45+0.2*fib+0.2*lamp;
+  // dancheong bands near top and bottom: stripes + lotus roundels
+  for(int k=0;k<2;k++){
+    float y0=k==0?0.86:0.08;
+    float by=(uv.y-y0)/0.07;
+    if(abs(by)<1.){
+      float stripe=floor((by+1.)*3.5);
+      vec3 c=obang(stripe+float(k)*2.);
+      float rx=fract(uv.x*4.)-0.5; vec2 rp=vec2(rx*S.x/4.,by*0.07*S.y);
+      float r=length(rp); float an=atan(rp.y,rp.x);
+      float petal=0.085+0.022*cos(an*8.);
+      float lot=1.-smoothstep(petal-0.006,petal,r);
+      c=mix(c,obang(1.+float(k)),lot);
+      c=mix(c,vec3(0.6,0.58,0.5),(1.-smoothstep(0.004,0.008,abs(r-petal)))*0.7);
+      c=mix(c,obang(2.),1.-smoothstep(0.025,0.03,r));
+      col=mix(col,c*(warm*0.9+0.18)*(1.+0.5*uPulse)+uAccent*0.03*uPulse,0.7);
+      a=max(a,0.75);
+    }
+  }
+  // wooden frame
+  vec2 e=min(uv,1.-uv)*S;
+  float fr=1.-smoothstep(0.05,0.06,min(e.x,e.y));
+  float mull=1.-smoothstep(0.012,0.018,abs(fract(uv.y*3.)-0.5)*S.y/3.);
+  float wood=max(fr,mull*step(0.2,uv.y)*step(uv.y,0.78));
+  col=mix(col,vec3(0.02,0.012,0.008)+vec3(0.05,0.025,0.01)*lamp*(1.-fr),wood);
+  a=mix(a,0.95,wood);
+  // fade into darkness away from the light
+  float fade=smoothstep(-6.,-1.5,vW.y)*(1.-smoothstep(1.5,5.,vW.y));
+  gl_FragColor=vec4(col,a*fade);
+}`,
+});
+const haloMat = new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `uniform float uPulse; varying vec2 vUv; void main(){ vec2 c=(vUv-vec2(0.5,0.45))*vec2(1.,1.8); float g=exp(-dot(c,c)*9.); gl_FragColor=vec4(vec3(0.16,0.085,0.035)*g*(1.+0.4*uPulse),1.); }`,
+});
+function panel(x, z, ry) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 3.8), panelMat);
+  m.position.set(x, -0.1, z); m.rotation.y = ry; scene.add(m);
+  const h = new THREE.Mesh(new THREE.PlaneGeometry(3.6, 5.6), haloMat);
+  h.position.set(0, 0, -0.35); h.renderOrder = -1; m.add(h);
+  return m;
+}
+panel(-4.1, -4.6, 0.35); panel(-2.65, -4.0, 0.15); panel(-5.5, -5.4, 0.6);
+panel(5.2, -2.6, -0.5);
+
+// ---------------------------------------------------------------- stage light cone
+const coneMat = new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  vertexShader: `varying vec3 vN; varying vec3 vV; varying float vH; varying vec3 vW;
+    void main(){ vH=uv.y; vec4 w=modelMatrix*vec4(position,1.); vW=w.xyz; vN=normalize(mat3(modelMatrix)*normal); vV=normalize(cameraPosition-w.xyz); gl_Position=projectionMatrix*viewMatrix*w; }`,
+  fragmentShader: /* glsl */`
+uniform float uTime,uPulse; varying vec3 vN; varying vec3 vV; varying float vH; varying vec3 vW;
+${NOISE}
+void main(){
+  float f=pow(abs(dot(vN,vV)),2.5);
+  float h=smoothstep(0.,0.55,1.-vH)*smoothstep(0.,0.2,vH);
+  float dust=0.7+0.5*fbm3(vW*1.2+vec3(0.,-uTime*0.08,0.));
+  gl_FragColor=vec4(vec3(1.,0.72,0.45)*f*h*dust*0.05*(1.+0.6*uPulse),1.);
+}`,
+});
+const cone = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 2.1, 11, 48, 1, true), coneMat);
+cone.position.copy(KEY_DIR.clone().multiplyScalar(5.0));
+cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), KEY_DIR);
+cone.position.add(new THREE.Vector3(0, -0.2, 0));
+scene.add(cone);
+
+// ---------------------------------------------------------------- three.js lights for the silk sleeves
+const spot = new THREE.SpotLight(KEY_COL, 2.3, 0, 0.3, 0.85, 0);
+spot.position.copy(KEY_DIR).multiplyScalar(9); scene.add(spot); scene.add(spot.target);
+const moon = new THREE.DirectionalLight(MOON_COL, 0.7); moon.position.copy(MOON_DIR).multiplyScalar(5); scene.add(moon);
+const accLight = new THREE.DirectionalLight(accent, 0.7); accLight.position.copy(ACC_DIR).multiplyScalar(5); scene.add(accLight);
+scene.add(new THREE.HemisphereLight(0x3a3f55, 0x1a120c, 0.25));
+const fill = new THREE.DirectionalLight(0xffd2a8, 0.18); fill.position.set(2, -0.8, 4); scene.add(fill);
+
+// ---------------------------------------------------------------- hansam sleeves: verlet ribbons led by an unseen dancer
+const N = small ? 48 : 84, SEG = small ? 0.1 : 0.062;
+const W = small ? 5 : 8; // vertices across the sleeve width, for the lengthwise folds
+const silk = new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  vertexShader: `varying vec3 vN; varying vec3 vW; varying vec2 vUv;
+    void main(){ vUv=uv; vec4 w=modelMatrix*vec4(position,1.); vW=w.xyz; vN=normalize(mat3(modelMatrix)*normal); gl_Position=projectionMatrix*viewMatrix*w; }`,
+  fragmentShader: /* glsl */`
+uniform float uTime,uPulse; uniform vec3 uAccent,uKeyDir,uMoonDir,uAccDir,uKeyCol,uMoonCol;
+varying vec3 vN; varying vec3 vW; varying vec2 vUv;
+void main(){
+  vec3 n=normalize(vN); vec3 v=normalize(cameraPosition-vW);
+  float sd=dot(n,v); if(sd<0.) n=-n; float nv=abs(sd);
+  float along=dot(vW,uKeyDir); float dist=length(vW-uKeyDir*along);
+  float pool=0.22+1.0*exp(-dist*dist/2.4);
+  float dk=dot(n,uKeyDir);
+  vec3 alb=vec3(0.84,0.81,0.76);
+  vec3 col=alb*uKeyCol*1.45*pool*(max(dk,0.)*0.75+0.22)*(1.+0.25*uPulse);
+  col+=alb*uKeyCol*vec3(1.,0.8,0.6)*pool*pow(max(-dk,0.),1.5)*0.6;     // light passing through the silk
+  col+=alb*uMoonCol*0.35*(max(dot(n,uMoonDir),0.)+0.25);
+  vec3 h=normalize(uKeyDir+v);
+  col+=uKeyCol*pool*0.3*pow(max(dot(n,h),0.),28.);
+  col+=vec3(1.,0.94,0.88)*0.22*pool*pow(1.-nv,3.);                    // silky sheen at grazing angles
+  col+=uAccent*0.22*pow(1.-nv,2.)*(0.5+uPulse);
+  float edge=smoothstep(0.,0.2,vUv.y)*smoothstep(1.,0.8,vUv.y);
+  float tip=smoothstep(0.,0.05,vUv.x)*(1.-0.5*smoothstep(0.9,1.,vUv.x));
+  float a=(0.42+0.38*(1.-nv))*mix(0.3,1.,edge)*tip;
+  gl_FragColor=vec4(col,a);
+}`,
+});
+const sleeves = [0, 1].map(i => {
+  const p = new Float32Array(N * 3), o = new Float32Array(N * 3);
+  for (let k = 0; k < N; k++) { p[k * 3] = (i ? 2.2 : -2.2); p[k * 3 + 1] = 0.5 - k * SEG; p[k * 3 + 2] = -0.5; }
+  o.set(p);
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(N * W * 3), uv = new Float32Array(N * W * 2), idx = [];
+  for (let k = 0; k < N; k++) for (let c = 0; c < W; c++) {
+    uv.set([k / (N - 1), c / (W - 1)], (k * W + c) * 2);
+    if (k < N - 1 && c < W - 1) { const a = k * W + c; idx.push(a, a + W, a + 1, a + 1, a + W, a + W + 1); }
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  const mesh = new THREE.Mesh(geo, silk);
+  mesh.frustumCulled = false; mesh.renderOrder = 2;
+  scene.add(mesh);
+  return { i, p, o, geo, phase: i * Math.PI + 0.6 };
+});
+const ELL_C = new THREE.Vector3(0, -0.15, 0.1), ELL_R = new THREE.Vector3(1.1, 1.65, 1.15);
+const pointerW = new THREE.Vector3(), pointerNDC = new THREE.Vector2();
+let pointerPull = 0, whirl = 0;
+const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpT = new THREE.Vector3(), Z = new THREE.Vector3(0, 0, 1);
+
+// Never let silk cross between the camera and the face: project the point onto the mask plane
+// as seen from the camera; if it lands on the face oval, slide it sideways off the oval.
+const FACE_RX = 1.25, FACE_RY = 1.4, FACE_CY = 0.0;
+function guardFace(p, j) {
+  const C = camera.position, z = p[j + 2];
+  if (z <= 0 || z >= C.z - 0.5) return;
+  const s = (0 - C.z) / (z - C.z);
+  const px = C.x + (p[j] - C.x) * s, py = C.y + (p[j + 1] - C.y) * s - maskGroup.position.y;
+  const ny = (py - FACE_CY) / FACE_RY;
+  if (Math.abs(ny) >= 1) return;
+  const lim = FACE_RX * Math.sqrt(1 - ny * ny);
+  if (Math.abs(px) >= lim) return;
+  const npx = (px >= 0 ? 1 : -1) * lim;
+  p[j] = C.x + (npx - C.x) / s;
+}
+function stepSleeve(s, t, dt) {
+  const { p, o, i } = s;
+  s.phase += dt * (0.85 + whirl * 3.2) * (i ? 1.07 : 1);
+  const a = s.phase;
+  let hx = 2.45 * Math.cos(a), hz = -0.5 + 1.6 * Math.sin(a);
+  let hy = 0.7 + 0.9 * Math.sin(a * 1.5 + i * 2.1) - 1.2 * Math.max(Math.sin(a), 0);
+  if (pointerPull > 0.001) {
+    const ox = (i ? 0.45 : -0.45);
+    hx += (pointerW.x + ox - hx) * pointerPull * 0.75;
+    hy += (pointerW.y - hy) * pointerPull * 0.75;
+    hz += (pointerW.z - hz) * pointerPull * 0.75;
+  }
+  p[0] = hx; p[1] = hy; p[2] = hz; guardFace(p, 0);
+  const dt2 = dt * dt;
+  for (let k = 1; k < N; k++) {
+    const j = k * 3;
+    const wx = 2.2 * Math.sin(t * 1.3 + k * 0.09 + i * 2.0) + whirl * 6 * -Math.sin(a);
+    const wy = 1.8 * Math.sin(t * 1.7 + k * 0.17 + i) + whirl * 5;
+    const wz = 1.6 * Math.cos(t * 0.9 + k * 0.08 + i * 3.0) + whirl * 6 * Math.cos(a);
+    for (let c = 0; c < 3; c++) {
+      const v = (p[j + c] - o[j + c]) * 0.985;
+      o[j + c] = p[j + c];
+      p[j + c] += v + [wx, wy - 0.9, wz][c] * dt2;
+    }
+  }
+  for (let it = 0; it < 5; it++) {
+    for (let k = 1; k < N; k++) {
+      const a3 = (k - 1) * 3, b3 = k * 3;
+      const dx = p[b3] - p[a3], dy = p[b3 + 1] - p[a3 + 1], dz = p[b3 + 2] - p[a3 + 2];
+      const d = Math.hypot(dx, dy, dz) || 1e-6, diff = (d - SEG) / d;
+      const wa = k === 1 ? 0 : 0.5, wb = k === 1 ? 1 : 0.5;
+      p[a3] += dx * diff * wa; p[a3 + 1] += dy * diff * wa; p[a3 + 2] += dz * diff * wa;
+      p[b3] -= dx * diff * wb; p[b3 + 1] -= dy * diff * wb; p[b3 + 2] -= dz * diff * wb;
+    }
+    // weak bending springs (k to k+2) so the silk curves in long S-shapes instead of crumpling
+    for (let k = 2; k < N; k++) {
+      const a3 = (k - 2) * 3, b3 = k * 3;
+      const dx = p[b3] - p[a3], dy = p[b3 + 1] - p[a3 + 1], dz = p[b3 + 2] - p[a3 + 2];
+      const d = Math.hypot(dx, dy, dz) || 1e-6;
+      if (d > SEG * 1.7) continue;
+      const diff = (d - SEG * 1.7) / d * 0.35;
+      const wa = k === 2 ? 0 : 0.5, wb = k === 2 ? 1 : 0.5;
+      p[a3] += dx * diff * wa; p[a3 + 1] += dy * diff * wa; p[a3 + 2] += dz * diff * wa;
+      p[b3] -= dx * diff * wb; p[b3 + 1] -= dy * diff * wb; p[b3 + 2] -= dz * diff * wb;
+    }
+    // keep the silk off the mask: push points out of an ellipsoid around it
+    for (let k = 1; k < N; k++) {
+      const j = k * 3;
+      const ex = (p[j] - ELL_C.x) / ELL_R.x, ey = (p[j + 1] - ELL_C.y) / ELL_R.y, ez = (p[j + 2] - ELL_C.z) / ELL_R.z;
+      const r = Math.hypot(ex, ey, ez);
+      if (r < 1 && r > 1e-4) { const f = 1 / r; p[j] = ELL_C.x + ex * f * ELL_R.x; p[j + 1] = ELL_C.y + ey * f * ELL_R.y; p[j + 2] = ELL_C.z + ez * f * ELL_R.z; }
+      guardFace(p, j);
+    }
+  }
+}
+function buildRibbon(s, t) {
+  const { p, geo, i } = s, pos = geo.attributes.position.array;
+  for (let k = 0; k < N; k++) {
+    const k0 = Math.max(k - 1, 0) * 3, k1 = Math.min(k + 1, N - 1) * 3;
+    tmpT.set(p[k1] - p[k0], p[k1 + 1] - p[k0 + 1], p[k1 + 2] - p[k0 + 2]).normalize();
+    tmpB.crossVectors(tmpT, Z).normalize();
+    tmpB.applyAxisAngle(tmpT, 1.3 * Math.sin(k * 0.08 - t * 1.4 + i * 1.7));
+    tmpA.crossVectors(tmpT, tmpB).normalize();
+    const u = k / (N - 1), w = 0.14 + 0.3 * Math.sqrt(u);
+    const j = k * 3;
+    for (let c = 0; c < W; c++) {
+      const v = c / (W - 1), x = 2 * v - 1;
+      // cupped billow + lengthwise pleats + rippling hems
+      const f = 0.05 * w * 4 * Math.sin(Math.PI * v) * Math.sin(t * 1.1 + k * 0.06 + i)
+              + 0.03 * Math.sin(v * 9.4 + k * 0.12 - t * 2.0 + i) * Math.min(u * 3, 1)
+              + 0.08 * x * x * Math.sin(k * 0.33 - t * 3.4 + i * 2.0) * Math.min(u * 2, 1);
+      const o = (k * W + c) * 3;
+      pos[o] = p[j] + tmpB.x * w * x + tmpA.x * f;
+      pos[o + 1] = p[j + 1] + tmpB.y * w * x + tmpA.y * f;
+      pos[o + 2] = p[j + 2] + tmpB.z * w * x + tmpA.z * f;
+    }
+  }
+  geo.attributes.position.needsUpdate = true;
+  geo.computeVertexNormals();
+}
+
+// ---------------------------------------------------------------- drifting hanji flecks and petals
+const NP = small ? 180 : 380;
+const pGeo = new THREE.BufferGeometry();
+const seeds = new Float32Array(NP * 4);
+for (let k = 0; k < NP * 4; k++) seeds[k] = Math.random();
+pGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(NP * 3), 3));
+pGeo.setAttribute('seed', new THREE.BufferAttribute(seeds, 4));
+const pMat = new THREE.ShaderMaterial({
+  uniforms: { ...U, uSwirl: { value: 0 }, uPx: { value: 400 } }, transparent: true, depthWrite: false,
+  vertexShader: /* glsl */`
+uniform float uTime,uSwirl,uPx; uniform vec3 uKeyDir;
+attribute vec4 seed; varying float vRot; varying float vKind; varying float vLit; varying vec2 vSeed;
+void main(){
+  float H=7.;
+  vec3 b=vec3((seed.x-0.5)*9.,0.,(seed.y-0.5)*6.-0.8);
+  float y=3.5-mod(uTime*(0.12+0.18*seed.z)+seed.w*H,H);
+  vec3 p=vec3(b.x+0.35*sin(uTime*0.5+seed.w*20.),y,b.z+0.3*cos(uTime*0.4+seed.x*20.));
+  float sw=uSwirl/(1.+0.25*dot(p.xz,p.xz));
+  float c=cos(sw),s=sin(sw); p.xz=mat2(c,-s,s,c)*p.xz;
+  // brightness from the stage-light pool
+  vec3 L=uKeyDir; float along=dot(p,L); float dist=length(p-L*along);
+  vLit=0.03+1.4*exp(-dist*dist/(0.7+0.12*max(along,0.)));
+  vRot=seed.w*6.28+uTime*(0.5+seed.z); vKind=step(0.85,seed.y); vSeed=seed.xy;
+  vec4 mv=modelViewMatrix*vec4(p,1.);
+  gl_PointSize=uPx*(0.035+0.035*seed.z)/-mv.z;
+  gl_Position=projectionMatrix*mv;
+}`,
+  fragmentShader: /* glsl */`
+varying float vRot; varying float vKind; varying float vLit; varying vec2 vSeed;
+float h2(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
+void main(){
+  vec2 c=gl_PointCoord-0.5; float cs=cos(vRot),sn=sin(vRot);
+  c=mat2(cs,-sn,sn,cs)*c;
+  float flip=0.4+0.6*abs(sin(vRot*1.3));
+  c.x/=flip;
+  float a;
+  if(vKind>0.5){ a=1.-smoothstep(0.0,0.03,length(c*vec2(1.,2.))-0.22+0.12*c.x); }
+  else { vec2 d=abs(c)-vec2(0.3,0.2)+0.06*h2(floor(c*12.)+vSeed); a=1.-smoothstep(0.,0.03,max(d.x,d.y)); }
+  if(a<0.01) discard;
+  vec3 col=vKind>0.5?vec3(0.85,0.42,0.45):vec3(0.85,0.78,0.66);
+  gl_FragColor=vec4(col*vLit*0.9,a*min(0.25+vLit,0.85));
+}`,
+});
+const flecks = new THREE.Points(pGeo, pMat);
+flecks.frustumCulled = false;
+scene.add(flecks);
+
+// ---------------------------------------------------------------- post
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.32, 0.55, 0.9);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------------------------------------------------------------- interaction
+let az = 0, pol = 0, azT = 0, polT = 0, dragging = false, downX = 0, downY = 0, lastX = 0, lastY = 0, idle = 0;
+const cvs = renderer.domElement;
+const ray = new THREE.Raycaster(), plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -0.9);
+cvs.addEventListener('pointerdown', e => { dragging = true; downX = lastX = e.clientX; downY = lastY = e.clientY; cvs.setPointerCapture(e.pointerId); });
+cvs.addEventListener('pointermove', e => {
+  pointerNDC.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  ray.setFromCamera(pointerNDC, camera);
+  ray.ray.intersectPlane(plane, pointerW);
+  pointerPull = Math.min(pointerPull + 0.15, 1); idle = 0;
+  if (dragging) {
+    azT = THREE.MathUtils.clamp(azT - (e.clientX - lastX) * 0.005, -0.65, 0.65);
+    polT = THREE.MathUtils.clamp(polT + (e.clientY - lastY) * 0.004, -0.28, 0.28);
+    lastX = e.clientX; lastY = e.clientY;
+  }
+});
+cvs.addEventListener('pointerup', e => {
+  dragging = false;
+  if (Math.hypot(e.clientX - downX, e.clientY - downY) < 5) strike();
+});
+cvs.addEventListener('pointercancel', () => { dragging = false; });
+let pulse = 0, nextAuto = 9;
+function strike() {
+  pulse = 1; whirl = Math.min(whirl + 1, 1.6);
+  accIdx = (accIdx + 1) % 5;
+}
+
+function resize() {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  pMat.uniforms.uPx.value = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------------------------------------------------------------- loop
+const clock = new THREE.Clock();
+let t = 0, beatT = 0, swirl = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  t += dt; idle += dt;
+  // a soft 덩-더 heartbeat when nobody is playing, plus an occasional strike while idle
+  beatT += dt;
+  if (beatT > 2.4) beatT -= 2.4;
+  const autoBeat = 0.32 * Math.exp(-beatT * 6) + 0.18 * Math.exp(-Math.max(beatT - 0.45, 0) * 7) * (beatT > 0.45 ? 1 : 0);
+  if (idle > nextAuto) { strike(); idle = 0; nextAuto = 11; }
+  pulse *= Math.exp(-dt * 2.6);
+  whirl *= Math.exp(-dt * 1.1);
+  pointerPull *= Math.exp(-dt * (dragging ? 0.2 : 0.6));
+  swirl += dt * (0.05 + whirl * 2.5);
+  accent.lerp(OBANG[accIdx], 1 - Math.exp(-dt * 4));
+  accLight.color.copy(accent);
+  U.uTime.value = t;
+  U.uPulse.value = Math.max(pulse, autoBeat);
+  pMat.uniforms.uSwirl.value = swirl;
+  spot.intensity = 2.3 * (1 + 0.28 * U.uPulse.value);
+
+  // camera: limited orbit with damping and a slow breathing sway
+  az += (azT - az) * (1 - Math.exp(-dt * 5)); pol += (polT - pol) * (1 - Math.exp(-dt * 5));
+  if (!dragging) { azT *= Math.exp(-dt * 0.15); polT *= Math.exp(-dt * 0.15); }
+  const dist = 5.7 / Math.pow(Math.min(camera.aspect, 1.2) / 1.2, 0.85);
+  const A = az + 0.06 * Math.sin(t * 0.17), Pp = pol + 0.05 + 0.03 * Math.sin(t * 0.13);
+  camera.position.set(target.x + dist * Math.sin(A) * Math.cos(Pp), target.y + dist * Math.sin(Pp), target.z + dist * Math.cos(A) * Math.cos(Pp));
+  camera.lookAt(target);
+
+  // the mask floats and slowly turns
+  maskGroup.position.y = 0.06 * Math.sin(t * 0.7);
+  maskGroup.rotation.set(-0.04 + 0.05 * Math.sin(t * 0.31), 0.22 * Math.sin(t * 0.23), 0.03 * Math.sin(t * 0.5));
+  maskGroup.updateMatrixWorld(true);
+  maskMat.uniforms.uModel.value.copy(mask.matrixWorld);
+  maskMat.uniforms.uInvModel.value.copy(mask.matrixWorld).invert();
+  camera.updateMatrixWorld();
+  maskMat.uniforms.uProj.value.copy(camera.projectionMatrix);
+  ELL_C.set(0, -0.15 + maskGroup.position.y, 0.1);
+
+  const sub = 2, h = dt / sub;
+  for (let s = 0; s < sub; s++) for (const sl of sleeves) stepSleeve(sl, t, h);
+  for (const sl of sleeves) buildRibbon(sl, t);
+
+  composer.render();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lantern Festival — Three Wonders</title>
+<meta name="demo:title" content="Lantern Festival">
+<meta name="demo:description" content="Thousands of glowing paper lanterns rise over a still lake at night.">
+<meta name="demo:tags" content="Instancing, Reflections">
+<meta name="demo:engine" content="babylon">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Lantern Festival</h1><p>Drag to orbit · tap the water to release lanterns · move to stir the breeze</p></div>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@9.39.0/babylon.js"></script>
+<script>
+const B = BABYLON;
+const small = innerWidth < 700;
+const canvas = document.getElementById('c');
+const engine = new B.Engine(canvas, true, { preserveDrawingBuffer: false, stencil: false }, false);
+engine.setHardwareScalingLevel(1 / Math.min(devicePixelRatio, small ? 1.5 : 2));
+const scene = new B.Scene(engine);
+scene.clearColor = new B.Color4(0.004, 0.006, 0.014, 1);
+scene.skipPointerMovePicking = true;
+
+// ---------- camera ----------
+const camera = new B.ArcRotateCamera('cam', Math.PI / 2, 1.47, small ? 95 : 80, new B.Vector3(0, 10, -30), scene);
+camera.attachControl(canvas, true);
+camera.inertia = 0.92;
+camera.lowerBetaLimit = 0.9;
+camera.upperBetaLimit = 1.53;
+camera.lowerRadiusLimit = 35;
+camera.upperRadiusLimit = 160;
+camera.panningSensibility = 0;
+camera.wheelPrecision = 4;
+camera.angularSensibilityX = camera.angularSensibilityY = 2200;
+camera.minZ = 0.5; camera.maxZ = 6000;
+camera.fov = 0.85;
+camera.useAutoRotationBehavior = true;
+camera.autoRotationBehavior.idleRotationSpeed = 0.025;
+camera.autoRotationBehavior.idleRotationWaitTime = 4000;
+camera.autoRotationBehavior.idleRotationSpinupTime = 3000;
+// keep the camera above the water even when the target is low
+scene.onBeforeRenderObservable.add(() => {
+  const y = camera.target.y + camera.radius * Math.cos(camera.beta);
+  if (y < 3) camera.beta = Math.acos((3 - camera.target.y) / camera.radius);
+});
+
+const hemi = new B.HemisphericLight('moon', new B.Vector3(-0.3, 1, -0.6), scene);
+hemi.intensity = 0.35; hemi.diffuse = new B.Color3(0.45, 0.55, 0.85); hemi.groundColor = new B.Color3(0.05, 0.03, 0.02); hemi.specular = new B.Color3(0, 0, 0);
+const pierLight = new B.PointLight('pl', new B.Vector3(13, 5.5, 2), scene);
+pierLight.diffuse = new B.Color3(1.0, 0.55, 0.22); pierLight.intensity = 1.6; pierLight.range = 60; pierLight.specular = new B.Color3(0.3, 0.15, 0.05);
+
+// ---------- shared GLSL noise ----------
+const NOISE = `
+float h21(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+float h31(vec3 p){ p = fract(p*0.3183099+0.1); p *= 17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float vn2(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(h21(i),h21(i+vec2(1,0)),f.x), mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x), f.y); }
+float vn3(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(mix(h31(i),h31(i+vec3(1,0,0)),f.x), mix(h31(i+vec3(0,1,0)),h31(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(h31(i+vec3(0,0,1)),h31(i+vec3(1,0,1)),f.x), mix(h31(i+vec3(0,1,1)),h31(i+vec3(1,1,1)),f.x),f.y), f.z); }
+float fbm3(vec3 p){ float a=0.5, s=0.0; for(int i=0;i<5;i++){ s+=a*vn3(p); p=p*2.03+vec3(1.7,9.2,3.1); a*=0.5; } return s; }
+float fbm2(vec2 p){ float a=0.5, s=0.0; for(int i=0;i<4;i++){ s+=a*vn2(p); p=p*2.07+vec2(5.3,1.9); a*=0.5; } return s; }
+`;
+const MOON_DIR = new B.Vector3(-0.42, 0.30, -1).normalize();
+
+// ---------- sky dome ----------
+B.Effect.ShadersStore.skyVertexShader = `precision highp float;
+attribute vec3 position; uniform mat4 worldViewProjection; varying vec3 vDir;
+void main(){ vDir = position; gl_Position = worldViewProjection*vec4(position,1.0); }`;
+B.Effect.ShadersStore.skyFragmentShader = `precision highp float;
+varying vec3 vDir; uniform float time; uniform vec3 moonDir; ${NOISE}
+vec3 stars(vec3 d, float k, float thr){
+  vec3 p = d*k; vec3 c = floor(p); float h = h31(c);
+  if(h < thr) return vec3(0.0);
+  vec3 o = vec3(h31(c+11.1), h31(c+23.7), h31(c+37.3));
+  float r = length(fract(p)-o);
+  float b = smoothstep(0.09, 0.0, r) * (0.6+0.4*sin(time*(1.5+h*4.0)+h*60.0));
+  vec3 tint = mix(vec3(0.7,0.8,1.0), vec3(1.0,0.85,0.7), h31(c+5.0));
+  return tint*b*(h-thr)/(1.0-thr)*3.0;
+}
+void main(){
+  vec3 d = normalize(vDir);
+  float y = d.y;
+  vec3 col = mix(vec3(0.030,0.040,0.080), vec3(0.004,0.006,0.018), smoothstep(-0.02,0.55,y));
+  col += vec3(0.10,0.045,0.035)*exp(-max(y,0.0)*14.0);           // warm haze from the festival
+  float up = smoothstep(-0.02, 0.12, y);
+  // milky way band
+  vec3 n = normalize(vec3(0.8, 0.25, 0.35));
+  float bd = dot(d, n);
+  float band = exp(-bd*bd/0.03);
+  float clouds = fbm3(d*5.0);
+  float dust = smoothstep(0.45, 0.75, fbm3(d*9.0+3.0));
+  float mw = band*(0.35+0.9*clouds)*(1.0-0.75*dust*exp(-bd*bd/0.006));
+  col += mw*mix(vec3(0.10,0.11,0.17), vec3(0.20,0.16,0.14), exp(-bd*bd/0.004))*up*1.3;
+  col += (stars(d, 260.0, 0.95) + stars(d, 120.0, 0.985)*1.6 + stars(d,520.0,0.95)*band*0.8)*up*(1.0-0.5*smoothstep(0.0,0.06,dot(d,moonDir)-0.95));
+  // moon
+  float a = dot(d, moonDir);
+  float disc = smoothstep(0.99975, 0.99982, a);
+  vec3 mp = d - moonDir*a;
+  float mare = fbm3(mp*900.0+2.0);
+  col += vec3(1.25,1.18,1.05)*disc*(0.75+0.35*mare);
+  col += vec3(0.30,0.32,0.42)*pow(max(a,0.0), 900.0)*0.6 + vec3(0.06,0.07,0.10)*pow(max(a,0.0),40.0);
+  col *= smoothstep(-0.25, 0.0, y)*0.9+0.1;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const sky = B.MeshBuilder.CreateSphere('sky', { diameter: 9000, segments: 32, sideOrientation: B.Mesh.BACKSIDE }, scene);
+const skyMat = new B.ShaderMaterial('skyM', scene, 'sky', { attributes: ['position'], uniforms: ['worldViewProjection', 'time', 'moonDir'] });
+skyMat.backFaceCulling = false;
+skyMat.setVector3('moonDir', MOON_DIR);
+sky.material = skyMat; sky.isPickable = false; sky.infiniteDistance = true;
+
+// ---------- mountains: layered silhouette rings ----------
+B.Effect.ShadersStore.mtnVertexShader = `precision highp float;
+attribute vec3 position; attribute vec2 uv; uniform mat4 worldViewProjection; varying vec2 vUV; varying vec3 vP;
+void main(){ vUV = uv; vP = position; gl_Position = worldViewProjection*vec4(position,1.0); }`;
+B.Effect.ShadersStore.mtnFragmentShader = `precision highp float;
+varying vec2 vUV; varying vec3 vP; uniform vec3 baseCol; uniform vec3 mistCol; uniform vec3 moonDir; ${NOISE}
+void main(){
+  float h = vUV.y;           // 0 at the waterline, 1 at the ridge
+  vec3 col = baseCol*(0.75+0.5*fbm2(vP.xz*0.01+vP.y*0.02));
+  // faint moonlit edge on slopes facing the moon
+  float face = max(dot(normalize(vec3(vP.x,0.0,vP.z)), normalize(vec3(moonDir.x,0.0,moonDir.z))), 0.0);
+  col += vec3(0.02,0.025,0.04)*smoothstep(0.85,1.0,vUV.x)*face;
+  col = mix(mistCol, col, smoothstep(0.0, 0.45, h));
+  gl_FragColor = vec4(col, 1.0);
+}`;
+function fbmJS(x, seed) { let s = 0, a = 0.5, f = 1; for (let i = 0; i < 6; i++) { s += a * (Math.sin(x * f * 1.7 + seed * 3.1 + i) * 0.5 + Math.sin(x * f * 2.9 + seed * 7.3 - i * 1.3) * 0.5); f *= 2.1; a *= 0.5; } return s; }
+const mtnLayers = [
+  { r: 2400, h: 330, col: [0.030, 0.042, 0.075], mist: [0.040, 0.050, 0.085] },
+  { r: 1800, h: 250, col: [0.018, 0.026, 0.050], mist: [0.040, 0.048, 0.080] },
+  { r: 1250, h: 170, col: [0.010, 0.015, 0.030], mist: [0.035, 0.040, 0.068] },
+  { r: 800, h: 95, col: [0.005, 0.007, 0.015], mist: [0.030, 0.034, 0.058] },
+];
+const mountains = [];
+mtnLayers.forEach((L, li) => {
+  const seg = 720, pos = [], uvs = [], idx = [];
+  for (let i = 0; i <= seg; i++) {
+    const a = i / seg * Math.PI * 2;
+    let n = 0.55 + 0.45 * fbmJS(a * 3, li * 5.7) + 0.25 * Math.abs(fbmJS(a * 11, li + 2));
+    const dv = Math.atan2(Math.sin(a + Math.PI / 2), Math.cos(a + Math.PI / 2)); // 0 at -z
+    n *= 1 - 0.7 * Math.exp(-dv * dv / (0.08 + li * 0.03));  // valley where the river of lights flows away
+    const h = Math.max(L.h * n, 8);
+    const x = Math.cos(a) * L.r, z = Math.sin(a) * L.r;
+    pos.push(x, -2, z, x, h, z);
+    uvs.push(0, 0, Math.min(1, n), 1);
+    if (i < seg) { const k = i * 2; idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2); }
+  }
+  const m = new B.Mesh('mtn' + li, scene);
+  const vd = new B.VertexData(); vd.positions = pos; vd.indices = idx; vd.uvs = uvs; vd.applyToMesh(m);
+  const mat = new B.ShaderMaterial('mtnM' + li, scene, 'mtn', { attributes: ['position', 'uv'], uniforms: ['worldViewProjection', 'baseCol', 'mistCol', 'moonDir'] });
+  mat.setColor3('baseCol', B.Color3.FromArray(L.col)); mat.setColor3('mistCol', B.Color3.FromArray(L.mist)); mat.setVector3('moonDir', MOON_DIR);
+  mat.backFaceCulling = false;
+  m.material = mat; m.isPickable = false;
+  mountains.push(m);
+});
+
+// ---------- sky lanterns (thin instances) ----------
+B.Effect.ShadersStore.lanternVertexShader = `precision highp float;
+attribute vec3 position; attribute vec3 normal; attribute vec4 lanternData;
+uniform mat4 viewProjection; uniform vec3 camPos;
+#include<instancesDeclaration>
+varying vec3 vLocal; varying vec3 vN; varying vec4 vData; varying float vDist;
+void main(){
+  #include<instancesVertex>
+  vec3 center = finalWorld[3].xyz;
+  float d = length(center - camPos);
+  float s = max(1.0, d/200.0);           // distant lanterns never shrink below a few pixels
+  vec3 wp = center + mat3(finalWorld)*position*s;
+  vLocal = position; vN = normal; vData = lanternData; vDist = d;
+  gl_Position = viewProjection*vec4(wp,1.0);
+}`;
+B.Effect.ShadersStore.lanternFragmentShader = `precision highp float;
+varying vec3 vLocal; varying vec3 vN; varying vec4 vData; varying float vDist; uniform float time; ${NOISE}
+void main(){
+  float h = clamp(vLocal.y/1.3+0.5, 0.0, 1.0);
+  float ph = vData.y*40.0;
+  float flick = 0.82 + 0.10*sin(time*11.0+ph) + 0.08*vn2(vec2(time*7.0, ph));
+  vec3 amber = vec3(1.0, 0.42, 0.10), rose = vec3(1.0, 0.27, 0.30);
+  vec3 paper = mix(amber, rose, vData.x);
+  float glow = mix(2.1, 0.42, pow(h, 0.7)) * flick * vData.z;
+  float ang = atan(vLocal.z, vLocal.x);
+  float rib = smoothstep(0.93, 1.0, abs(cos(ang*2.0)));
+  float hoop = smoothstep(0.06, 0.0, h) + smoothstep(0.95, 1.0, h)*0.6;
+  vec3 col = paper*glow;
+  col += vec3(1.0,0.75,0.45)*pow(1.0-h, 3.0)*0.7*flick;         // hot core near the flame
+  col *= 1.0 - 0.45*rib;
+  col *= 1.0 - 0.6*clamp(hoop,0.0,1.0);
+  if(vN.y > 0.5) col = paper*0.32*flick*vData.z;                  // closed top: thicker paper
+  if(vN.y < -0.5){                                                // open bottom: the flame
+    float r = length(vLocal.xz);
+    col = mix(vec3(1.0,0.78,0.45)*3.2*flick, paper*1.6, smoothstep(0.04, 0.22, r));
+  }
+  // atmospheric dimming into the distance, shifting toward rose
+  float far = smoothstep(120.0, 1500.0, vDist);
+  col *= mix(1.0, 0.55, far);
+  col = mix(col, col*vec3(1.0,0.75,0.7), far);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const N = small ? 1800 : 4000;
+const lantern = B.MeshBuilder.CreateCylinder('lantern', { height: 1.3, diameterTop: 1.0, diameterBottom: 0.78, tessellation: 12 }, scene);
+const lanternMat = new B.ShaderMaterial('lanternM', scene, 'lantern', {
+  attributes: ['position', 'normal', 'lanternData'], uniforms: ['viewProjection', 'world', 'camPos', 'time'],
+});
+lantern.material = lanternMat; lantern.isPickable = false; lantern.alwaysSelectAsActiveMesh = true;
+const mats = new Float32Array(N * 16), data = new Float32Array(N * 4);
+const P = new Float32Array(N * 3), V = new Float32Array(N * 3), S = new Float32Array(N), CEIL = new Float32Array(N), PH = new Float32Array(N);
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+function windAt(x, y, z, t, out) {
+  // base drift toward -z, meandering; the river narrows into a band far away
+  const far = Math.min(1, Math.max(0, -z / 900));
+  const center = 110 * Math.sin(z * 0.003 + 0.4) - 40 * Math.sin(z * 0.0011);
+  out[0] = (center - x) * 0.012 * far + 0.6 * Math.sin(t * 0.13 + z * 0.01);
+  out[2] = -(2.6 + 2.2 * far + Math.min(y, 120) * 0.02);
+}
+const W = [0, 0, 0];
+function spawn(i, x, z, age) {
+  P[i * 3] = x; P[i * 3 + 1] = rnd(0.4, 1.2); P[i * 3 + 2] = z;
+  V[i * 3] = 0; V[i * 3 + 1] = 0; V[i * 3 + 2] = 0;
+  S[i] = rnd(0.85, 1.25); CEIL[i] = 30 + Math.pow(Math.random(), 1.6) * 120; PH[i] = Math.random();
+  data[i * 4] = Math.pow(Math.random(), 1.4); data[i * 4 + 1] = PH[i]; data[i * 4 + 2] = rnd(0.75, 1.15); data[i * 4 + 3] = 0;
+  // pre-warm along its own path so the sky is full from the first frame
+  let t = 0;
+  while (t < age) { step(i, 1.0, t); t += 1.0; }
+}
+function step(i, dt, t) {
+  const k = i * 3, x = P[k], y = P[k + 1], z = P[k + 2];
+  windAt(x, y, z, t, W);
+  // far away the flames burn low and the lanterns sink toward the horizon
+  const fz = Math.min(1, Math.max(0, (-z - 300) / 1200));
+  const ceil = CEIL[i] * (1 - 0.75 * fz * fz * (3 - 2 * fz));
+  const rise = 2.4 * (1 - y / ceil) + 0.25 * (1 - fz);
+  const blend = Math.min(1, dt * 0.6);
+  V[k] += (W[0] - V[k]) * blend;
+  V[k + 1] += (rise - V[k + 1]) * blend;
+  V[k + 2] += (W[2] - V[k + 2]) * blend;
+  P[k] += V[k] * dt; P[k + 1] += V[k + 1] * dt; P[k + 2] += V[k + 2] * dt;
+}
+function shoreSpawn(i, age) { spawn(i, rnd(-90, 70), rnd(-90, 10), age); }
+for (let i = 0; i < N; i++) shoreSpawn(i, Math.random() * 250);
+lantern.thinInstanceSetBuffer('matrix', mats, 16, false);
+lantern.thinInstanceSetBuffer('lanternData', data, 4, true);
+
+function writeMatrices(t) {
+  for (let i = 0; i < N; i++) {
+    const k = i * 3, o = i * 16, s = S[i];
+    windAt(P[k], P[k + 1], P[k + 2], t, W);
+    // tilt with breeze relative to the steady wind, plus a gentle sway
+    const ax = Math.max(-0.5, Math.min(0.5, (V[k + 2] - W[2]) * 0.12 + 0.04 * Math.sin(t * 0.9 + PH[i] * 30)));
+    const az = Math.max(-0.5, Math.min(0.5, -(V[k] - W[0]) * 0.12 + 0.04 * Math.sin(t * 0.7 + PH[i] * 50)));
+    const cx = Math.cos(ax), sx = Math.sin(ax), cz = Math.cos(az), sz = Math.sin(az);
+    // R = Rz * Rx (row-major Babylon layout: rows are basis vectors)
+    mats[o] = cz * s; mats[o + 1] = sz * s; mats[o + 2] = 0; mats[o + 3] = 0;
+    mats[o + 4] = -sz * cx * s; mats[o + 5] = cz * cx * s; mats[o + 6] = sx * s; mats[o + 7] = 0;
+    mats[o + 8] = sz * sx * s; mats[o + 9] = -cz * sx * s; mats[o + 10] = cx * s; mats[o + 11] = 0;
+    mats[o + 12] = P[k]; mats[o + 13] = P[k + 1]; mats[o + 14] = P[k + 2]; mats[o + 15] = 1;
+  }
+  lantern.thinInstanceBufferUpdated('matrix');
+}
+
+// ---------- pier ----------
+const wood = new B.StandardMaterial('wood', scene);
+wood.diffuseColor = new B.Color3(0.32, 0.20, 0.12); wood.specularColor = new B.Color3(0.05, 0.04, 0.03);
+const pierParts = [];
+const PX = 13, PZ0 = 46, PZ1 = 2;
+for (let z = PZ0; z > PZ1; z -= 0.75) {
+  const b = B.MeshBuilder.CreateBox('plank', { width: 4.2, height: 0.16, depth: 0.66 }, scene);
+  b.position.set(PX + rnd(-0.05, 0.05), 1.5, z); b.rotation.y = rnd(-0.015, 0.015); b.material = wood; pierParts.push(b);
+}
+for (let z = PZ0; z >= PZ1 - 0.1; z -= 4.4) for (const dx of [-1.9, 1.9]) {
+  const p = B.MeshBuilder.CreateCylinder('post', { height: 2.3, diameter: 0.3, tessellation: 8 }, scene);
+  p.position.set(PX + dx, 1.15, z); p.material = wood; pierParts.push(p);
+}
+for (const dx of [-1.9, 1.9]) {
+  const r = B.MeshBuilder.CreateBox('rail', { width: 0.14, height: 0.14, depth: PZ0 - PZ1 }, scene);
+  r.position.set(PX + dx, 2.25, (PZ0 + PZ1) / 2); r.material = wood; pierParts.push(r);
+}
+// a hanging lantern at the pier's end lights the planks
+const pierLamp = B.MeshBuilder.CreateCylinder('pierLamp', { height: 1.1, diameterTop: 0.7, diameterBottom: 0.55, tessellation: 12 }, scene);
+const pierLampMat = new B.StandardMaterial('plm', scene); pierLampMat.disableLighting = true; pierLampMat.emissiveColor = new B.Color3(1.6, 0.7, 0.25);
+pierLamp.material = pierLampMat; pierLamp.position.set(PX + 1.9, 4.3, PZ1 + 0.2);
+const pole = B.MeshBuilder.CreateCylinder('pole', { height: 3.2, diameter: 0.16, tessellation: 6 }, scene);
+pole.position.set(PX + 1.9, 3.0, PZ1 - 0.1); pole.material = wood; pierParts.push(pole, pierLamp);
+pierLight.position.set(PX + 1.9, 4.0, PZ1 + 0.4);
+pierParts.forEach(p => p.isPickable = false);
+
+// ---------- floating lotus lights ----------
+const petalMat = new B.StandardMaterial('petal', scene);
+petalMat.disableLighting = true; petalMat.emissiveColor = new B.Color3(0.95, 0.32, 0.45);
+const coreMat = new B.StandardMaterial('core', scene);
+coreMat.disableLighting = true; coreMat.emissiveColor = new B.Color3(2.2, 1.25, 0.55);
+const lotusBase = B.MeshBuilder.CreateCylinder('lotus', { height: 0.55, diameterTop: 1.9, diameterBottom: 0.7, tessellation: 8 }, scene);
+lotusBase.material = petalMat;
+const flameBase = B.MeshBuilder.CreateSphere('flame', { diameter: 0.38, segments: 8 }, scene);
+flameBase.scaling.y = 1.6; flameBase.material = coreMat;
+const lotus = [];
+const LOTUS_N = small ? 10 : 16;
+for (let i = 0; i < LOTUS_N; i++) {
+  const p = i === 0 ? lotusBase : lotusBase.createInstance('l' + i);
+  const f = i === 0 ? flameBase : flameBase.createInstance('f' + i);
+  const x = rnd(-45, 30), z = rnd(-40, 32);
+  lotus.push({ p, f, x, z, ph: Math.random() * 6.28, vx: rnd(-0.15, 0.15), vz: rnd(-0.25, 0.05) });
+  p.isPickable = f.isPickable = false;
+}
+
+// ---------- lake with planar mirror ----------
+const mirror = new B.MirrorTexture('mirror', { ratio: small ? 0.35 : 0.5 }, scene, true);
+mirror.mirrorPlane = new B.Plane(0, -1, 0, 0);
+mirror.renderList.push(sky, ...mountains, lantern, lotusBase, flameBase, ...pierParts);
+mirror.clearColor = scene.clearColor;
+scene.customRenderTargets.push(mirror); // ShaderMaterial does not register its render targets itself
+B.Effect.ShadersStore.waterVertexShader = `precision highp float;
+attribute vec3 position; uniform mat4 world; uniform mat4 viewProjection; varying vec3 vW;
+void main(){ vec4 w = world*vec4(position,1.0); vW = w.xyz; gl_Position = viewProjection*w; }`;
+B.Effect.ShadersStore.waterFragmentShader = `precision highp float;
+varying vec3 vW; uniform sampler2D mirrorTex; uniform vec2 screen; uniform float time; uniform vec3 camPos; uniform vec3 moonDir; ${NOISE}
+float wave(vec2 p){ return vn2(p*0.18 + vec2(time*0.12, time*0.05)) + 0.5*vn2(p*0.45 - vec2(time*0.07, time*0.16)) + 0.25*vn2(p*1.3 + time*0.3); }
+void main(){
+  vec2 uv = gl_FragCoord.xy/screen;
+  float dist = length(vW - camPos);
+  vec2 p = vW.xz;
+  float e = 0.35;
+  vec2 g = vec2(wave(p+vec2(e,0.0))-wave(p-vec2(e,0.0)), wave(p+vec2(0.0,e))-wave(p-vec2(0.0,e)));
+  float near = 1.0 - smoothstep(40.0, 900.0, dist);
+  vec2 off = g*vec2(0.004, 0.006)*near;
+  vec3 refl = vec3(0.0);
+  // a short vertical smear: reflections on real water stretch toward the viewer
+  for(int i=0;i<6;i++){ float f = float(i)/5.0; refl += texture2D(mirrorTex, uv + off + vec2(0.0, -f*0.008*near)).rgb; }
+  refl /= 6.0;
+  vec3 V = normalize(camPos - vW);
+  float fres = 0.55 + 0.4*pow(1.0 - abs(V.y), 4.0);
+  vec3 col = vec3(0.002, 0.004, 0.010) + refl*fres;
+  // glitter along the moon path
+  vec3 nrm = normalize(vec3(-g.x*0.9, 1.0, -g.y*0.9));
+  vec3 H = normalize(V + moonDir);
+  col += vec3(0.6,0.65,0.8)*pow(max(dot(nrm,H),0.0), 600.0)*near*0.6;
+  float fogF = 1.0 - exp(-dist*0.00035);
+  col = mix(col, vec3(0.03,0.035,0.06), fogF*0.5);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const water = B.MeshBuilder.CreateGround('water', { width: 7000, height: 7000 }, scene);
+const waterMat = new B.ShaderMaterial('waterM', scene, 'water', {
+  attributes: ['position'], uniforms: ['world', 'viewProjection', 'screen', 'time', 'camPos', 'moonDir'], samplers: ['mirrorTex'],
+});
+waterMat.setTexture('mirrorTex', mirror); waterMat.setVector3('moonDir', MOON_DIR);
+water.material = waterMat;
+
+// ---------- low mist ----------
+B.Effect.ShadersStore.mistVertexShader = B.Effect.ShadersStore.waterVertexShader;
+B.Effect.ShadersStore.mistFragmentShader = `precision highp float;
+varying vec3 vW; uniform float time; uniform vec3 camPos; ${NOISE}
+void main(){
+  float n = fbm2(vW.xz*0.012 + vec2(time*0.010, time*0.004));
+  n = smoothstep(0.35, 0.85, n);
+  float dist = length(vW - camPos);
+  float fade = smoothstep(15.0, 80.0, dist) * (1.0 - smoothstep(900.0, 2500.0, dist));
+  gl_FragColor = vec4(vec3(0.05,0.055,0.085)*n*fade*1.2, 1.0);
+}`;
+const mist = B.MeshBuilder.CreateGround('mist', { width: 6000, height: 6000 }, scene);
+mist.position.y = 2.5;
+const mistMat = new B.ShaderMaterial('mistM', scene, 'mist', { attributes: ['position'], uniforms: ['world', 'viewProjection', 'time', 'camPos'], needAlphaBlending: true });
+mistMat.alphaMode = B.Constants.ALPHA_ADD; mistMat.backFaceCulling = false; mistMat.disableDepthWrite = true;
+mist.material = mistMat; mist.isPickable = false;
+
+// ---------- post processing ----------
+const pipe = new B.DefaultRenderingPipeline('pipe', true, scene, [camera]);
+pipe.samples = 4;
+pipe.bloomEnabled = true; pipe.bloomThreshold = 0.75; pipe.bloomWeight = 0.45; pipe.bloomKernel = 64; pipe.bloomScale = 0.5;
+pipe.imageProcessingEnabled = true;
+pipe.imageProcessing.toneMappingEnabled = true;
+pipe.imageProcessing.toneMappingType = B.ImageProcessingConfiguration.TONEMAPPING_ACES;
+pipe.imageProcessing.exposure = 1.15; pipe.imageProcessing.contrast = 1.15;
+pipe.imageProcessing.vignetteEnabled = true; pipe.imageProcessing.vignetteWeight = 2.2; pipe.imageProcessing.vignetteColor = new B.Color4(0, 0, 0, 0);
+pipe.depthOfFieldEnabled = !small;
+pipe.depthOfFieldBlurLevel = B.DepthOfFieldEffectBlurLevel.Low;
+pipe.depthOfField.focalLength = 30; pipe.depthOfField.fStop = 2.8; pipe.depthOfField.focusDistance = 160000;
+pipe.fxaaEnabled = false;
+
+// ---------- interaction ----------
+let down = null, release = 0;
+const ray = new B.Ray(B.Vector3.Zero(), B.Vector3.Zero(), 1);
+let breeze = null; // {o, d, push}
+function rayFrom(x, y) { scene.createPickingRayToRef(x, y, B.Matrix.Identity(), ray, camera); return ray; }
+canvas.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY }; });
+canvas.addEventListener('pointerup', e => {
+  if (!down) return;
+  const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y); down = null;
+  if (moved >= 5) return;
+  const r = rayFrom(scene.pointerX, scene.pointerY);
+  if (r.direction.y >= -0.002) return;
+  const t = -r.origin.y / r.direction.y;
+  const hx = r.origin.x + r.direction.x * t, hz = r.origin.z + r.direction.z * t;
+  const count = small ? 40 : 70;
+  for (let j = 0; j < count; j++) {
+    const i = release; release = (release + 1) % N;
+    const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * Math.min(14, 3 + t * 0.03);
+    spawn(i, hx + Math.cos(a) * rr, hz + Math.sin(a) * rr, Math.random() * 1.5);
+    V[i * 3 + 1] = rnd(0.5, 2.5);
+  }
+});
+let lastPX = null, lastPY = null;
+canvas.addEventListener('pointermove', e => {
+  if (lastPX !== null) {
+    const dx = e.clientX - lastPX, dy = e.clientY - lastPY;
+    if (Math.abs(dx) + Math.abs(dy) > 0.5) {
+      const r = rayFrom(scene.pointerX, scene.pointerY);
+      const right = camera.getDirection(B.Axis.X), up = camera.getDirection(B.Axis.Y);
+      const push = right.scale(dx).add(up.scale(-dy)).scale(0.06);
+      breeze = { o: r.origin.clone(), d: r.direction.clone(), push, life: 1 };
+    }
+  }
+  lastPX = e.clientX; lastPY = e.clientY;
+});
+
+function applyBreeze(dt) {
+  if (!breeze) return;
+  const { o, d, push } = breeze;
+  const f = breeze.life * Math.min(1, dt * 6);
+  for (let i = 0; i < N; i++) {
+    const k = i * 3;
+    const rx = P[k] - o.x, ry = P[k + 1] - o.y, rz = P[k + 2] - o.z;
+    const along = rx * d.x + ry * d.y + rz * d.z;
+    if (along < 0 || along > 450) continue;
+    const px = rx - d.x * along, py = ry - d.y * along, pz = rz - d.z * along;
+    const rad = 6 + along * 0.08;
+    const q = (px * px + py * py + pz * pz) / (rad * rad);
+    if (q > 1) continue;
+    const w = (1 - q) * f;
+    V[k] += push.x * w; V[k + 1] += push.y * w * 0.5; V[k + 2] += push.z * w;
+  }
+  breeze.life *= Math.pow(0.02, dt);
+  if (breeze.life < 0.02) breeze = null;
+}
+
+// ---------- loop ----------
+let time = 0;
+scene.onBeforeRenderObservable.add(() => {
+  const dt = Math.min(engine.getDeltaTime() / 1000, 0.05);
+  time += dt;
+  applyBreeze(dt);
+  for (let i = 0; i < N; i++) {
+    step(i, dt, time);
+    const k = i * 3;
+    if (P[k + 2] < -1700 || P[k + 1] > 400 || Math.abs(P[k]) > 1500 || P[k + 2] > 300) shoreSpawn(i, 0);
+  }
+  writeMatrices(time);
+  for (const l of lotus) {
+    l.x += l.vx * dt; l.z += l.vz * dt;
+    if (l.z < -60) l.z = 34;
+    const bob = 0.08 * Math.sin(time * 1.3 + l.ph);
+    l.p.position.set(l.x, 0.25 + bob, l.z); l.p.rotation.y = l.ph + time * 0.05;
+    l.p.rotation.x = 0.05 * Math.sin(time * 0.9 + l.ph);
+    l.f.position.set(l.x, 0.75 + bob, l.z);
+    l.f.scaling.x = l.f.scaling.z = 1 + 0.12 * Math.sin(time * 12 + l.ph * 7);
+  }
+  pierLampMat.emissiveColor.set(1.6 + 0.15 * Math.sin(time * 9.0), 0.7, 0.25);
+  pierLight.intensity = 2.4 + 0.2 * Math.sin(time * 9.0) * Math.sin(time * 5.3);
+  const cp = camera.position;
+  skyMat.setFloat('time', time);
+  lanternMat.setFloat('time', time); lanternMat.setVector3('camPos', cp);
+  waterMat.setFloat('time', time); waterMat.setVector3('camPos', cp);
+  waterMat.setVector2('screen', new B.Vector2(engine.getRenderWidth(), engine.getRenderHeight()));
+  mistMat.setFloat('time', time); mistMat.setVector3('camPos', cp);
+});
+
+engine.runRenderLoop(() => scene.render());
+addEventListener('resize', () => engine.resize());
+</script>
+</body>
+</html>

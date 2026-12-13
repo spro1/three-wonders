@@ -4,6 +4,7 @@
 
 - [ ] This PR adds only one folder: `demos/<slug>/` with `index.html` and `thumb.jpg`
 - [ ] `node scripts/build.mjs --only-validate` passes
+- [ ] It uses one engine from the table in CONTRIBUTING.md (pinned version, or no library) and loads nothing else from the network
 - [ ] It holds 60fps on my machine
 - [ ] I tested it on a touch device or small screen
 - [ ] Screenshot attached

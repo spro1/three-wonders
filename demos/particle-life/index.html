@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Particle Life — Three Wonders</title>
+<meta name="demo:title" content="Particle Life">
+<meta name="demo:description" content="Simple attraction rules between coloured particles evolve into swimming, hunting creatures on the GPU.">
+<meta name="demo:tags" content="Compute shaders, Emergence">
+<meta name="demo:engine" content="webgpu">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: crosshair; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+  .seed { right: 30px; bottom: 32px; text-align: right; transition: opacity .6s, transform .6s; }
+  .seed small { display: block; font-size: 10px; letter-spacing: .34em; opacity: .5; text-transform: uppercase; margin-bottom: 8px; }
+  .seed span { font-size: 18px; letter-spacing: .3em; font-weight: 300; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .seed i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 5px; vertical-align: middle; }
+  .seed.hide { opacity: 0; transform: translateY(6px); }
+  .msg { inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 18px; letter-spacing: .12em; line-height: 1.7; padding: 24px; background: radial-gradient(ellipse at center, #0d0a1c 0%, #000 70%); }
+  .msg b { display: block; font-weight: 100; font-size: 13px; letter-spacing: .3em; opacity: .5; text-transform: uppercase; margin-top: 10px; }
+  @media (max-width: 700px) { .seed { bottom: auto; top: 22px; right: 22px; } .seed span { font-size: 14px; } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Particle Life</h1><p>Click for new rules · drag to stir · scroll to zoom</p></div>
+<div class="ui seed hide" id="seed"><small>Species seed</small><span id="code"></span><div id="dots" style="margin-top:8px"></div></div>
+<script type="module">
+const canvas = document.getElementById('c');
+const fail = (t) => {
+  const d = document.createElement('div');
+  d.className = 'ui msg';
+  d.innerHTML = t + '<b>Particle Life</b>';
+  document.body.appendChild(d);
+};
+const PALETTE = [[0.95,0.06,0.25],[0.10,0.28,1.0],[0.05,0.90,0.40],[0.62,0.16,1.0],[1.0,0.55,0.06],[0.05,0.80,1.0]];
+
+// ---------- rule generation: a seed code fully determines the 6x6 matrix ----------
+const B32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+function rngFrom(s) { return () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function makeCode(type, seed) { let s = ''; for (let i = 0; i < 6; i++) { s = B32[seed & 31] + s; seed >>>= 5; } return type + '-' + s.slice(0, 3) + s.slice(3); }
+function parseCode(code) { const [t, s] = code.split('-'); let n = 0; for (const ch of s) n = n * 32 + B32.indexOf(ch); return [t, n >>> 0]; }
+function matrixFor(code) {
+  const [type, seed] = parseCode(code), r = rngFrom(seed), u = (a, b) => a + (b - a) * r();
+  const m = new Float32Array(36), A = (i, j, v) => { m[i * 6 + j] = v; };
+  for (let i = 0; i < 36; i++) m[i] = u(-1, 1);
+  if (type === 'S') {        // chasing chains: each species follows the next one
+    for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++) A(i, j, u(-0.25, 0.15));
+    for (let i = 0; i < 6; i++) { A(i, i, u(0.6, 1)); A(i, (i + 1) % 6, u(0.25, 0.7)); A((i + 1) % 6, i, u(-0.5, -0.05)); }
+  } else if (type === 'C') { // cells: core species wrapped by a membrane species
+    for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++) A(i, j, u(-0.7, 0.05));
+    for (let k = 0; k < 6; k += 2) { const c = k, s = k + 1; A(c, c, u(0.7, 1)); A(s, s, u(-0.3, 0.1)); A(s, c, u(0.5, 0.9)); A(c, s, u(0.1, 0.5)); const nx = (k + 3) % 6; A(c, nx, u(0.3, 0.7)); A(nx, c, u(-0.6, -0.1)); }
+  } else if (type === 'H') { // hunters: antisymmetric pairs, prey flees what hunts it
+    for (let i = 0; i < 6; i++) { A(i, i, u(0.3, 1)); for (let j = i + 1; j < 6; j++) { const x = u(-1, 1); A(i, j, x); A(j, i, -x * u(0.4, 1)); } }
+  }
+  return m;
+}
+const GOOD = ['S-M3V9DR', 'H-4TB8NE', 'S-2XQJ7C', 'H-9WD3KF'];
+function randomCode() {
+  const x = Math.random(), t = x < 0.3 ? 'R' : x < 0.6 ? 'S' : x < 0.75 ? 'C' : 'H';
+  return makeCode(t, (Math.random() * 2 ** 30) >>> 0);
+}
+
+// ---------- WGSL ----------
+const CAP = 96;
+const COMMON = /* wgsl */`
+@group(0) @binding(0) var<uniform> U: array<vec4f, 14>;
+fn cellOf(p: vec2f) -> u32 {
+  let g = vec2u(U[0].zw);
+  let c = min(vec2u(max(floor(p), vec2f(0.0))), g - 1u);
+  return c.y * g.x + c.x;
+}`;
+const COUNT = COMMON + `
+@group(0) @binding(1) var<storage, read> P: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> cnt: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> offs: array<u32>;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= u32(U[1].x)) { return; }
+  offs[id.x] = atomicAdd(&cnt[cellOf(P[id.x].xy)], 1u);
+}`;
+const SCAN = COMMON + `
+@group(0) @binding(1) var<storage, read> cnt: array<u32>;
+@group(0) @binding(2) var<storage, read_write> start: array<u32>;
+var<workgroup> sh: array<u32, 256>;
+@compute @workgroup_size(256) fn main(@builtin(local_invocation_index) l: u32) {
+  let C = u32(U[1].y);
+  let per = (C + 255u) / 256u;
+  let b = min(l * per, C);
+  let e = min(b + per, C);
+  var s = 0u;
+  for (var k = b; k < e; k++) { s += cnt[k]; }
+  sh[l] = s;
+  workgroupBarrier();
+  for (var o = 1u; o < 256u; o *= 2u) {
+    var v = 0u;
+    if (l >= o) { v = sh[l - o]; }
+    workgroupBarrier();
+    sh[l] += v;
+    workgroupBarrier();
+  }
+  var run = sh[l] - s;
+  for (var k = b; k < e; k++) { start[k] = run; run += cnt[k]; }
+}`;
+const SCATTER = COMMON + `
+@group(0) @binding(1) var<storage, read> P: array<vec4f>;
+@group(0) @binding(2) var<storage, read> M: array<u32>;
+@group(0) @binding(3) var<storage, read> start: array<u32>;
+@group(0) @binding(4) var<storage, read> offs: array<u32>;
+@group(0) @binding(5) var<storage, read_write> S: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> SM: array<u32>;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= u32(U[1].x)) { return; }
+  let d = start[cellOf(P[i].xy)] + offs[i];
+  S[d] = P[i];
+  SM[d] = M[i];
+}`;
+const FORCE = COMMON + `
+@group(0) @binding(1) var<storage, read> S: array<vec4f>;
+@group(0) @binding(2) var<storage, read> SM: array<u32>;
+@group(0) @binding(3) var<storage, read> start: array<u32>;
+@group(0) @binding(4) var<storage, read> cnt: array<u32>;
+@group(0) @binding(5) var<storage, read_write> P: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> M: array<u32>;
+fn wrapd(d: vec2f) -> vec2f { let W = U[0].xy; return d - W * round(d / W); }
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= u32(U[1].x)) { return; }
+  let me = S[i];
+  let mm = SM[i];
+  let sp = mm & 7u;
+  var row: array<f32, 6>;
+  for (var k = 0u; k < 6u; k++) { let idx = sp * 6u + k; row[k] = U[4u + idx / 4u][idx % 4u]; }
+  let beta = U[2].y;
+  let ib = 1.0 / beta;
+  let i1b = 1.0 / (1.0 - beta);
+  var p = me.xy;
+  var v = me.zw;
+  let g = vec2i(U[0].zw);
+  let c0 = cellOf(p);
+  let ci = vec2i(i32(c0 % u32(g.x)), i32(c0 / u32(g.x)));
+  var f = vec2f(0.0);
+  for (var dy = -1; dy <= 1; dy++) {
+    let cy = (ci.y + dy + g.y) % g.y;
+    for (var dx = -1; dx <= 1; dx++) {
+      let c = u32(cy * g.x + (ci.x + dx + g.x) % g.x);
+      let s = start[c];
+      let n = cnt[c];
+      // crowded cell: sample a window of CAP neighbours and rescale, keeps dense clumps cheap
+      let used = min(n, ${CAP}u);
+      let o0 = (i * 7919u) % max(n, 1u);
+      var fc = vec2f(0.0);
+      for (var k = 0u; k < used; k++) {
+        var j = o0 + k;
+        if (j >= n) { j -= n; }
+        j += s;
+        let d = wrapd(S[j].xy - p);
+        let r2 = dot(d, d);
+        if (r2 >= 1.0 || r2 < 1e-10) { continue; }
+        let r = sqrt(r2);
+        var fm: f32;
+        if (r < beta) { fm = r * ib - 1.0; }
+        else { fm = row[SM[j] & 7u] * (1.0 - abs(2.0 * r - 1.0 - beta) * i1b); }
+        fc += d * (fm / r);
+      }
+      f += fc * (f32(n) / f32(max(used, 1u)));
+    }
+  }
+  let dt = U[1].z;
+  v = v * U[1].w + f * (U[2].x * dt);
+  // drag: nudge particles toward the pointer's velocity like a current
+  if (U[2].w > 0.5) {
+    let dm = wrapd(p - U[3].xy);
+    let w = max(0.0, 1.0 - length(dm) / U[2].z);
+    v = mix(v, U[3].zw, w * w * 0.2);
+  }
+  // click: soft radial pulse
+  if (U[13].z > 0.0) {
+    let dk = wrapd(p - U[13].xy);
+    let l = length(dk) + 1e-4;
+    v += dk / l * U[13].z * exp(-l * l / (U[13].w * U[13].w));
+  }
+  let sv = length(v);
+  if (sv > 30.0) { v *= 30.0 / sv; }
+  p += v * dt;
+  let W = U[0].xy;
+  p -= W * floor(p / W);
+  P[i] = vec4f(p, v);
+  M[i] = mm;
+}`;
+const FS_TRI = /* wgsl */`
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+  let x = f32((i << 1u) & 2u); let y = f32(i & 2u);
+  var o: VO; o.pos = vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0); o.uv = vec2f(x, y); return o;
+}`;
+const FADE = FS_TRI + `@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0); }`;
+const DRAW = /* wgsl */`
+@group(0) @binding(0) var<uniform> R: array<vec4f, 3>;
+@group(0) @binding(1) var<storage, read> P: array<vec4f>;
+@group(0) @binding(2) var<storage, read> M: array<u32>;
+const PAL = array<vec3f, 6>(${PALETTE.map(c => `vec3f(${c.join(',')})`).join(',')});
+struct VO { @builtin(position) pos: vec4f, @location(0) q: vec2f, @location(1) col: vec3f };
+fn hash(x: u32) -> f32 { var h = x * 747796405u + 2891336453u; h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u; return f32((h >> 22u) ^ h) / 4294967295.0; }
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  let pv = P[ii];
+  let mm = M[ii];
+  let W = R[0].zw;
+  var rel = pv.xy - R[0].xy;
+  rel -= W * round(rel / W);
+  let depth = hash(mm >> 3u);                 // per-particle pseudo depth: far = small, dim, cooler
+  let speed = length(pv.zw);
+  let corner = array<vec2f, 6>(vec2f(-1,-1), vec2f(1,-1), vec2f(-1,1), vec2f(-1,1), vec2f(1,-1), vec2f(1,1))[vi];
+  let size = R[1].y * mix(0.55, 1.35, depth) * (1.0 + min(speed / R[2].y, 1.0) * 0.35);
+  let px = rel * R[1].x + corner * size;
+  var o: VO;
+  o.pos = vec4f(px.x / R[1].z, -px.y / R[1].w, 0.0, 1.0);
+  o.q = corner;
+  let base = PAL[mm & 7u];
+  let cool = mix(base, base * vec3f(0.55, 0.75, 1.25), (1.0 - depth) * 0.5);
+  let sn = clamp(speed / R[2].y, 0.0, 2.5);
+  let hot = mix(cool, vec3f(1.0, 0.95, 0.9), min(sn * 0.12, 0.3));
+  o.col = hot * R[2].x * (0.28 + 0.72 * sn) * mix(0.45, 1.0, depth);
+  return o;
+}
+@fragment fn fs(i: VO) -> @location(0) vec4f {
+  let d2 = dot(i.q, i.q);
+  if (d2 > 1.0) { discard; }
+  let a = exp(-d2 * 4.0) * 0.55 + exp(-d2 * 18.0) * 0.8;
+  return vec4f(i.col * a * (1.0 - d2), 1.0);
+}`;
+const DOWN = FS_TRI + `
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@fragment fn fs(i: VO) -> @location(0) vec4f {
+  let t = 1.0 / vec2f(textureDimensions(src));
+  var c = textureSample(src, smp, i.uv) * 4.0;
+  c += textureSample(src, smp, i.uv + vec2f(-t.x, -t.y));
+  c += textureSample(src, smp, i.uv + vec2f( t.x, -t.y));
+  c += textureSample(src, smp, i.uv + vec2f(-t.x,  t.y));
+  c += textureSample(src, smp, i.uv + vec2f( t.x,  t.y));
+  return vec4f(c.rgb / 8.0, 1.0);
+}`;
+const UP = FS_TRI + `
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@fragment fn fs(i: VO) -> @location(0) vec4f {
+  let t = 1.0 / vec2f(textureDimensions(src));
+  var c = textureSample(src, smp, i.uv + vec2f(-2.0 * t.x, 0.0));
+  c += textureSample(src, smp, i.uv + vec2f(2.0 * t.x, 0.0));
+  c += textureSample(src, smp, i.uv + vec2f(0.0, -2.0 * t.y));
+  c += textureSample(src, smp, i.uv + vec2f(0.0, 2.0 * t.y));
+  c += textureSample(src, smp, i.uv + vec2f(-t.x, -t.y)) * 2.0;
+  c += textureSample(src, smp, i.uv + vec2f(t.x, -t.y)) * 2.0;
+  c += textureSample(src, smp, i.uv + vec2f(-t.x, t.y)) * 2.0;
+  c += textureSample(src, smp, i.uv + vec2f(t.x, t.y)) * 2.0;
+  return vec4f(c.rgb / 12.0, 1.0);
+}`;
+const COMP = FS_TRI + `
+@group(0) @binding(0) var trail: texture_2d<f32>;
+@group(0) @binding(1) var bloom: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+@group(0) @binding(3) var<uniform> C: array<vec4f, 2>;
+fn aces(x: vec3f) -> vec3f { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)); }
+@fragment fn fs(i: VO) -> @location(0) vec4f {
+  let dc = i.uv - 0.5;
+  let ca = dc * dot(dc, dc) * 0.006;
+  let tr = vec3f(textureSample(trail, smp, i.uv + ca).r, textureSample(trail, smp, i.uv).g, textureSample(trail, smp, i.uv - ca).b);
+  let bl = vec3f(textureSample(bloom, smp, i.uv + ca * 2.0).r, textureSample(bloom, smp, i.uv).g, textureSample(bloom, smp, i.uv - ca * 2.0).b);
+  var c = tr + bl * C[1].z;
+  let asp = vec2f(C[1].y, 1.0);
+  c += vec3f(0.010, 0.006, 0.022) * (1.0 - smoothstep(0.0, 0.9, length(dc * asp)));
+  let fd = length((i.uv - C[0].yz) * asp);
+  c += vec3f(0.35, 0.45, 0.8) * C[0].x * (exp(-fd * fd * 6.0) * 0.8 + 0.12);
+  let ex = c * C[0].w;
+  let L = max(dot(ex, vec3f(0.2126, 0.7152, 0.0722)), 1e-5);
+  c = mix(aces(ex), clamp(ex * (aces(vec3f(L)).x / L), vec3f(0.0), vec3f(1.0)), 0.55);
+  c *= 1.0 - 0.45 * smoothstep(0.35, 0.95, length(dc * vec2f(1.0, 0.85)) * 1.25);
+  c = pow(c, vec3f(1.0 / 2.2));
+  let n = fract(sin(dot(i.pos.xy + C[1].x, vec2f(12.9898, 78.233))) * 43758.5453);
+  return vec4f(c + (n - 0.5) / 255.0, 1.0);
+}`;
+
+// ---------- setup ----------
+async function main() {
+  if (!navigator.gpu) return fail('This demo needs WebGPU (recent Chrome, Edge or Safari)');
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) return fail('This demo needs WebGPU (recent Chrome, Edge or Safari)');
+  const device = await adapter.requestDevice();
+  device.lost.then((info) => { if (info.reason !== 'destroyed') fail('The GPU device was lost.<br>Reload the page to restart.'); });
+  const ctx = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+
+  const small = innerWidth < 700;
+  const N = small ? 32768 : 65536;
+  const DENSITY = 40;                        // average particles per interaction cell
+  const aspect = innerWidth / innerHeight;
+  const cellsWanted = N / DENSITY;
+  const GW = Math.max(8, Math.round(Math.sqrt(cellsWanted * aspect)));
+  const GH = Math.max(8, Math.round(cellsWanted / GW));
+  const CELLS = GW * GH;
+  const WORLD = [GW, GH];                    // interaction radius = 1 world unit = 1 cell
+
+  const buf = (size, usage) => device.createBuffer({ size, usage });
+  const ST = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+  const P = buf(N * 16, ST), M = buf(N * 4, ST), S = buf(N * 16, ST), SM = buf(N * 4, ST);
+  const cnt = buf(CELLS * 4, ST), start = buf(CELLS * 4, ST), offs = buf(N * 4, ST);
+  const simU = buf(14 * 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const drawU = buf(3 * 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const compU = buf(2 * 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+
+  const init = new Float32Array(N * 4), meta = new Uint32Array(N);
+  for (let i = 0; i < N; i++) { init[i * 4] = Math.random() * GW; init[i * 4 + 1] = Math.random() * GH; meta[i] = (i << 3) | (i % 6); }
+  device.queue.writeBuffer(P, 0, init);
+  device.queue.writeBuffer(M, 0, meta);
+
+  device.pushErrorScope('validation');
+  const comp = (code) => device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } });
+  const pCount = comp(COUNT), pScan = comp(SCAN), pScatter = comp(SCATTER), pForce = comp(FORCE);
+  const bg = (pipe, list) => device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: list.map((r, i) => ({ binding: i, resource: r })) });
+  const B = (b) => ({ buffer: b });
+  const gCount = bg(pCount, [B(simU), B(P), B(cnt), B(offs)]);
+  const gScan = bg(pScan, [B(simU), B(cnt), B(start)]);
+  const gScatter = bg(pScatter, [B(simU), B(P), B(M), B(start), B(offs), B(S), B(SM)]);
+  const gForce = bg(pForce, [B(simU), B(S), B(SM), B(start), B(cnt), B(P), B(M)]);
+
+  const HDR = 'rgba16float';
+  const rp = (code, fmt, blend, extra = {}) => {
+    const module = device.createShaderModule({ code });
+    return device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [{ format: fmt, blend }] }, primitive: { topology: 'triangle-list' }, ...extra });
+  };
+  const ADD = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
+  const FADEB = { color: { srcFactor: 'zero', dstFactor: 'constant', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'constant', operation: 'add' } };
+  const pFade = rp(FADE, HDR, FADEB), pDraw = rp(DRAW, HDR, ADD), pDown = rp(DOWN, HDR), pUp = rp(UP, HDR, ADD), pComp = rp(COMP, format);
+  const gDraw = device.createBindGroup({ layout: pDraw.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: drawU } }, { binding: 1, resource: { buffer: P } }, { binding: 2, resource: { buffer: M } }] });
+  const smp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+  device.popErrorScope().then((e) => { if (e) console.error(e.message); });
+
+  // ---------- size-dependent targets ----------
+  const dpr = Math.min(devicePixelRatio || 1, small ? 1.5 : 1.75);
+  let W = 0, H = 0, trail, levels = [], downG = [], upG = [], compG;
+  function resize() {
+    W = Math.max(1, Math.floor(innerWidth * dpr)); H = Math.max(1, Math.floor(innerHeight * dpr));
+    canvas.width = W; canvas.height = H;
+    trail?.destroy(); levels.forEach((t) => t.destroy());
+    const tex = (w, h) => device.createTexture({ size: [Math.max(1, w), Math.max(1, h)], format: HDR, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    trail = tex(W, H);
+    levels = []; for (let k = 1; k <= 6; k++) levels.push(tex(W >> k, H >> k));
+    const texG = (pipe, t) => device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: t.createView() }, { binding: 1, resource: smp }] });
+    downG = levels.map((t, k) => texG(pDown, k === 0 ? trail : levels[k - 1]));
+    upG = levels.slice(1).map((t) => texG(pUp, t));
+    compG = device.createBindGroup({ layout: pComp.getBindGroupLayout(0), entries: [{ binding: 0, resource: trail.createView() }, { binding: 1, resource: levels[0].createView() }, { binding: 2, resource: smp }, { binding: 3, resource: { buffer: compU } }] });
+    clearTrail = true;
+  }
+  let clearTrail = true;
+  resize();
+  addEventListener('resize', resize);
+
+  // ---------- state ----------
+  const sim = new Float32Array(56);
+  let code = /^[RSCH]-[0-9A-Z]{6}$/.test(location.hash.slice(1)) ? location.hash.slice(1) : GOOD[(Math.random() * GOOD.length) | 0];
+  let matrix = matrixFor(code), targetMatrix = matrix.slice();
+  let zoom = 1, center = [GW / 2, GH / 2], zoomT = 1;
+  let flash = 0, flashUV = [0.5, 0.5], kick = 0, kickPos = [0, 0];
+  let mouse = { on: false, x: 0, y: 0, vx: 0, vy: 0 };
+  let lastRoll = performance.now();
+  const seedEl = document.getElementById('seed'), codeEl = document.getElementById('code'), dotsEl = document.getElementById('dots');
+  function showCode() {
+    seedEl.classList.add('hide');
+    setTimeout(() => {
+      codeEl.textContent = code;
+      const col = (c) => `rgb(${c.map((v) => Math.round(Math.pow(Math.min(1, v), 1 / 2.2) * 255)).join(',')})`;
+      dotsEl.innerHTML = PALETTE.map((c) => `<i style="background:${col(c)};box-shadow:0 0 8px ${col(c)}"></i>`).join('');
+      seedEl.classList.remove('hide');
+    }, 350);
+  }
+  showCode();
+  const scale = () => Math.max(W / GW, H / GH) * zoom;        // device px per world unit (cover fit)
+  const toWorld = (cx, cy) => { const s = scale(); return [center[0] + (cx * dpr - W / 2) / s, center[1] + (cy * dpr - H / 2) / s]; };
+  function roll(cx, cy) {
+    code = randomCode();
+    targetMatrix = matrixFor(code);
+    flash = 1; flashUV = [cx / innerWidth, cy / innerHeight];
+    kickPos = toWorld(cx, cy); kick = 1;
+    lastRoll = performance.now();
+    showCode();
+  }
+
+  // ---------- input ----------
+  let down = null;
+  canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); down = { x: e.clientX, y: e.clientY, moved: false, t: performance.now() }; const w = toWorld(e.clientX, e.clientY); mouse.x = w[0]; mouse.y = w[1]; mouse.vx = mouse.vy = 0; });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!down) return;
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) down.moved = true;
+    if (!down.moved) return;
+    const now = performance.now(), dt = Math.max(1, now - down.t) / 1000;
+    const w = toWorld(e.clientX, e.clientY);
+    let dx = w[0] - mouse.x, dy = w[1] - mouse.y;
+    dx -= GW * Math.round(dx / GW); dy -= GH * Math.round(dy / GH);
+    mouse.vx = mouse.vx * 0.5 + 0.5 * Math.max(-25, Math.min(25, dx / dt));
+    mouse.vy = mouse.vy * 0.5 + 0.5 * Math.max(-25, Math.min(25, dy / dt));
+    mouse.x = w[0]; mouse.y = w[1]; mouse.on = true; down.t = now;
+    lastRoll = now;
+  });
+  const up = (e) => { if (down && !down.moved && e.type === 'pointerup') roll(e.clientX, e.clientY); down = null; mouse.on = false; };
+  canvas.addEventListener('pointerup', up);
+  canvas.addEventListener('pointercancel', up);
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const before = toWorld(e.clientX, e.clientY);
+    zoom = Math.max(1, Math.min(8, zoom * Math.exp(-e.deltaY * 0.0015)));
+    const after = toWorld(e.clientX, e.clientY);
+    center[0] += before[0] - after[0]; center[1] += before[1] - after[1];
+  }, { passive: false });
+
+  // ---------- frame ----------
+  const DT = 0.02, FRICTION = Math.pow(0.5, DT / 0.04);
+  function writeSim() {
+    sim.set([GW, GH, GW, GH, N, CELLS, DT, FRICTION, 10, 0.3, 4 / Math.sqrt(zoom), mouse.on ? 1 : 0, mouse.x, mouse.y, mouse.vx, mouse.vy], 0);
+    sim.set(matrix, 16);
+    sim.set([kickPos[0], kickPos[1], kick * 2.2, 7], 52);
+    device.queue.writeBuffer(simU, 0, sim);
+  }
+  const WG = Math.ceil(N / 256);
+  function step(enc) {
+    enc.clearBuffer(cnt);
+    const p = enc.beginComputePass();
+    p.setPipeline(pCount); p.setBindGroup(0, gCount); p.dispatchWorkgroups(WG);
+    p.setPipeline(pScan); p.setBindGroup(0, gScan); p.dispatchWorkgroups(1);
+    p.setPipeline(pScatter); p.setBindGroup(0, gScatter); p.dispatchWorkgroups(WG);
+    p.setPipeline(pForce); p.setBindGroup(0, gForce); p.dispatchWorkgroups(WG);
+    p.end();
+  }
+  // pre-warm so structure already exists on the first visible frame
+  for (let k = 0; k < 6; k++) { writeSim(); const enc = device.createCommandEncoder(); for (let s = 0; s < 20; s++) step(enc); device.queue.submit([enc.finish()]); }
+
+  const fullPass = (enc, view, pipe, group, load = false) => {
+    const p = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: load ? 'load' : 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+    p.setPipeline(pipe); p.setBindGroup(0, group); p.draw(3); p.end();
+  };
+  let last = performance.now(), acc = 0;
+  const t0 = last;
+  function frame(now) {
+    const dtF = Math.min(0.1, (now - last) / 1000); last = now;
+    if (now - lastRoll > 25000) roll(innerWidth * (0.3 + Math.random() * 0.4), innerHeight * (0.3 + Math.random() * 0.4));
+    // ease toward the new rules so the change morphs instead of snapping
+    const ease = 1 - Math.pow(0.02, dtF);
+    for (let i = 0; i < 36; i++) matrix[i] += (targetMatrix[i] - matrix[i]) * ease;
+    acc = Math.min(acc + dtF, 3 / 60);
+    const enc = device.createCommandEncoder();
+    let steps = 0;
+    while (acc >= 1 / 61 && steps < 2) { acc -= 1 / 60; steps++; }
+    if (steps) { writeSim(); for (let s = 0; s < steps; s++) step(enc); }
+    kick = Math.max(0, kick - dtF * 3);
+    flash = Math.max(0, flash - dtF * 1.6);
+
+    const s = scale();
+    const sz = (small ? 2.6 : 2.4) * dpr * Math.pow(zoom, 0.75);
+    device.queue.writeBuffer(drawU, 0, new Float32Array([center[0], center[1], GW, GH, s, sz, W / 2, H / 2, 0.035, 2.2, now / 1000, 0]));
+    device.queue.writeBuffer(compU, 0, new Float32Array([flash * flash, flashUV[0], flashUV[1], 1.0, (now - t0) % 1000, W / H, 0.32, 0]));
+
+    const tp = enc.beginRenderPass({ colorAttachments: [{ view: trail.createView(), loadOp: clearTrail ? 'clear' : 'load', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+    clearTrail = false;
+    tp.setBlendConstant([0.8, 0.8, 0.8, 1]);
+    tp.setPipeline(pFade); tp.draw(3);
+    tp.setPipeline(pDraw); tp.setBindGroup(0, gDraw); tp.draw(6, N);
+    tp.end();
+    for (let k = 0; k < levels.length; k++) fullPass(enc, levels[k].createView(), pDown, downG[k]);
+    for (let k = levels.length - 2; k >= 0; k--) fullPass(enc, levels[k].createView(), pUp, upG[k], true);
+    fullPass(enc, ctx.getCurrentTexture().createView(), pComp, compG);
+    device.queue.submit([enc.finish()]);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+main().catch((e) => { console.error(e); fail('This demo needs WebGPU (recent Chrome, Edge or Safari)'); });
+</script>
+</body>
+</html>

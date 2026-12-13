@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galactic Collision — Three Wonders</title>
+<meta name="demo:title" content="Galactic Collision">
+<meta name="demo:description" content="Two galaxies of a million stars collide, simulated in WebGPU compute shaders.">
+<meta name="demo:tags" content="Compute shaders, N-body">
+<meta name="demo:engine" content="webgpu">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; color: rgba(255,255,255,.85); opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(28px, 5.5vw, 60px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .22em; opacity: .55; text-transform: uppercase; }
+  .msg { inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; }
+  .msg div { max-width: 460px; font-size: 18px; line-height: 1.6; letter-spacing: .08em; padding: 28px 34px; border: 1px solid rgba(255,255,255,.18); border-radius: 14px; background: rgba(255,255,255,.04); }
+  .msg small { display: block; margin-top: 10px; font-size: 12px; opacity: .5; letter-spacing: .18em; text-transform: uppercase; }
+  .paused { top: 22px; right: 26px; font-size: 11px; letter-spacing: .3em; opacity: 0; transition: opacity .3s; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui paused" id="paused">PAUSED</div>
+<div class="ui title"><h1>Galactic Collision</h1><p>Drag to orbit · scroll to zoom · click to hurl a dwarf galaxy · space to pause</p></div>
+<div class="ui msg" id="msg"><div id="msgText">This demo needs WebGPU (recent Chrome, Edge or Safari)<small>No compatible GPU adapter was found</small></div></div>
+<script type="module">
+const msg = (html) => { document.getElementById('msgText').innerHTML = html; document.getElementById('msg').style.display = 'flex'; };
+const NO_GPU = 'This demo needs WebGPU (recent Chrome, Edge or Safari)<small>No compatible GPU adapter was found</small>';
+
+const small = innerWidth < 700;
+const N = small ? 250000 : 1000000;     // total star particles
+const ND = Math.floor(N * 0.06);        // reserved for the thrown dwarf galaxy (last slots)
+const NG = (N - ND) >> 1;               // per big galaxy
+const NBG = small ? 9000 : 18000;       // background stars + distant galaxy smudges
+
+// Galaxy potential: softened core (Plummer) + dark-halo-like cored isothermal term. Must match the WGSL.
+const GM = 30, E2 = 1, V2 = 18, RC2 = 9, KDF = 0.15, RDF2 = 36;
+const TIME_SCALE = 0.62, RUN_SECONDS = 50;
+
+const canvas = document.getElementById('c');
+let adapter, device;
+try {
+  if (!navigator.gpu) throw 0;
+  adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw 0;
+  device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 256 * 1024 * 1024), maxBufferSize: Math.min(adapter.limits.maxBufferSize, 256 * 1024 * 1024) } });
+} catch (e) { msg(NO_GPU); throw new Error('no webgpu'); }
+device.lost.then(info => { if (info.reason !== 'destroyed') msg('The GPU device was lost<small>Reload the page to restart the simulation</small>'); });
+
+const ctx = canvas.getContext('webgpu');
+const format = navigator.gpu.getPreferredCanvasFormat();
+ctx.configure({ device, format, alphaMode: 'opaque' });
+
+// ---------------------------------------------------------------- WGSL
+const common = /* wgsl */`
+struct Star { p: vec4f, v: vec4f };
+`;
+const computeWGSL = common + /* wgsl */`
+struct Sim { c0: array<vec4f, 3>, c1: array<vec4f, 3>, dt: f32, nsub: u32, count: u32, pad: f32 };
+@group(0) @binding(0) var<storage, read_write> stars: array<Star>;
+@group(0) @binding(1) var<uniform> sim: Sim;
+const GM = ${GM.toFixed(1)}; const E2 = ${E2.toFixed(1)}; const V2 = ${V2.toFixed(1)}; const RC2 = ${RC2.toFixed(1)};
+fn accel(p: vec3f, f: f32) -> vec3f {
+  var a = vec3f(0.0);
+  for (var k = 0u; k < 3u; k++) {
+    let c = mix(sim.c0[k], sim.c1[k], f);
+    if (c.w <= 0.0) { continue; }
+    let d = p - c.xyz;
+    let r2 = dot(d, d);
+    let q = r2 + E2;
+    a -= d * (c.w * (GM * inverseSqrt(q) / q + V2 / (r2 + RC2)));
+  }
+  return a;
+}
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= sim.count) { return; }
+  var s = stars[i];
+  if (s.p.w < 0.0) { return; }
+  var p = s.p.xyz; var v = s.v.xyz;
+  let n = f32(sim.nsub);
+  let h = sim.dt / n;
+  for (var k = 0u; k < sim.nsub; k++) {   // drift-kick-drift leapfrog
+    p += v * (0.5 * h);
+    v += accel(p, (f32(k) + 0.5) / n) * h;
+    p += v * (0.5 * h);
+  }
+  stars[i].p = vec4f(p, s.p.w);
+  stars[i].v = vec4f(v, s.v.w);
+}`;
+
+const starWGSL = common + /* wgsl */`
+struct Cam { vp: mat4x4f, params: vec4f, res: vec4f };
+@group(0) @binding(0) var<storage, read> stars: array<Star>;
+@group(0) @binding(1) var<uniform> cam: Cam;
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) col: vec3f };
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  var o: VO;
+  let s = stars[ii];
+  let gal = s.p.w;
+  if (gal < 0.0) { o.pos = vec4f(2.0, 2.0, 2.0, 1.0); return o; }
+  let corner = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
+  let ty = floor(s.v.w);
+  let rnd = fract(s.v.w);
+  var col: vec3f; var ws: f32; var lum: f32;
+  var clip: vec4f;
+  if (gal > 2.5) {               // background star: fixed tiny size, faint
+    clip = cam.vp * vec4f(s.p.xyz, 1.0);
+    col = mix(vec3f(1.0, 0.72, 0.5), vec3f(0.6, 0.75, 1.0), rnd) * (0.015 + 0.16 * pow(fract(rnd * 7.31), 8.0));
+    if (s.v.x > 0.0) { col = mix(vec3f(1.0, 0.8, 0.6), vec3f(0.75, 0.82, 1.0), s.v.y) * s.v.x; }
+    let px = (1.0 + 0.6 * pow(fract(rnd * 3.17), 12.0)) * cam.params.w;
+    o.pos = clip + vec4f(corner * px * 2.0 / cam.res.xy * clip.w, 0.0, 0.0);
+    o.pos.z = o.pos.w * 0.9999;
+    o.uv = corner; o.col = col;
+    return o;
+  }
+  clip = cam.vp * vec4f(s.p.xyz, 1.0);
+  if (ty < 0.5) {               // bulge: warm gold
+    col = mix(vec3f(1.0, 0.50, 0.17), vec3f(1.0, 0.72, 0.40), rnd); ws = 0.06; lum = 1.15;
+  } else if (ty < 1.5) {        // disc / arms: blue-white
+    col = mix(vec3f(0.22, 0.42, 1.0), vec3f(0.68, 0.80, 1.0), rnd * rnd); ws = 0.05; lum = 0.85;
+  } else {                      // star-forming knots: pink
+    col = mix(vec3f(1.0, 0.22, 0.50), vec3f(1.0, 0.42, 0.75), rnd); ws = 0.07; lum = 2.6;
+  }
+  if (gal < 0.5) { col *= vec3f(1.06, 0.98, 0.90); }
+  else if (gal < 1.5) { col *= vec3f(0.90, 0.98, 1.08); }
+  else { col = mix(col, vec3f(0.45, 1.0, 0.85) * max(col.r, max(col.g, col.b)), 0.45); }
+  // fast-moving (tidally flung) stars glow a hotter blue
+  let sp = length(s.v.xyz);
+  if (ty > 0.5) { col = mix(col, vec3f(0.55, 0.78, 1.0), smoothstep(5.0, 11.0, sp) * 0.55); }
+  let worldPx = ws * cam.params.x / max(clip.w, 0.01);
+  let px = clamp(worldPx, 0.85 * cam.params.w, 2.6 * cam.params.w);
+  let flux = lum * cam.params.y * min(1.0, (worldPx * worldPx) / (px * px)) * (0.6 + 0.8 * fract(rnd * 13.7));
+  o.pos = clip + vec4f(corner * (px * 1.15) * 2.0 / cam.res.xy * clip.w, 0.0, 0.0);
+  o.uv = corner; o.col = col * flux;
+  return o;
+}
+@fragment
+fn fs(i: VO) -> @location(0) vec4f {
+  let r2 = dot(i.uv, i.uv);
+  let a = max(exp(-r2 * 2.6) - 0.074, 0.0);
+  return vec4f(i.col * a, 0.0);
+}`;
+
+const postWGSL = /* wgsl */`
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn fsv(@builtin(vertex_index) i: u32) -> VO {
+  var o: VO;
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = vec2f(p.x, 1.0 - p.y);
+  return o;
+}
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var bloom: texture_2d<f32>;
+struct Post { a: vec4f, right: vec4f, up: vec4f, fwd: vec4f };   // a = exposure, bloom, fade, time; right.w/up.w = tan half-fov
+@group(0) @binding(3) var<uniform> P: Post;
+fn S(uv: vec2f) -> vec3f { return textureSampleLevel(src, smp, uv, 0.0).rgb; }
+@fragment fn down(i: VO) -> @location(0) vec4f {
+  let t = 1.0 / vec2f(textureDimensions(src));
+  var c = S(i.uv) * 4.0;
+  c += S(i.uv + t * vec2f(-1.0, -1.0)) + S(i.uv + t * vec2f(1.0, -1.0)) + S(i.uv + t * vec2f(-1.0, 1.0)) + S(i.uv + t * vec2f(1.0, 1.0));
+  return vec4f(c / 8.0, 1.0);
+}
+@fragment fn up(i: VO) -> @location(0) vec4f {
+  let t = 1.0 / vec2f(textureDimensions(src));
+  var c = S(i.uv + t * vec2f(-2.0, 0.0)) + S(i.uv + t * vec2f(2.0, 0.0)) + S(i.uv + t * vec2f(0.0, -2.0)) + S(i.uv + t * vec2f(0.0, 2.0));
+  c += 2.0 * (S(i.uv + t * vec2f(-1.0, -1.0)) + S(i.uv + t * vec2f(1.0, -1.0)) + S(i.uv + t * vec2f(-1.0, 1.0)) + S(i.uv + t * vec2f(1.0, 1.0)));
+  return vec4f(c / 12.0, 1.0);
+}
+fn hash(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(12.9898, 78.233))) * 43758.5453); }
+fn h3(p: vec3f) -> f32 { return fract(sin(dot(p, vec3f(127.1, 311.7, 74.7))) * 43758.5453); }
+fn vnoise(p: vec3f) -> f32 {
+  let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h3(i), h3(i + vec3f(1, 0, 0)), u.x), mix(h3(i + vec3f(0, 1, 0)), h3(i + vec3f(1, 1, 0)), u.x), u.y),
+             mix(mix(h3(i + vec3f(0, 0, 1)), h3(i + vec3f(1, 0, 1)), u.x), mix(h3(i + vec3f(0, 1, 1)), h3(i + vec3f(1, 1, 1)), u.x), u.y), u.z);
+}
+fn fbm(p: vec3f) -> f32 { var a = 0.5; var s = 0.0; var q = p; for (var k = 0; k < 4; k++) { s += a * vnoise(q); q = q * 2.03 + 1.7; a *= 0.5; } return s; }
+@fragment fn composite(i: VO) -> @location(0) vec4f {
+  let post = P.a;
+  var c = S(i.uv) + textureSampleLevel(bloom, smp, i.uv, 0.0).rgb * post.y;
+  // faint nebular tint fixed to the sky (view direction), so the black is not empty
+  let dir = normalize(P.fwd.xyz + (i.uv.x * 2.0 - 1.0) * P.right.w * P.right.xyz + (1.0 - 2.0 * i.uv.y) * P.up.w * P.up.xyz);
+  let n1 = fbm(dir * 2.2); let n2 = fbm(dir * 3.1 + 5.0);
+  c += (vec3f(0.30, 0.12, 0.55) * pow(n1, 5.0) + vec3f(0.05, 0.22, 0.40) * pow(n2, 5.0)) * 0.03;
+  c *= post.x;
+  // hue-preserving tone map on the max channel: dense cores keep their colour instead of clipping to white
+  let L = max(max(c.r, c.g), c.b);
+  let m = 1.0 - exp(-L);
+  var o = c * (m / max(L, 1e-5));
+  o = mix(o, vec3f(m), smoothstep(2.0, 16.0, L) * 0.3);
+  let d = i.uv - 0.5;
+  o *= 1.0 - dot(d, d) * 0.35;
+  o = pow(max(o, vec3f(0.0)), vec3f(1.0 / 2.2)) * post.z;
+  o += (hash(i.pos.xy + post.w) - 0.5) / 255.0;
+  return vec4f(o, 1.0);
+}`;
+
+// ---------------------------------------------------------------- buffers & pipelines
+const starBuf = device.createBuffer({ size: N * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+const bgBuf = device.createBuffer({ size: NBG * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+const simBuf = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const camBuf = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const postBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+const cMod = device.createShaderModule({ code: computeWGSL });
+const sMod = device.createShaderModule({ code: starWGSL });
+const pMod = device.createShaderModule({ code: postWGSL });
+const computePipe = device.createComputePipeline({ layout: 'auto', compute: { module: cMod, entryPoint: 'main' } });
+const additive = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
+const HDR = 'rgba16float';
+const starPipe = device.createRenderPipeline({
+  layout: 'auto',
+  vertex: { module: sMod, entryPoint: 'vs' },
+  fragment: { module: sMod, entryPoint: 'fs', targets: [{ format: HDR, blend: additive }] },
+  primitive: { topology: 'triangle-strip' },
+});
+const postLayout = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+  { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+  { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+  { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: {} },
+] });
+const pl = device.createPipelineLayout({ bindGroupLayouts: [postLayout] });
+const mkPost = (entry, fmt, blend) => device.createRenderPipeline({ layout: pl, vertex: { module: pMod, entryPoint: 'fsv' }, fragment: { module: pMod, entryPoint: entry, targets: [{ format: fmt, blend }] }, primitive: { topology: 'triangle-list' } });
+const downPipe = mkPost('down', HDR), upPipe = mkPost('up', HDR, additive), compPipe = mkPost('composite', format);
+const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+
+const computeBG = device.createBindGroup({ layout: computePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: starBuf } }, { binding: 1, resource: { buffer: simBuf } }] });
+const starBG = device.createBindGroup({ layout: starPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: starBuf } }, { binding: 1, resource: { buffer: camBuf } }] });
+const bgStarBG = device.createBindGroup({ layout: starPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: bgBuf } }, { binding: 1, resource: { buffer: camBuf } }] });
+
+const LEVELS = 6;
+const dummyTex = device.createTexture({ size: [1, 1], format: HDR, usage: GPUTextureUsage.TEXTURE_BINDING });
+let W = 0, H = 0, dpr = 1, hdrTex, mips = [], downBGs = [], upBGs = [], compBG;
+function resize() {
+  dpr = Math.min(devicePixelRatio || 1, 1.5);  // shortcut: capped below 2 for fill-rate with 1M sprites
+  W = Math.max(1, Math.floor(innerWidth * dpr)); H = Math.max(1, Math.floor(innerHeight * dpr));
+  canvas.width = W; canvas.height = H;
+  const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+  hdrTex?.destroy(); mips.forEach(t => t.destroy());
+  hdrTex = device.createTexture({ size: [W, H], format: HDR, usage });
+  mips = [];
+  for (let i = 1; i <= LEVELS; i++) mips.push(device.createTexture({ size: [Math.max(1, W >> i), Math.max(1, H >> i)], format: HDR, usage }));
+  // bloom passes bind a dummy in slot 2 so no texture is read while it is the render target
+  const bg = (src, b2 = dummyTex) => device.createBindGroup({ layout: postLayout, entries: [
+    { binding: 0, resource: src.createView() }, { binding: 1, resource: sampler },
+    { binding: 2, resource: b2.createView() }, { binding: 3, resource: { buffer: postBuf } }] });
+  downBGs = [hdrTex, ...mips.slice(0, -1)].map(t => bg(t));  // downBGs[i]: src for writing mips[i]
+  upBGs = mips.map(t => bg(t));                               // upBGs[i]: reads mips[i]
+  compBG = bg(hdrTex, mips[0]);
+}
+resize();
+addEventListener('resize', resize);
+
+// ---------------------------------------------------------------- vector helpers
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => mul(a, 1 / Math.hypot(...a));
+const rand = Math.random;
+const gauss = () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(6.283185 * rand());
+const randDir = () => { const z = rand() * 2 - 1, t = rand() * 6.283185, r = Math.sqrt(1 - z * z); return [r * Math.cos(t), z, r * Math.sin(t)]; };
+// rotate v about unit axis k by angle a (Rodrigues)
+const rot = (v, k, a) => add(add(mul(v, Math.cos(a)), mul(cross(k, v), Math.sin(a))), mul(k, dot(k, v) * (1 - Math.cos(a))));
+
+// ---------------------------------------------------------------- galaxy setup (CPU)
+const vcirc = (r, s) => { const r2 = r * r; return Math.sqrt(s * (GM * r2 / Math.pow(r2 + E2, 1.5) + V2 * r2 / (r2 + RC2))); };
+
+// writes `count` stars of one disc galaxy into arr starting at star index `off` (arr indexed relative to `base`)
+function genGalaxy(arr, base, off, count, gid, C, V, n, s, R) {
+  const e1 = norm(cross(n, Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0])), e2 = cross(n, e1);
+  const Rd = R / 3.0, pitch = 0.32 + rand() * 0.18, ph0 = rand() * 6.283;
+  const armTh = (r, arm) => ph0 + arm * Math.PI - Math.log(r / Rd) / Math.tan(pitch);  // trailing log spirals
+  const knots = [];
+  for (let k = 0; k < 220; k++) { const r = R * (0.25 + 0.7 * Math.sqrt(rand())); knots.push([r, armTh(r, k & 1) + 0.12 + gauss() * 0.12]); }
+  for (let i = 0; i < count; i++) {
+    const u = rand();
+    let pos, vel, type;
+    if (u < 0.17) {             // bulge
+      type = 0;
+      const r = Math.min(0.12 + R * 0.075 * -Math.log(1 - rand()) * (0.5 + rand()), R * 0.6);
+      const d = randDir();
+      pos = mul(add(add(mul(e1, d[0]), mul(e2, d[2])), mul(n, d[1] * 0.65)), r);
+      let t = cross(n, pos); const tl = Math.hypot(...t);
+      t = tl > 1e-6 ? mul(t, 1 / tl) : e1;
+      const vr = norm(cross(pos, randDir()));
+      vel = mul(norm(add(mul(t, 0.8), mul(vr, 0.75))), vcirc(r, s) * 0.92);
+    } else {
+      let r, th;
+      if (u > 0.955) {          // star-forming knot
+        type = 2;
+        const k = knots[(rand() * knots.length) | 0];
+        r = Math.max(0.5, k[0] + gauss() * 0.09); th = k[1] + gauss() * 0.09 / k[0];
+      } else {                  // disc, partly concentrated along two log-spiral arms
+        type = 1;
+        r = Math.min(-Rd * Math.log((1 - rand()) * (1 - rand())) + 0.25, R * 1.35);
+        const onArm = rand() < 0.72;
+        for (let tries = 0; tries < 6; tries++) {
+          th = onArm ? armTh(r, rand() < 0.5 ? 0 : 1) + gauss() * (0.16 + 0.05 * r / R) : rand() * 6.283;
+          // dust lane: deplete a thin band just behind each arm (in the inner half of the disc and beyond)
+          let dl = (th - armTh(r, 0)) / Math.PI; dl = (dl - Math.round(dl)) * Math.PI;
+          if (r < 1.2 || Math.abs(dl + 0.26) > 0.1 || rand() > 0.88) break;
+        }
+      }
+      const c = Math.cos(th), sn = Math.sin(th);
+      const h = gauss() * (0.06 + 0.035 * r) * (type === 2 ? 0.4 : 1);
+      pos = add(add(mul(e1, c * r), mul(e2, sn * r)), mul(n, h));
+      const vc = vcirc(r, s);
+      vel = add(add(mul(e1, -sn * vc), mul(e2, c * vc)), mul(randDir(), vc * 0.04));
+    }
+    const j = (off + i - base) * 8;
+    const P = add(C, pos), Vv = add(V, vel);
+    arr[j] = P[0]; arr[j + 1] = P[1]; arr[j + 2] = P[2]; arr[j + 3] = gid;
+    arr[j + 4] = Vv[0]; arr[j + 5] = Vv[1]; arr[j + 6] = Vv[2]; arr[j + 7] = type + rand() * 0.98;
+  }
+}
+
+// ---------------------------------------------------------------- core dynamics (CPU)
+let cores = [];
+function coreStep(h) {
+  for (const c of cores) if (c.s > 0) c.p = add(c.p, mul(c.v, h * 0.5));
+  for (const a of cores) {
+    if (a.s <= 0) continue;
+    let acc = [0, 0, 0];
+    for (const b of cores) {
+      if (a === b || b.s <= 0) continue;
+      const d = sub(a.p, b.p), r2 = dot(d, d), q = r2 + E2;
+      acc = sub(acc, mul(d, b.s * (GM / (q * Math.sqrt(q)) + V2 / (r2 + RC2))));
+      acc = sub(acc, mul(sub(a.v, b.v), KDF * b.s / (1 + r2 / RDF2)));   // dynamical friction
+    }
+    a.acc = acc;
+  }
+  for (const c of cores) if (c.s > 0) { c.v = add(c.v, mul(c.acc, h)); c.p = add(c.p, mul(c.v, h * 0.5)); }
+}
+const simF = new Float32Array(28), simU = new Uint32Array(simF.buffer);
+function writeCores(slot) { for (let k = 0; k < 3; k++) { const c = cores[k], o = slot * 12 + k * 4; simF[o] = c.p[0]; simF[o + 1] = c.p[1]; simF[o + 2] = c.p[2]; simF[o + 3] = c.s; } }
+// advances cores by dt on the CPU and encodes the matching star integration on the GPU
+function simStep(enc, dt, nsub) {
+  writeCores(0);
+  const n = Math.max(1, Math.ceil(dt / 0.004));
+  for (let i = 0; i < n; i++) coreStep(dt / n);
+  writeCores(1);
+  simF[24] = dt; simU[25] = nsub; simU[26] = N; simF[27] = 0;
+  device.queue.writeBuffer(simBuf, 0, simF);
+  const pass = enc.beginComputePass();
+  pass.setPipeline(computePipe); pass.setBindGroup(0, computeBG);
+  pass.dispatchWorkgroups(Math.ceil(N / 256));
+  pass.end();
+}
+
+let simTime = 0, runTime = 0;
+function newEncounter() {
+  // relative orbit in the xz plane: slightly bound approach with pericentre ~6 that decays into a merger
+  const vt = 2.6 + rand() * 1.0, vr = 5 + rand() * 2.5;
+  cores = [
+    { p: [-15, 0, 0], v: [vr / 2, 0, -vt / 2], s: 1 },
+    { p: [15, 0, 0], v: [-vr / 2, 0, vt / 2], s: 1 },
+    { p: [0, 0, 0], v: [0, 0, 0], s: 0 },
+  ];
+  const L = norm(cross(sub(cores[1].p, cores[0].p), sub(cores[1].v, cores[0].v)));
+  const spin = () => { let n = rot(L, norm(cross(L, randDir())), (0.1 + rand() * 0.7)); return n; };
+  const n0 = spin(), n1 = rand() < 0.3 ? mul(spin(), -1) : spin();
+  const R0 = 8 + rand() * 2, R1 = 7 + rand() * 3;
+  const data = new Float32Array(N * 8);
+  genGalaxy(data, 0, 0, NG, 0, cores[0].p, cores[0].v, n0, 1, R0);
+  genGalaxy(data, 0, NG, NG, 1, cores[1].p, cores[1].v, n1, 1, R1);
+  for (let i = 2 * NG; i < N; i++) data[i * 8 + 3] = -1;  // dwarf slots parked
+  device.queue.writeBuffer(starBuf, 0, data);
+  // fast-forward to shortly after first pericentre, so tidal tails are already forming at first sight
+  let prev = 1e9, t = 0, peri = -1;
+  for (let i = 0; i < 400; i++) {
+    const enc = device.createCommandEncoder();
+    simStep(enc, 0.04, 4);
+    device.queue.submit([enc.finish()]);
+    t += 0.04;
+    const d = Math.hypot(...sub(cores[0].p, cores[1].p));
+    if (peri < 0 && d > prev) peri = t;
+    prev = d;
+    if (peri > 0 && t > peri + 2.2) break;
+  }
+  simTime = t; runTime = 0;
+  camTarget = com();
+}
+
+function throwDwarf() {
+  const C0 = com();
+  // come in from a random direction, roughly sideways to the view, aimed slightly off-centre
+  const fwd = norm(sub(C0, camPos));
+  let dir = norm(add(cross(fwd, [0, 1, 0]), mul(randDir(), 0.6)));
+  if (rand() < 0.5) dir = mul(dir, -1);
+  const P = add(C0, mul(dir, 34));
+  const off = mul(norm(cross(dir, randDir())), 4 + rand() * 4);
+  const V = mul(norm(sub(add(C0, off), P)), 7.5);
+  cores[2] = { p: P, v: V, s: 0.3 };
+  const data = new Float32Array(ND * 8);
+  genGalaxy(data, 2 * NG, 2 * NG, N - 2 * NG, 2, P, V, randDir(), 0.3, 3.6);
+  device.queue.writeBuffer(starBuf, 2 * NG * 32, data);
+}
+
+const com = () => { let w = 0, p = [0, 0, 0]; for (const c of cores) if (c.s > 0) { p = add(p, mul(c.p, c.s)); w += c.s; } return mul(p, 1 / w); };
+
+// background: field stars plus a dozen far-away galaxies made of faint point clusters
+{
+  const d = new Float32Array(NBG * 8), field = Math.floor(NBG * 0.72);
+  for (let i = 0; i < field; i++) { const p = mul(randDir(), 900); d.set([p[0], p[1], p[2], 3, 0, 0, 0, rand() * 0.98], i * 8); }
+  const per = Math.floor((NBG - field) / 16);
+  for (let g = 0; g < 16; g++) {
+    const C = mul(randDir(), 900), n = randDir(), e1 = norm(cross(n, C)), e2 = norm(cross(n, e1));
+    const sc = 3 + rand() * 6, ell = rand() < 0.35, tint = rand(), b = 0.008 + rand() * 0.014;
+    for (let k = 0; k < per; k++) {
+      const r = -sc * 0.35 * Math.log((1 - rand()) * (1 - rand())), th = rand() * 6.283;
+      const p = add(C, add(add(mul(e1, Math.cos(th) * r), mul(e2, Math.sin(th) * r * (ell ? 0.6 : 1))), mul(n, gauss() * (ell ? r * 0.5 : 0.15))));
+      d.set([p[0], p[1], p[2], 3, b * (r < sc * 0.15 ? 2.5 : 1), Math.min(1, tint + r / sc * 0.6), 0, rand() * 0.98], (field + g * per + k) * 8);
+    }
+  }
+  device.queue.writeBuffer(bgBuf, 0, d);
+}
+
+// ---------------------------------------------------------------- camera & input
+let zoomMul = 1;  // user zoom on top of the automatic framing
+let yaw = rand() * 6.283, pitch = 0.95, dist = 40, distGoal = dist, yawV = 0, pitchV = 0;
+let camTarget = [0, 0, 0], camPos = [0, 0, dist];
+let lastInput = -10, paused = false;
+const pointers = new Map();
+let pinch0 = 0, dragMoved = 0, downT = 0;
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 1) { dragMoved = 0; downT = performance.now(); }
+  if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinch0 = Math.hypot(a.x - b.x, a.y - b.y); dragMoved = 99; }
+  lastInput = performance.now() / 1000;
+});
+canvas.addEventListener('pointermove', e => {
+  const p = pointers.get(e.pointerId); if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (pointers.size === 1) {
+    dragMoved += Math.hypot(dx, dy);
+    yawV = -dx * 0.005; pitchV = dy * 0.005;
+    yaw += yawV; pitch += pitchV;
+  } else if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()]; const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinch0 > 0) zoomMul *= pinch0 / d; pinch0 = d;
+  }
+  lastInput = performance.now() / 1000;
+});
+const up = e => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0 && dragMoved < 5 && e.type === 'pointerup') throwDwarf();
+  if (pointers.size < 2) pinch0 = 0;
+};
+canvas.addEventListener('pointerup', up);
+canvas.addEventListener('pointercancel', up);
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoomMul *= Math.exp(e.deltaY * 0.0012); lastInput = performance.now() / 1000; }, { passive: false });
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); paused = !paused; document.getElementById('paused').style.opacity = paused ? 0.6 : 0; } });
+
+function perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, far * nf, -1, 0, 0, near * far * nf, 0];
+}
+function lookAt(eye, at) {
+  const z = norm(sub(eye, at)), x = norm(cross([0, 1, 0], z)), y = cross(z, x);
+  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1];
+}
+function mat4mul(a, b) { const o = new Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; }
+
+// ---------------------------------------------------------------- frame loop
+newEncounter();
+const camF = new Float32Array(24), postF = new Float32Array(16);
+const FOV = 0.8;
+let last = performance.now(), fade = 0.35, phase = 'in';
+function frame(now) {
+  const rdt = Math.min((now - last) / 1000, 1 / 20); last = now;
+  const t = now / 1000;
+  const enc = device.createCommandEncoder();
+
+  // restart cycle: fade through black once the merger has settled
+  if (phase === 'in') { fade = Math.min(1, fade + rdt / 1.5); if (fade >= 1) phase = 'run'; }
+  if (phase === 'run' && runTime > RUN_SECONDS) phase = 'out';
+  if (phase === 'out') { fade = Math.max(0, fade - rdt / 1.5); if (fade <= 0) { newEncounter(); phase = 'in'; } }
+
+  if (!paused) { simStep(enc, rdt * TIME_SCALE, 2); simTime += rdt * TIME_SCALE; runTime += rdt; }
+
+  // camera with inertia, idle auto-orbit
+  const idle = t - lastInput > 3 && pointers.size === 0;
+  if (pointers.size === 0) { yaw += yawV; pitch += pitchV; const k = Math.pow(0.9, rdt * 60); yawV *= k; pitchV *= k; }
+  if (idle) yaw += rdt * 0.035;
+  pitch = Math.max(-1.45, Math.min(1.45, pitch));
+  // auto framing: bright extent ~ core separation + two disc radii should fill ~75% of the frame width
+  const sep = Math.hypot(...sub(cores[0].p, cores[1].p));
+  const ext = Math.max(sep * 1.2 + 22, 44), tanV = Math.tan(FOV / 2), tanH = tanV * W / H;
+  const fitDist = Math.max(ext / (1.5 * tanH), ext * 0.42 / tanV);
+  zoomMul = Math.max(0.3, Math.min(6, zoomMul));
+  distGoal = fitDist * zoomMul;
+  dist += (distGoal - dist) * (1 - Math.pow(pointers.size || t - lastInput < 1 ? 0.85 : 0.985, rdt * 60));
+  const tgt = com();
+  camTarget = add(camTarget, mul(sub(tgt, camTarget), 1 - Math.pow(0.97, rdt * 60)));
+  camPos = add(camTarget, [dist * Math.cos(pitch) * Math.sin(yaw), dist * Math.sin(pitch), dist * Math.cos(pitch) * Math.cos(yaw)]);
+  const vp = mat4mul(perspective(FOV, W / H, 0.5, 2000), lookAt(camPos, camTarget));
+  camF.set(vp, 0);
+  camF[16] = H / (2 * Math.tan(FOV / 2)); camF[17] = small ? 0.065 : 0.04; camF[18] = t; camF[19] = dpr;
+  camF[20] = W; camF[21] = H; camF[22] = 0; camF[23] = 0;
+  device.queue.writeBuffer(camBuf, 0, camF);
+  { const fw = norm(sub(camTarget, camPos)), rt = norm(cross(fw, [0, 1, 0])), upv = cross(rt, fw);
+    postF.set([1.0, 0.12, fade, (t * 60) % 100, ...rt, tanH, ...upv, tanV, ...fw, 0]); }
+  device.queue.writeBuffer(postBuf, 0, postF);
+
+  // stars -> HDR
+  let pass = enc.beginRenderPass({ colorAttachments: [{ view: hdrTex.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+  pass.setPipeline(starPipe);
+  pass.setBindGroup(0, bgStarBG); pass.draw(4, NBG);
+  pass.setBindGroup(0, starBG); pass.draw(4, N);
+  pass.end();
+  // bloom: downsample chain then additive upsample back to mip 0
+  for (let i = 0; i < LEVELS; i++) {
+    pass = enc.beginRenderPass({ colorAttachments: [{ view: mips[i].createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+    pass.setPipeline(downPipe); pass.setBindGroup(0, downBGs[i]); pass.draw(3); pass.end();
+  }
+  for (let i = LEVELS - 1; i > 0; i--) {
+    pass = enc.beginRenderPass({ colorAttachments: [{ view: mips[i - 1].createView(), loadOp: 'load', storeOp: 'store' }] });
+    pass.setPipeline(upPipe); pass.setBindGroup(0, upBGs[i]); pass.draw(3); pass.end();
+  }
+  pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }] });
+  pass.setPipeline(compPipe); pass.setBindGroup(0, compBG); pass.draw(3); pass.end();
+  device.queue.submit([enc.finish()]);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

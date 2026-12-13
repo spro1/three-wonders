@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liquid Letters — Three Wonders</title>
+<meta name="demo:title" content="Liquid Letters">
+<meta name="demo:description" content="Giant typography that melts, ripples and refracts like liquid glass under your pointer.">
+<meta name="demo:tags" content="Flowmap, Refraction">
+<meta name="demo:engine" content="ogl">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+canvas#gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.ui{position:fixed;pointer-events:none;color:#fff}
+#back{top:20px;left:24px;font-size:14px;letter-spacing:.08em;color:rgba(255,255,255,.8);text-decoration:none;pointer-events:auto}
+#back:hover{color:#fff}
+#ttl{left:24px;bottom:24px}
+#ttl h1{margin:0;font-weight:200;font-size:clamp(20px,3vw,34px);letter-spacing:.35em;text-transform:uppercase;opacity:.9}
+#ttl p{margin:8px 0 0;font-size:12px;letter-spacing:.06em;opacity:.55}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="ttl" class="ui"><h1>Liquid Letters</h1><p>Move to stir the glass · click to change the word · scroll to change distortion</p></div>
+<script type="module">
+import { Renderer, Program, Mesh, Triangle, Texture, Flowmap, Vec2 } from 'https://cdn.jsdelivr.net/npm/ogl@1.0.11/src/index.js';
+
+const canvas = document.getElementById('gl');
+const small = innerWidth < 700;
+const renderer = new Renderer({ canvas, dpr: Math.min(devicePixelRatio || 1, small ? 1.5 : 2), alpha: false, antialias: false });
+const gl = renderer.gl;
+gl.clearColor(0, 0, 0, 1);
+
+const WORDS = [['WONDER', ['WON', 'DER']], ['LIQUID', ['LIQ', 'UID']], ['THREE', ['THR', 'EE']], ['DREAM', ['DRE', 'AM']]];
+const PALS = [[0.00, 0.12, 0.30], [0.45, 0.55, 0.70], [0.62, 0.78, 0.92], [0.20, 0.35, 0.55]];
+const FONT = '900 100px "Helvetica Neue", "Arial Black", Impact, "Segoe UI", system-ui, sans-serif';
+
+function drawWord(idx) {
+  const c = document.createElement('canvas');
+  c.width = renderer.width; c.height = renderer.height;
+  const x = c.getContext('2d');
+  x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height);
+  const portrait = c.width / c.height < 0.9;
+  const lines = portrait ? WORDS[idx][1] : [WORDS[idx][0]];
+  x.font = FONT;
+  const mw = Math.max(...lines.map(l => x.measureText(l).width));
+  const lh = 0.84;
+  let size = Math.min(c.width * 0.92 / mw * 100, c.height * 0.62 / (0.72 + (lines.length - 1) * lh) * 1);
+  x.font = FONT.replace('100px', size + 'px');
+  x.fillStyle = '#fff'; x.textAlign = 'center'; x.textBaseline = 'alphabetic';
+  const total = size * (0.72 + (lines.length - 1) * lh);
+  const y0 = (c.height - total) / 2 + size * 0.72;
+  lines.forEach((l, i) => x.fillText(l, c.width / 2, y0 + i * size * lh));
+  return c;
+}
+
+const texOpts = { generateMipmaps: true, minFilter: gl.LINEAR_MIPMAP_LINEAR, magFilter: gl.LINEAR };
+const tA = new Texture(gl, texOpts), tB = new Texture(gl, texOpts);
+let cur = 0, nxt = 1;
+function rebuild() { tA.image = drawWord(cur); tB.image = drawWord(nxt); }
+
+const flowmap = new Flowmap(gl, { size: small ? 128 : 256, falloff: 0.22, alpha: 1, dissipation: 0.985 });
+
+const vertex = `#version 300 es
+in vec2 position; in vec2 uv; out vec2 vUv;
+void main(){ vUv = uv; gl_Position = vec4(position, 0., 1.); }`;
+
+const fragment = `#version 300 es
+precision highp float;
+uniform sampler2D tA, tB, tFlow;
+uniform float uT, uProg, uStr, uAsp;
+uniform vec2 uRes, uC;
+uniform vec3 uD0, uD1;
+in vec2 vUv; out vec4 o;
+float hash(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+vec3 bg(vec2 p, vec3 d){
+  vec2 q = p*1.4;
+  for(int i=0;i<3;i++){ float f=float(i); q += 0.7*vec2(sin(q.y*1.6+uT*.28+f*1.9), cos(q.x*1.3-uT*.23+f*2.7)); }
+  float v = (sin(q.x*1.3)+sin(q.y*1.5+uT*.2)+sin(length(q)*1.6-uT*.35))/3.*.5+.5;
+  vec3 c = .5+.45*cos(6.2832*(v*vec3(.7,.8,.9)+d));
+  return c*c*1.4;
+}
+float mk(vec2 uv, float sm, float bias){
+  return mix(texture(tA, uv, bias).r, texture(tB, uv, bias).r, sm);
+}
+void main(){
+  vec2 uv = vUv, asp = vec2(uAsp,1.);
+  float r = length((uv-uC)*asp), front = uProg*1.8, sm = 0., ring = 0.;
+  if(uProg >= 0.){
+    sm = smoothstep(front+.12, front-.12, r);
+    ring = exp(-pow((r-front)*7.,2.));
+  }
+  vec2 dir = normalize((uv-uC)*asp+1e-5)/asp;
+  vec2 fl = texture(tFlow, uv).rg;
+  vec2 u = uv - fl*0.11*uStr + dir*ring*sin((r-front)*38.)*0.012*uStr;
+  float bias = max(3., 4.+log2(uRes.y/800.));
+  vec2 e = vec2(1.)/uRes*exp2(bias)*.9;
+  float hC = mk(u,sm,bias);
+  float gx = mk(u+vec2(e.x,0.),sm,bias)-mk(u-vec2(e.x,0.),sm,bias);
+  float gy = mk(u+vec2(0.,e.y),sm,bias)-mk(u-vec2(0.,e.y),sm,bias);
+  vec2 g = vec2(gx,gy);
+  vec3 n = normalize(vec3(-g*3.2, 1.));
+  float m = smoothstep(.3,.7,mk(u,sm,0.));
+  vec2 p = (uv-.5)*asp*2.2;
+  vec3 dd = mix(uD0,uD1,sm);
+  // outside
+  vec3 base = bg(p,dd)*.22;
+  vec2 so = vec2(.006,-.012);
+  float sh = mk(u-so,sm,bias+1.5);
+  float gl2 = mk(u+n.xy*.0,sm,bias+2.5);
+  vec3 col = base*(1.-.65*sh) + bg(p*.9+.3,dd+.12)*gl2*.5*(1.-m);
+  // inside: liquid glass
+  vec2 off = n.xy*.3 + (hC-.5)*.0;
+  vec3 refr = vec3(bg(p+off*1.0,dd).r, bg(p+off*1.1,dd).g, bg(p+off*1.2,dd).b);
+  refr = refr*.95;
+  vec3 L = normalize(vec3(-.5,.65,.7));
+  vec3 H = normalize(L+vec3(0.,0.,1.));
+  float nd = max(dot(n,H),0.);
+  float spec = pow(nd,90.)*1.3 + pow(nd,14.)*.22;
+  float fres = pow(1.-n.z, 1.6);
+  vec3 env = bg(-p*.6+n.xy*2.2+vec2(2.,1.),dd+.35);
+  vec3 glass = refr*(.8+.2*n.z) + env*fres*1.5 + vec3(.85,.92,1.)*fres*.35 + spec*vec3(1.,.97,.93);
+  col = mix(col, glass, m);
+  col += (hash(uv*uRes+fract(uT)*37.)-.5)*.07;
+  col *= 1.-.45*dot(uv-.5,uv-.5)*2.;
+  col = col/(1.+col*.35);
+  o = vec4(pow(max(col,0.),vec3(.95)),1.);
+}`;
+
+const prog = new Program(gl, {
+  vertex, fragment,
+  uniforms: {
+    tA: { value: tA }, tB: { value: tB }, tFlow: flowmap.uniform,
+    uT: { value: 0 }, uProg: { value: -1 }, uStr: { value: 1 }, uAsp: { value: 1 },
+    uRes: { value: new Vec2() }, uC: { value: new Vec2(.5, .5) },
+    uD0: { value: PALS[0] }, uD1: { value: PALS[1] },
+  },
+});
+const mesh = new Mesh(gl, { geometry: new Triangle(gl), program: prog });
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  prog.uniforms.uRes.value.set(renderer.width, renderer.height);
+  prog.uniforms.uAsp.value = innerWidth / innerHeight;
+  flowmap.aspect = innerWidth / innerHeight;
+  rebuild();
+}
+addEventListener('resize', resize);
+resize();
+
+// pointers: [0] user, [1..2] autonomous
+const ptr = [0, 1, 2].map(() => ({ pos: new Vec2(.5, .5), last: new Vec2(.5, .5), vel: new Vec2(), act: false }));
+let userMoved = 0;
+function setUser(e) {
+  const p = ptr[0];
+  p.pos.set(e.clientX / innerWidth, 1 - e.clientY / innerHeight);
+  if (!p.act) { p.last.copy(p.pos); p.act = true; }
+  userMoved = performance.now();
+}
+addEventListener('pointermove', setUser);
+let down = null;
+addEventListener('pointerdown', e => { setUser(e); down = { x: e.clientX, y: e.clientY }; });
+addEventListener('pointerup', e => {
+  if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 5) advance(e.clientX / innerWidth, 1 - e.clientY / innerHeight);
+  down = null;
+});
+let strT = 1;
+addEventListener('wheel', e => { strT = Math.min(2.6, Math.max(.3, strT - e.deltaY * .0015)); }, { passive: true });
+
+let trans = -1; // -1 idle, else 0..1
+function advance(x, y) {
+  if (trans >= 0) return;
+  prog.uniforms.uC.value.set(x, y);
+  trans = 0;
+}
+
+let t0 = performance.now(), last = t0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - last) / 1000, .05); last = now;
+  const t = (now - t0) / 1000;
+  prog.uniforms.uT.value = t;
+  prog.uniforms.uStr.value += (strT - prog.uniforms.uStr.value) * .08;
+
+  // autonomous stirrers
+  ptr[1].pos.set(.5 + .36 * Math.sin(t * .55) * Math.cos(t * .21), .5 + .2 * Math.sin(t * .83 + 1.));
+  ptr[2].pos.set(.5 + .3 * Math.cos(t * .43 + 2.), .5 + .18 * Math.sin(t * .67) * Math.cos(t * .31));
+  ptr[1].act = ptr[2].act = true;
+  if (trans >= 0) {
+    trans += dt / 1.8;
+    const c = prog.uniforms.uC.value;
+    if (trans < .35) { ptr[2].pos.set(c.x + .08 * Math.cos(t * 14), c.y + .08 * Math.sin(t * 14)); }
+    prog.uniforms.uProg.value = trans;
+    if (trans >= 1) {
+      trans = -1; prog.uniforms.uProg.value = -1;
+      cur = nxt; nxt = (nxt + 1) % WORDS.length;
+      prog.uniforms.uD0.value = PALS[cur]; prog.uniforms.uD1.value = PALS[nxt];
+      rebuild();
+    }
+  }
+  if (performance.now() - userMoved > 100) ptr[0].vel.multiply(.9);
+  ptr.forEach((p, i) => {
+    if (!p.act) return;
+    const dx = p.pos.x - p.last.x, dy = (p.pos.y - p.last.y);
+    p.last.copy(p.pos);
+    const k = i === 0 ? 40 : 45;
+    const nv = new Vec2(dx * k, -dy * k);
+    p.vel.lerp(nv, .25);
+    if (i === 0 && performance.now() - userMoved > 100) p.vel.multiply(.9);
+    flowmap.mouse.copy(p.pos);
+    flowmap.velocity.copy(p.vel);
+    flowmap.update();
+  });
+  renderer.render({ scene: mesh });
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

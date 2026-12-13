@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurora Ribbons — Three Wonders</title>
+<meta name="demo:title" content="Aurora Ribbons">
+<meta name="demo:description" content="Silky ribbons of light that chase your pointer and weave through space.">
+<meta name="demo:tags" content="Polylines, Iridescence">
+<meta name="demo:engine" content="ogl">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Aurora Ribbons</h1><p>Move to guide the light · Click to burst · Scroll for thickness</p></div>
+<script type="module">
+import { Renderer, Camera, Transform, Program, Mesh, Geometry, Triangle, Post } from 'https://cdn.jsdelivr.net/npm/ogl@1.0.11/src/index.js';
+
+const small = innerWidth < 700;
+const NR = small ? 24 : 34;       // ribbons
+const NP = small ? 48 : 70;       // points per ribbon
+const NDUST = small ? 700 : 1600;
+const SEG = 0.115;
+
+const renderer = new Renderer({ dpr: Math.min(devicePixelRatio, small ? 1.5 : 1.75), antialias: false, alpha: false });
+const gl = renderer.gl;
+gl.clearColor(0, 0, 0, 1);
+document.body.appendChild(gl.canvas);
+
+const camera = new Camera(gl, { fov: 45, near: 0.1, far: 50 });
+camera.position.set(0, 0, 7);
+const scene = new Transform();
+const halfHAt0 = () => 7 * Math.tan(22.5 * Math.PI / 180);
+
+// ---------- palettes ----------
+const PALS = [
+  [[.12,1,.55],[.45,.3,1],[1,.18,.72],[1,.78,.22]],   // aurora: green, violet, magenta, gold
+  [[1,.78,.2],[1,.22,.45],[.5,.2,.95],[1,.45,.18]],   // ember
+  [[.1,.85,1],[.2,.4,1],[.55,.3,1],[.2,1,.7]],        // glacier
+  [[1,.35,.65],[.75,.45,1],[1,.62,.4],[.95,.15,.4]],  // rose
+  [[.55,1,.3],[1,.85,.25],[.1,.9,.75],[.3,.55,1]],    // meadow
+];
+let palIdx = 0;
+const cur = PALS[0].map(c => c.slice());
+const U = {};
+['c0','c1','c2','c3'].forEach((k, i) => U[k] = { value: cur[i] });
+const uTime = { value: 0 }, uBurst = { value: 0 };
+
+// ---------- background ----------
+const bg = new Mesh(gl, {
+  geometry: new Triangle(gl),
+  frustumCulled: false, renderOrder: -1,
+  program: new Program(gl, {
+    depthTest: false, depthWrite: false,
+    vertex: `#version 300 es
+in vec2 position; in vec2 uv; out vec2 vUv;
+void main(){ vUv = uv; gl_Position = vec4(position, 0., 1.); }`,
+    fragment: `#version 300 es
+precision highp float;
+in vec2 vUv; out vec4 o;
+uniform vec3 c0, c1, c2, c3; uniform float uTime, uAspect, uBurst;
+float h(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float n(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(h(i), h(i+vec2(1,0)), f.x), mix(h(i+vec2(0,1)), h(i+vec2(1,1)), f.x), f.y); }
+float fbm(vec2 p){ float a = .5, s = 0.; for(int i=0;i<4;i++){ s += a*n(p); p = p*2.03 + 7.1; a *= .5; } return s; }
+void main(){
+  vec2 p = (vUv - .5) * vec2(uAspect, 1.);
+  vec3 col = mix(vec3(.012,.014,.03), vec3(.003,.004,.012), smoothstep(-.4,.6,length(p)));
+  float t = uTime * .025;
+  float a = fbm(p*1.3 + vec2(t, -t*.7));
+  float b = fbm(p*1.7 + vec2(-t*.8, t) + 9.);
+  col += mix(c0, c1, b) * smoothstep(.4, .85, a) * .17;
+  col += mix(c2, c3, a) * smoothstep(.45, .9, b) * .12;
+  col *= 1. + uBurst * .5;
+  o = vec4(col, 1.);
+}`,
+    uniforms: { ...U, uTime, uBurst, uAspect: { value: 1 } },
+  }),
+});
+bg.setParent(scene);
+
+// ---------- ribbons (one merged dynamic mesh) ----------
+const VPR = NP * 2;
+const pos = new Float32Array(NR * VPR * 3), nor = new Float32Array(NR * VPR * 3);
+const uv = new Float32Array(NR * VPR * 2), seedA = new Float32Array(NR * VPR);
+const index = new Uint16Array(NR * (NP - 1) * 6);
+const rs = [];
+for (let r = 0, ii = 0; r < NR; r++) {
+  const S = {
+    seed: r / NR, ph: Math.random() * 6.28,
+    twist: (1.2 + Math.random() * 1.8) * (Math.random() < .5 ? -1 : 1),
+    width: .7 + Math.random() * .6,
+    f: Array.from({ length: 5 }, () => .75 + Math.random() * .6),
+    s: Array.from({ length: 5 }, (_, k) => r * .21 + Math.random() * 1.2 + k * 1.7),
+    orbR: .3 + Math.random() * 1.9, orbW: (.5 + Math.random()) * (Math.random() < .5 ? -1 : 1), orbA: Math.random() * 6.28,
+    lp: [0, 0, 0], lv: [0, 0, 0],
+    p: new Float32Array(NP * 3), v: new Float32Array(NP * 3),
+  };
+  rs.push(S);
+  for (let i = 0; i < NP; i++) {
+    const vi = r * VPR + i * 2, t = i / (NP - 1);
+    for (let k = 0; k < 2; k++) {
+      uv[(vi + k) * 2] = t; uv[(vi + k) * 2 + 1] = k ? 1 : -1; seedA[vi + k] = S.seed;
+    }
+    if (i < NP - 1) { const a = vi, b = vi + 1, c = vi + 2, d = vi + 3;
+      index.set([a, b, c, b, d, c], ii); ii += 6; }
+  }
+}
+const geo = new Geometry(gl, {
+  position: { size: 3, data: pos, usage: gl.DYNAMIC_DRAW },
+  normal: { size: 3, data: nor, usage: gl.DYNAMIC_DRAW },
+  uv: { size: 2, data: uv }, aSeed: { size: 1, data: seedA }, index: { data: index },
+});
+const ribbon = new Mesh(gl, {
+  geometry: geo, frustumCulled: false, renderOrder: 1,
+  program: new Program(gl, {
+    transparent: true, depthTest: false, depthWrite: false, cullFace: false,
+    vertex: `#version 300 es
+in vec3 position; in vec3 normal; in vec2 uv; in float aSeed;
+uniform mat4 modelViewMatrix, projectionMatrix;
+out vec3 vW; out vec3 vN; out vec2 vUv; out float vSeed;
+void main(){ vW = position; vN = normal; vUv = uv; vSeed = aSeed;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`,
+    fragment: `#version 300 es
+precision highp float;
+in vec3 vW; in vec3 vN; in vec2 vUv; in float vSeed; out vec4 o;
+uniform vec3 c0, c1, c2, c3; uniform vec3 cameraPosition; uniform float uTime, uBurst;
+vec3 pal(float x){
+  vec3 c[4] = vec3[4](c0, c1, c2, c3);
+  x = fract(x) * 4.; int i = int(floor(x)); float f = smoothstep(0., 1., fract(x));
+  return mix(c[i & 3], c[(i + 1) & 3], f);
+}
+void main(){
+  vec3 V = normalize(cameraPosition - vW), N = normalize(vN);
+  float ndv = abs(dot(N, V)), fres = pow(1. - ndv, 2.2);
+  float hue = vSeed * .45 + vUv.x * .4 + ndv * .55 + uTime * .035;
+  vec3 col = mix(pal(hue), pal(hue + .37), fres);
+  vec3 H = normalize(normalize(vec3(-.4, .8, .6)) + V);
+  float spec = pow(abs(dot(N, H)), 48.) * (.5 + .5 * sin(vUv.x * 14. + vSeed * 20. - uTime * 1.5));
+  float e = 1. - smoothstep(.45, 1., abs(vUv.y));
+  float I = .17 + .46 * fres + .1 * (1. - abs(vUv.y));
+  float tail = smoothstep(0., .08, vUv.x) * (1. - .55 * smoothstep(.7, 1., vUv.x));
+  float d = length(cameraPosition - vW);
+  float depthF = clamp(1.3 - (d - 5.) * .13, .3, 1.35);
+  col = mix(vec3(dot(col, vec3(.3,.5,.2))), col, 1.35);
+  vec3 rgb = col * I + spec * .18 * mix(col, vec3(1.), .5);
+  o = vec4(rgb * e * tail * depthF * (1. + uBurst * .35), 1.);
+}`,
+    uniforms: { ...U, uTime, uBurst },
+  }),
+});
+ribbon.program.setBlendFunc(gl.ONE, gl.ONE);
+ribbon.setParent(scene);
+
+// ---------- dust ----------
+const dp = new Float32Array(NDUST * 3), dr = new Float32Array(NDUST * 3);
+for (let i = 0; i < NDUST; i++) {
+  dp[i*3] = (Math.random() - .5) * 20; dp[i*3+1] = (Math.random() - .5) * 12; dp[i*3+2] = -5 + Math.random() * 9;
+  dr[i*3] = Math.random(); dr[i*3+1] = Math.random(); dr[i*3+2] = Math.random();
+}
+const uPix = { value: renderer.dpr };
+const dust = new Mesh(gl, {
+  mode: gl.POINTS, frustumCulled: false, renderOrder: 2,
+  geometry: new Geometry(gl, { position: { size: 3, data: dp }, aRand: { size: 3, data: dr } }),
+  program: new Program(gl, {
+    transparent: true, depthTest: false, depthWrite: false,
+    vertex: `#version 300 es
+in vec3 position; in vec3 aRand;
+uniform mat4 modelViewMatrix, projectionMatrix; uniform float uTime, uPix;
+out vec3 vR;
+void main(){
+  vec3 p = position; vR = aRand;
+  p.y = mod(p.y + 6. + uTime * (.05 + aRand.y * .12), 12.) - 6.;
+  p.x += sin(uTime * .15 + aRand.z * 40.) * .35;
+  p.z += cos(uTime * .12 + aRand.x * 40.) * .3;
+  vec4 mv = modelViewMatrix * vec4(p, 1.);
+  gl_Position = projectionMatrix * mv;
+  gl_PointSize = (1.6 + aRand.x * aRand.x * 5.) * uPix * 6. / max(-mv.z, .5);
+}`,
+    fragment: `#version 300 es
+precision highp float;
+in vec3 vR; out vec4 o;
+uniform vec3 c0, c1, c2, c3; uniform float uTime;
+void main(){
+  float d = length(gl_PointCoord - .5) * 2.;
+  float a = pow(max(1. - d, 0.), 2.5);
+  float tw = .55 + .45 * sin(uTime * (.8 + vR.y * 2.) + vR.z * 50.);
+  vec3 c = mix(mix(c0, c1, vR.x), mix(c2, c3, vR.y), vR.z);
+  o = vec4(mix(c, vec3(1.), .35) * a * tw * .8, 1.);
+}`,
+    uniforms: { ...U, uTime, uPix },
+  }),
+});
+dust.program.setBlendFunc(gl.ONE, gl.ONE);
+dust.setParent(scene);
+
+// ---------- post: soft bloom + vignette + tonemap ----------
+const post = new Post(gl);
+const uRes = { value: [1, 1] };
+post.addPass({
+  vertex: `#version 300 es
+in vec2 position; in vec2 uv; out vec2 vUv;
+void main(){ vUv = uv; gl_Position = vec4(position, 0., 1.); }`,
+  fragment: `#version 300 es
+precision highp float;
+in vec2 vUv; out vec4 o;
+uniform sampler2D tMap; uniform vec2 uRes; uniform float uTime;
+void main(){
+  vec3 c = texture(tMap, vUv).rgb, b = vec3(0.);
+  for (int k = 0; k < 2; k++) {
+    float R = (k == 0 ? .012 : .045) * uRes.y;
+    for (int i = 0; i < 18; i++) {
+      float r = sqrt((float(i) + .5) / 18.) * R, a = float(i) * 2.39996;
+      vec3 s = texture(tMap, vUv + vec2(cos(a), sin(a)) * r / uRes).rgb;
+      b += max(s - .35, 0.) * (k == 0 ? 1.2 : 1.) / 18.;
+    }
+  }
+  c += b * .4;
+  c = 1. - exp(-c * 1.35);
+  vec2 q = (vUv - .5) * vec2(uRes.x / uRes.y, 1.);
+  c *= mix(.32, 1., smoothstep(1.05, .25, length(q) * 1.15));
+  c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233)) + uTime) * 43758.5) - .5) / 255.;
+  o = vec4(c, 1.);
+}`,
+  uniforms: { uRes, uTime },
+});
+
+// ---------- input ----------
+const ptr = { x: 0, y: 0, ndcX: 0, ndcY: 0, last: -99, sx: 0, sy: 0, down: false };
+let thick = 1, thickT = 1;
+const cv = gl.canvas;
+cv.addEventListener('pointermove', e => {
+  ptr.ndcX = e.clientX / innerWidth * 2 - 1; ptr.ndcY = -(e.clientY / innerHeight * 2 - 1);
+  ptr.last = uTime.value;
+});
+cv.addEventListener('pointerdown', e => { ptr.sx = e.clientX; ptr.sy = e.clientY; ptr.down = true;
+  ptr.ndcX = e.clientX / innerWidth * 2 - 1; ptr.ndcY = -(e.clientY / innerHeight * 2 - 1); ptr.last = uTime.value; });
+cv.addEventListener('pointerup', e => {
+  if (ptr.down && Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy) < 5) burst();
+  ptr.down = false;
+});
+cv.addEventListener('wheel', e => { e.preventDefault(); thickT = Math.min(3.2, Math.max(.35, thickT * Math.exp(-e.deltaY * .0012))); }, { passive: false });
+
+let burstT = 0;
+function burst() {
+  burstT = 1; palIdx = (palIdx + 1) % PALS.length;
+  const att = attract(), cx = ptr.x * att, cy = ptr.y * att;
+  for (const S of rs) {
+    let dx = S.lp[0] - cx + (Math.random() - .5) * 1.5, dy = S.lp[1] - cy + (Math.random() - .5) * 1.5, dz = (Math.random() - .5) * 2;
+    const l = Math.hypot(dx, dy, dz) || 1, sp = .32 + Math.random() * .3;
+    S.lv[0] += dx / l * sp; S.lv[1] += dy / l * sp; S.lv[2] += dz / l * sp * .6;
+    for (let i = 1; i < NP; i++) { const k = .02 * i / NP; S.v[i*3] += dx / l * k; S.v[i*3+1] += dy / l * k; }
+  }
+}
+const attract = () => Math.min(1, Math.max(0, 1 - (uTime.value - ptr.last - 2) / 2));
+
+// ---------- simulation ----------
+let W = 10, H = 5.8;
+function step() {
+  const t = uTime.value += 1 / 60;
+  const att = attract();
+  ptr.x += (ptr.ndcX * W - ptr.x) * .2; ptr.y += (ptr.ndcY * H - ptr.y) * .2;
+  const kL = .016 * (1 - .93 * burstT * burstT);
+  for (const S of rs) {
+    const f = S.f, s = S.s;
+    const wx = W * 1.45 * (Math.sin(t * .23 * f[0] + s[0]) * .6 + Math.sin(t * .51 * f[1] + s[1]) * .4);
+    const wy = H * 1.2 * (Math.sin(t * .31 * f[2] + s[2]) * .6 + Math.sin(t * .43 * f[3] + s[3]) * .4);
+    const wz = 1.8 * Math.sin(t * .27 * f[4] + s[4]);
+    S.orbA += S.orbW * .02;
+    const ox = Math.cos(S.orbA) * S.orbR * 1.4, oy = Math.sin(S.orbA) * S.orbR * .9, oz = Math.sin(S.orbA * .7 + S.ph) * S.orbR;
+    const tx = wx + (ptr.x + ox - wx) * att, ty = wy + (ptr.y + oy - wy) * att, tz = wz + (oz + Math.sin(t * .6 + S.ph) - wz) * att;
+    const lp = S.lp, lv = S.lv;
+    lv[0] += (tx - lp[0]) * kL; lv[1] += (ty - lp[1]) * kL; lv[2] += (tz - lp[2]) * kL;
+    for (let k = 0; k < 3; k++) { lv[k] *= .94; lp[k] += lv[k]; }
+    const p = S.p, v = S.v;
+    p[0] = lp[0]; p[1] = lp[1]; p[2] = lp[2];
+    for (let i = 1; i < NP; i++) {
+      const a = i * 3, b = a - 3;
+      let dx = p[a] - p[b], dy = p[a+1] - p[b+1], dz = p[a+2] - p[b+2];
+      const l = Math.hypot(dx, dy, dz) || 1, m = SEG / l;
+      const w = (.3 + i / NP) * .003, ph = t * .9 + i * .14 + S.ph;
+      v[a]   = v[a]   * .6 + (p[b]   + dx * m - p[a])   * .4 + Math.sin(ph) * w;
+      v[a+1] = v[a+1] * .6 + (p[b+1] + dy * m - p[a+1]) * .4 + Math.cos(ph * .83 + 1.7) * w;
+      v[a+2] = v[a+2] * .6 + (p[b+2] + dz * m - p[a+2]) * .4 + Math.sin(ph * .71 + 3.1) * w;
+      p[a] += v[a]; p[a+1] += v[a+1]; p[a+2] += v[a+2];
+      dx = p[a] - p[b]; dy = p[a+1] - p[b+1]; dz = p[a+2] - p[b+2];
+      const l2 = SEG / (Math.hypot(dx, dy, dz) || 1);   // hard length constraint keeps ribbons from stretching
+      p[a] = p[b] + dx * l2; p[a+1] = p[b+1] + dy * l2; p[a+2] = p[b+2] + dz * l2;
+    }
+  }
+  burstT = Math.max(0, burstT - 1 / 80);
+  uBurst.value = burstT * burstT;
+}
+
+const sm = new Float32Array(NP * 3), tmpT = [0, 0, 0], sd = [0, 0, 0], s1 = [0, 0, 0];
+function fill() {
+  const t = uTime.value;
+  for (let r = 0; r < NR; r++) {
+    const S = rs[r], p = sm;
+    sm.set(S.p);
+    for (let pass = 0; pass < 4; pass++) for (let i = 1; i < NP - 1; i++) for (let k = 0; k < 3; k++) { const a = i*3+k; sm[a] = .25*sm[a-3] + .5*sm[a] + .25*sm[a+3]; }
+    // initial transported frame
+    sd[0] = .3; sd[1] = 1; sd[2] = .2;
+    for (let i = 0; i < NP; i++) {
+      const a = Math.max(i - 1, 0) * 3, b = Math.min(i + 1, NP - 1) * 3;
+      let tx = p[b] - p[a], ty = p[b+1] - p[a+1], tz = p[b+2] - p[a+2];
+      const tl = Math.hypot(tx, ty, tz) || 1; tx /= tl; ty /= tl; tz /= tl;
+      // parallel transport: remove tangent component from previous side vector
+      let d = sd[0] * tx + sd[1] * ty + sd[2] * tz;
+      sd[0] -= tx * d; sd[1] -= ty * d; sd[2] -= tz * d;
+      let sl = Math.hypot(sd[0], sd[1], sd[2]);
+      if (sl < 1e-4) { sd[0] = ty; sd[1] = -tx; sd[2] = 0; sl = Math.hypot(sd[0], sd[1]) || 1; }
+      sd[0] /= sl; sd[1] /= sl; sd[2] /= sl;
+      // second axis = T x side
+      s1[0] = ty * sd[2] - tz * sd[1]; s1[1] = tz * sd[0] - tx * sd[2]; s1[2] = tx * sd[1] - ty * sd[0];
+      const tt = i / (NP - 1), ang = S.ph + tt * S.twist * 6.2832 + t * .7;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const taper = Math.pow(Math.sin(Math.PI * Math.pow(tt, .75)), .7);
+      const hw = .5 * .3 * thick * S.width * taper * (1 + .25 * Math.sin(tt * 9 + S.ph));
+      const ox = (ca * sd[0] + sa * s1[0]) * hw, oy = (ca * sd[1] + sa * s1[1]) * hw, oz = (ca * sd[2] + sa * s1[2]) * hw;
+      const nx = -sa * sd[0] + ca * s1[0], ny = -sa * sd[1] + ca * s1[1], nz = -sa * sd[2] + ca * s1[2];
+      const vi = (r * VPR + i * 2) * 3, c = i * 3;
+      pos[vi] = p[c] - ox; pos[vi+1] = p[c+1] - oy; pos[vi+2] = p[c+2] - oz;
+      pos[vi+3] = p[c] + ox; pos[vi+4] = p[c+1] + oy; pos[vi+5] = p[c+2] + oz;
+      nor[vi] = nor[vi+3] = nx; nor[vi+1] = nor[vi+4] = ny; nor[vi+2] = nor[vi+5] = nz;
+    }
+  }
+  geo.attributes.position.needsUpdate = true; geo.attributes.normal.needsUpdate = true;
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.perspective({ aspect: innerWidth / innerHeight });
+  post.resize();
+  uRes.value = [gl.canvas.width, gl.canvas.height];
+  bg.program.uniforms.uAspect.value = innerWidth / innerHeight;
+  H = halfHAt0(); W = H * innerWidth / innerHeight;
+}
+addEventListener('resize', resize);
+resize();
+
+for (let i = 0; i < 420; i++) step();   // warm start: ribbons already trail across the screen
+
+let prev = performance.now(), acc = 0, frames = 0, fpsT = prev;
+function frame(now) {
+  requestAnimationFrame(frame);
+  acc += Math.min(now - prev, 50); prev = now;
+  for (let n = 0; acc >= 16.667 && n < 3; n++, acc -= 16.667) step();
+  thick += (thickT - thick) * .12;
+  const tgt = PALS[palIdx];
+  for (let i = 0; i < 4; i++) for (let k = 0; k < 3; k++) cur[i][k] += (tgt[i][k] - cur[i][k]) * .035;
+  // gentle pointer parallax of the camera
+  camera.position.x += (ptr.ndcX * .7 - camera.position.x) * .04;
+  camera.position.y += (ptr.ndcY * .45 - camera.position.y) * .04;
+  camera.lookAt([0, 0, 0]);
+  fill();
+  post.render({ scene, camera });
+  frames++; if (now - fpsT > 2000) { console.log('fps', (frames * 1000 / (now - fpsT)).toFixed(1)); frames = 0; fpsT = now; }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

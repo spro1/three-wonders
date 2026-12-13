@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clockwork Orrery — Three Wonders</title>
+<meta name="demo:title" content="Clockwork Orrery">
+<meta name="demo:description" content="A brass mechanical solar system of meshing gears, rings and jewelled planets.">
+<meta name="demo:tags" content="PBR materials, Procedural modelling">
+<meta name="demo:engine" content="babylon">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  .ui { position: fixed; pointer-events: none; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .back { top: 18px; left: 22px; pointer-events: auto; color: rgba(255,255,255,.75); text-decoration: none; font-size: 14px; letter-spacing: .06em; }
+  .back:hover { color: #fff; }
+  .title { left: 24px; bottom: 22px; }
+  .title h1 { margin: 0; font-weight: 200; font-size: clamp(22px, 3.4vw, 40px); letter-spacing: .32em; text-transform: uppercase; color: rgba(255,255,255,.9); }
+  .title p { margin: 8px 0 0; font-size: 12px; letter-spacing: .05em; color: rgba(255,255,255,.55); }
+  .info { right: 24px; bottom: 22px; text-align: right; font-size: 12px; letter-spacing: .14em; text-transform: uppercase; }
+  #pname { color: rgba(255,226,170,.9); font-size: 13px; letter-spacing: .3em; min-height: 18px; transition: opacity .3s; }
+  #speed { color: rgba(255,255,255,.45); margin-top: 6px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Clockwork Orrery</h1><p>Drag to orbit · scroll to zoom · click to change time (1× / 20× / reverse) · hover a planet</p></div>
+<div class="ui info"><div id="pname"></div><div id="speed">time 1×</div></div>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@9.39.0/babylon.js"></script>
+<script>
+(() => {
+const B = BABYLON, V3 = B.Vector3, C3 = B.Color3;
+const small = innerWidth < 700;
+const canvas = document.getElementById('c');
+const engine = new B.Engine(canvas, true, { stencil: true, antialias: true }, false);
+engine.setHardwareScalingLevel(1 / Math.min(devicePixelRatio || 1, 2));
+const scene = new B.Scene(engine);
+scene.clearColor = new B.Color4(0.008, 0.007, 0.007, 1);
+scene.skipPointerMovePicking = true;
+
+// ---------- camera ----------
+const camera = new B.ArcRotateCamera('cam', -Math.PI / 2 + 0.55, 1.36, small ? 15 : 11, new V3(0, 1.45, 0), scene);
+camera.lowerRadiusLimit = 6; camera.upperRadiusLimit = 20;
+camera.upperBetaLimit = 1.5; camera.lowerBetaLimit = 0.25;
+camera.wheelDeltaPercentage = 0.01; camera.inertia = 0.9; camera.panningSensibility = 0;
+camera.minZ = 0.1; camera.maxZ = 200; camera.fov = 0.7;
+camera.attachControl(canvas, true);
+camera.useAutoRotationBehavior = true;
+camera.autoRotationBehavior.idleRotationSpeed = 0.07;
+camera.autoRotationBehavior.idleRotationWaitTime = 2500;
+
+// ---------- helpers ----------
+const dir = a => [Math.cos(a), -Math.sin(a)]; // matches Babylon rotation.y (left-handed)
+const FQ = B.Constants.TEXTURE_FILTERING_QUALITY_LOW ?? 8;
+const mats = [];
+function pbr(name, col, metal, rough, o = {}) {
+  const m = new B.PBRMaterial(name, scene);
+  m.albedoColor = col; m.metallic = metal; m.roughness = rough;
+  m.realTimeFiltering = true; m.realTimeFilteringQuality = FQ;
+  if (o.cc) { m.clearCoat.isEnabled = true; m.clearCoat.roughness = o.ccr ?? 0.03; m.clearCoat.intensity = o.cc; }
+  if (o.em) m.emissiveColor = o.em;
+  if (o.tex) m.albedoTexture = o.tex;
+  mats.push(m); return m;
+}
+const M = {
+  brass: pbr('brass', new C3(0.95, 0.74, 0.38), 1, 0.17),
+  brushed: pbr('brushed', new C3(0.88, 0.68, 0.36), 1, 0.36),
+  copper: pbr('copper', new C3(0.95, 0.55, 0.38), 1, 0.24),
+  blued: pbr('blued', new C3(0.1, 0.18, 0.62), 1, 0.2, { cc: 0.6 }),
+  steel: pbr('steel', new C3(0.7, 0.7, 0.72), 1, 0.2),
+  dark: pbr('engr', new C3(0.03, 0.02, 0.015), 0.6, 0.55),
+  ruby: pbr('ruby', new C3(0.6, 0.02, 0.06), 0, 0.05, { cc: 1, em: new C3(0.12, 0, 0.01) }),
+};
+
+// prism between an outer and inner closed polygon (arrays of [x,z]), centred on y=0
+function prism(name, outer, inner, h, smoothOuter, smoothInner) {
+  const pos = [], nor = [], uv = [], idx = [];
+  const v = (x, y, z, n) => { pos.push(x, y, z); nor.push(n[0], n[1], n[2]); uv.push(x * 0.7 + 0.5, z * 0.7 + 0.5 + y); return pos.length / 3 - 1; };
+  const tri = (a, b, c, n) => { // orient so the face looks along n (Babylon: front when cross·n < 0)
+    const e1 = [pos[b*3]-pos[a*3], pos[b*3+1]-pos[a*3+1], pos[b*3+2]-pos[a*3+2]];
+    const e2 = [pos[c*3]-pos[a*3], pos[c*3+1]-pos[a*3+1], pos[c*3+2]-pos[a*3+2]];
+    const cx = e1[1]*e2[2]-e1[2]*e2[1], cy = e1[2]*e2[0]-e1[0]*e2[2], cz = e1[0]*e2[1]-e1[1]*e2[0];
+    if (cx*n[0] + cy*n[1] + cz*n[2] > 0) idx.push(a, c, b); else idx.push(a, b, c);
+  };
+  const n = outer.length;
+  for (const [y, ny] of [[h / 2, 1], [-h / 2, -1]]) {
+    const N = [0, ny, 0], o = [], i = [];
+    for (let k = 0; k < n; k++) { o.push(v(outer[k][0], y, outer[k][1], N)); i.push(v(inner[k][0], y, inner[k][1], N)); }
+    for (let k = 0; k < n; k++) { const k2 = (k + 1) % n; tri(i[k], o[k], o[k2], N); tri(i[k], o[k2], i[k2], N); }
+  }
+  const wall = (poly, out, smooth) => {
+    const s = out ? 1 : -1;
+    if (smooth) {
+      const t = [], b = [];
+      for (const p of poly) { const l = Math.hypot(p[0], p[1]); const N = [s*p[0]/l, 0, s*p[1]/l]; t.push(v(p[0], h/2, p[1], N)); b.push(v(p[0], -h/2, p[1], N)); }
+      for (let k = 0; k < n; k++) { const k2 = (k + 1) % n; const p = poly[k]; const l = Math.hypot(p[0], p[1]); const N = [s*p[0]/l, 0, s*p[1]/l]; tri(b[k], b[k2], t[k2], N); tri(b[k], t[k2], t[k], N); }
+    } else {
+      for (let k = 0; k < n; k++) {
+        const p = poly[k], q = poly[(k + 1) % n];
+        let nx = q[1] - p[1], nz = -(q[0] - p[0]); const l = Math.hypot(nx, nz) || 1; nx /= l; nz /= l;
+        if ((nx * (p[0] + q[0]) + nz * (p[1] + q[1])) * s < 0) { nx = -nx; nz = -nz; }
+        const N = [nx, 0, nz];
+        const a = v(p[0], -h/2, p[1], N), b = v(q[0], -h/2, q[1], N), c = v(q[0], h/2, q[1], N), d = v(p[0], h/2, p[1], N);
+        tri(a, b, c, N); tri(a, c, d, N);
+      }
+    }
+  };
+  wall(outer, true, smoothOuter); wall(inner, false, smoothInner);
+  const mesh = new B.Mesh(name, scene), vd = new B.VertexData();
+  vd.positions = pos; vd.normals = nor; vd.uvs = uv; vd.indices = idx; vd.applyToMesh(mesh);
+  return mesh;
+}
+const circle = (r, n) => Array.from({ length: n }, (_, k) => { const d = dir(k / n * Math.PI * 2); return [d[0] * r, d[1] * r]; });
+const ring = (name, rOut, rIn, h, n = 128) => prism(name, circle(rOut, n), circle(rIn, n), h, true, true);
+
+// spur gear (or ratchet) with real teeth; spokes + hub on larger wheels
+const SPUR = [[-0.5, 'rr'], [-0.31, 'rr'], [-0.25, 'f1'], [-0.2, 'r'], [-0.15, 'f2'], [-0.1, 'ro'], [0.1, 'ro'], [0.15, 'f2'], [0.2, 'r'], [0.25, 'f1'], [0.31, 'rr']];
+const RATCHET = [[0, 'rr'], [0.08, 'f0'], [0.55, 'ro'], [0.62, 'ro'], [0.66, 'f1'], [0.7, 'rr']];
+function gear(name, N, m, h, hole, mat, o = {}) {
+  const r = m * N / 2, ro = r + m, rr = r - 1.25 * m;
+  const R = { rr, r, ro, f1: r - 0.55 * m, f2: r + 0.6 * m, f0: rr + 0.15 * m };
+  const prof = o.ratchet ? RATCHET : SPUR, outer = [], ang = [];
+  for (let k = 0; k < N; k++) for (const [u, key] of prof) {
+    let rad = R[key]; if (o.ratchet && key === 'ro') rad = r + 1.8 * m; if (o.ratchet && key === 'f1') rad = r + 0.2 * m;
+    const a = (k + u) / N * Math.PI * 2; ang.push(a); const d = dir(a); outer.push([d[0] * rad, d[1] * rad]);
+  }
+  const spoked = N >= 36 && !o.solid;
+  const rimIn = spoked ? rr - Math.max(0.035, 0.12 * r) : hole;
+  const inner = ang.map(a => { const d = dir(a); return [d[0] * rimIn, d[1] * rimIn]; });
+  const parts = [prism(name, outer, inner, h, false, true)];
+  if (spoked) {
+    const hubR = Math.max(hole + 0.03, 0.17 * r), ns = o.spokes || (N > 70 ? 6 : 5), w = Math.max(0.028, 0.1 * r);
+    parts.push(ring(name + 'h', hubR, hole, h * 1.5, 40));
+    for (let s = 0; s < ns; s++) {
+      const len = rimIn - hubR + 0.02, mid = (rimIn + hubR) / 2, a = s / ns * Math.PI * 2 + 0.3, d = dir(a);
+      const b = B.MeshBuilder.CreateBox('sp', { width: len, height: h * 0.7, depth: w }, scene);
+      b.rotation.y = a; b.position.set(d[0] * mid, 0, d[1] * mid); parts.push(b);
+    }
+  }
+  const mesh = parts.length > 1 ? B.Mesh.MergeMeshes(parts, true, true) : parts[0];
+  mesh.name = name; mesh.material = mat;
+  return mesh;
+}
+// rotation of a gear (N2) driven by gear (N1, rotation rot1) when it sits at direction th from gear 1
+const meshRot = (rot1, N1, N2, th) => th + Math.PI + Math.PI / N2 - (rot1 - th) * N1 / N2;
+
+const casters = [];
+const add = (m, parent) => { if (parent) m.parent = parent; casters.push(m); m.receiveShadows = true; m.isPickable = false; return m; };
+function rod(r, y0, y1, mat, x = 0, z = 0, parent) {
+  const c = B.MeshBuilder.CreateCylinder('rod', { diameter: r * 2, height: y1 - y0, tessellation: 16 }, scene);
+  c.position.set(x, (y0 + y1) / 2, z); c.material = mat; return add(c, parent);
+}
+
+// ---------- procedural textures ----------
+function dynTex(name, w, h, draw) { const t = new B.DynamicTexture(name, { width: w, height: h }, scene, true); draw(t.getContext(), w, h); t.update(); return t; }
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const woodTex = dynTex('wood', 1024, 256, (g, w, h) => {
+  g.fillStyle = '#2a1308'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 260; i++) {
+    const y = rnd() * h, a = 0.05 + rnd() * 0.18, l = 40 + rnd() * 70;
+    g.strokeStyle = `rgba(${l + 60},${l * 0.55 + 20},${l * 0.25},${a})`; g.lineWidth = 0.6 + rnd() * 2.4;
+    g.beginPath(); for (let x = 0; x <= w; x += 16) g.lineTo(x, y + Math.sin(x * 0.012 + i) * 4 + Math.sin(x * 0.05 + i * 3) * 1.2); g.stroke();
+  }
+});
+woodTex.wrapU = woodTex.wrapV = 1;
+const marbleTex = dynTex('marble', 1024, 1024, (g, w, h) => {
+  const gr = g.createRadialGradient(w / 2, h / 2, 50, w / 2, h / 2, w * 0.7);
+  gr.addColorStop(0, '#0d1a17'); gr.addColorStop(1, '#050a09'); g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 70; i++) {
+    let x = rnd() * w, y = rnd() * h, a = rnd() * 6.28;
+    g.strokeStyle = `rgba(${150 + rnd() * 80},${170 + rnd() * 60},${150 + rnd() * 50},${0.04 + rnd() * 0.16})`; g.lineWidth = 0.5 + rnd() * 2;
+    g.beginPath(); g.moveTo(x, y);
+    for (let s = 0; s < 60; s++) { a += (rnd() - 0.5) * 0.7; x += Math.cos(a) * 9; y += Math.sin(a) * 9; g.lineTo(x, y); }
+    g.stroke();
+  }
+});
+const bandTex = dynTex('agate', 512, 256, (g, w, h) => {
+  const cols = ['#5a1f0c', '#a4572a', '#e0b07a', '#7c3416', '#c98a4d', '#3d140a', '#e9c99a', '#93441d'];
+  for (let y = 0; y < h; y++) { const t = y / h, k = Math.floor((t * 9 + Math.sin(t * 40) * 0.25) * 1.0) % cols.length; g.fillStyle = cols[(k + 8) % cols.length]; g.fillRect(0, y, w, 1); }
+  for (let i = 0; i < 300; i++) { g.fillStyle = `rgba(255,230,190,${rnd() * 0.08})`; g.fillRect(rnd() * w, rnd() * h, 30 + rnd() * 80, 1); }
+});
+const oceanTex = dynTex('ocean', 512, 256, (g, w, h) => {
+  g.fillStyle = '#04205a'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 26; i++) {
+    const x = rnd() * w, y = h * 0.15 + rnd() * h * 0.7, r = 10 + rnd() * 40;
+    for (let j = 0; j < 14; j++) { g.fillStyle = `rgba(${30 + rnd() * 40},${120 + rnd() * 60},${90 + rnd() * 40},0.35)`; g.beginPath(); g.arc(x + (rnd() - 0.5) * r * 2, y + (rnd() - 0.5) * r, r * (0.3 + rnd() * 0.5), 0, 7); g.fill(); }
+  }
+  g.fillStyle = 'rgba(230,240,255,0.85)'; g.fillRect(0, 0, w, 14); g.fillRect(0, h - 14, w, 14);
+});
+
+// ---------- base ----------
+const BASE_TOP = 0;
+const plinth = B.MeshBuilder.CreateCylinder('plinth', { diameterTop: 9.5, diameterBottom: 9.9, height: 0.3, tessellation: 128 }, scene);
+plinth.position.y = -0.62;
+const body = B.MeshBuilder.CreateCylinder('body', { diameter: 9.2, height: 0.44, tessellation: 128 }, scene);
+body.position.y = -0.25;
+const woodMat = pbr('woodM', new C3(1, 1, 1), 0, 0.42, { cc: 0.8, ccr: 0.08, tex: woodTex });
+plinth.material = body.material = woodMat; add(plinth); add(body);
+const top = B.MeshBuilder.CreateDisc('marble', { radius: 4.5, tessellation: 128 }, scene);
+top.rotation.x = Math.PI / 2; top.position.y = BASE_TOP + 0.001;
+top.material = pbr('marbleM', new C3(1, 1, 1), 0, 0.35, { cc: 0.55, ccr: 0.06, tex: marbleTex }); add(top);
+for (const [r, y, t] of [[4.6, 0, 0.07], [4.75, -0.47, 0.06], [4.95, -0.77, 0.05]]) {
+  const tor = B.MeshBuilder.CreateTorus('rim', { diameter: r * 2, thickness: t, tessellation: 160 }, scene);
+  tor.position.y = y; tor.material = M.brass; add(tor);
+}
+// engraved calendar ring on the marble
+const cal = ring('cal', 4.42, 3.98, 0.03); cal.position.y = 0.015; cal.material = M.brushed; add(cal);
+function ticks(parent, rIn, rOut, y, count, majorEvery, w = 0.008) {
+  const t = B.MeshBuilder.CreateBox('tick', { size: 1 }, scene); t.material = M.dark; t.parent = parent; t.isPickable = false;
+  const arr = [];
+  for (let k = 0; k < count; k++) {
+    const major = k % majorEvery === 0, a = k / count * Math.PI * 2, len = (rOut - rIn) * (major ? 0.9 : 0.45), mid = rOut - len / 2 - (rOut - rIn) * 0.05, d = dir(a);
+    arr.push(B.Matrix.Compose(new V3(len, 0.004, major ? w * 1.8 : w), B.Quaternion.RotationAxis(V3.Up(), a), new V3(d[0] * mid, y, d[1] * mid)));
+  }
+  t.thinInstanceAdd(arr); return t;
+}
+ticks(cal, 3.98, 4.42, 0.016, 120, 10, 0.01);
+// screws (blued heads with dark slots), thin-instanced
+const screwHead = B.MeshBuilder.CreateCylinder('screw', { diameterTop: 0.075, diameterBottom: 0.085, height: 0.03, tessellation: 20 }, scene);
+screwHead.material = M.blued; screwHead.isPickable = false;
+const screwSlot = B.MeshBuilder.CreateBox('slot', { width: 0.07, height: 0.012, depth: 0.012 }, scene);
+screwSlot.material = M.dark; screwSlot.isPickable = false;
+const screwMats = [];
+const screw = (x, y, z, a = rnd() * 3) => screwMats.push(B.Matrix.Compose(V3.One(), B.Quaternion.RotationAxis(V3.Up(), a), new V3(x, y, z)));
+for (let k = 0; k < 24; k++) { const d = dir((k + 0.5) / 24 * Math.PI * 2); screw(d[0] * 4.2, 0.04, d[1] * 4.2); }
+
+// ---------- central gear train ----------
+const m = small ? 0.018 : 0.018;
+const PLANETS = [
+  { name: 'Aurelis', N: 40, n: 30, k: 20, orbit: 0.98, y: 2.55, r: 0.085, kind: 'gem', col: new C3(1.0, 0.55, 0.05) },
+  { name: 'Vesperine', N: 48, n: 24, k: 22, orbit: 1.42, y: 2.75, r: 0.12, kind: 'pearl', col: new C3(0.92, 0.8, 0.86) },
+  { name: 'Thalassa', N: 60, n: 20, k: 30, orbit: 1.9, y: 2.45, r: 0.15, kind: 'ocean', moons: 1 },
+  { name: 'Cindral', N: 72, n: 16, k: 38, orbit: 2.38, y: 2.85, r: 0.12, kind: 'enamel', col: new C3(0.7, 0.07, 0.03), moons: 2 },
+  { name: 'Orovane', N: 84, n: 12, k: 46, orbit: 2.95, y: 2.5, r: 0.27, kind: 'agate', moons: 3 },
+  { name: 'Nimbara', N: 96, n: 10, k: 56, orbit: 3.5, y: 2.8, r: 0.2, kind: 'gem', col: new C3(0.02, 0.5, 0.18), ringed: true, moons: 1 },
+  { name: 'Glacienne', N: 100, n: 8, k: 58, orbit: 4.0, y: 2.6, r: 0.14, kind: 'gem', col: new C3(0.35, 0.7, 0.95) },
+];
+const ND = 50, SUN_Y = 2.85;
+PLANETS.forEach(p => p.r *= 1.3);
+const levelY = i => 0.46 + i * 0.105, bottomY = i => (i % 2 ? 0.13 : 0.27);
+PLANETS.forEach((p, i) => { p.R = m * (p.N + p.n) / 2; p.i = i; });
+// greedy angular placement so no gear hits another gear or a passing arbor
+const shaftR = 0.022, gap = 0.02, gpos = (p, a) => [p.R * Math.cos(a), -p.R * Math.sin(a)];
+const okPlace = (p, a) => PLANETS.slice(0, p.i).every(q => {
+  const A = gpos(p, a), Bq = gpos(q, q.a), d = Math.hypot(A[0] - Bq[0], A[1] - Bq[1]);
+  const rb = x => m * x.k / 2 + m, rp = x => m * x.n / 2 + m;
+  if (q.i % 2 === p.i % 2 && d < rb(p) + rb(q) + gap) return false;  // same bottom level
+  if (p.i % 2 === 0 && d < rb(p) + shaftR + gap) return false;        // even level is above odd: odd arbors pass it
+  if (q.i % 2 === 0 && d < rb(q) + shaftR + gap) return false;
+  if (d < rp(q) + shaftR + gap) return false;                           // my arbor passes q's pinion level
+  return true;
+});
+let ang = 0.4;
+for (const p of PLANETS) { let guard = 0; while (!okPlace(p, ang) && guard++ < 700) ang += 0.01; p.a = ang; ang += 0.05; }
+
+const mech = new B.TransformNode('mech', scene);
+const drive = [0, 1].map(j => { const g = add(gear('drive' + j, ND, m, 0.045, 0.03, M.brass), mech); g.position.y = j ? 0.13 : 0.27; return g; });
+rod(0.024, 0, SUN_Y, M.steel, 0, 0, mech);
+for (const p of PLANETS) {
+  const [x, z] = gpos(p, p.a);
+  p.bottom = add(gear('b' + p.i, p.k, m, 0.045, 0.012, M.copper), mech); p.bottom.position.set(x, bottomY(p.i), z);
+  p.pinion = add(gear('p' + p.i, p.n, m, 0.07, 0.012, M.blued, { solid: true }), mech); p.pinion.position.set(x, levelY(p.i), z);
+  rod(0.014, 0, levelY(p.i) + 0.06, M.steel, x, z, mech);
+  const tubeR = 0.04 + 0.016 * p.i, armY = 2.12 - p.i * 0.1;
+  p.wheel = add(gear('w' + p.i, p.N, m, 0.045, tubeR, M.brass), mech); p.wheel.position.y = levelY(p.i);
+  // orbiting carrier: tube + arm + upright + planet
+  const piv = new B.TransformNode('piv' + p.i, scene); piv.parent = mech; p.piv = piv;
+  rod(tubeR, levelY(p.i), armY + 0.03, M.brushed, 0, 0, piv);
+  const collar = add(B.MeshBuilder.CreateCylinder('col', { diameter: tubeR * 2 + 0.05, height: 0.05, tessellation: 24 }, scene), piv); collar.position.y = armY; collar.material = M.brass;
+  const arm = add(B.MeshBuilder.CreateBox('arm', { width: p.orbit - tubeR, height: 0.022, depth: 0.03 }, scene), piv);
+  arm.position.set((p.orbit + tubeR) / 2, armY, 0); arm.material = M.brass;
+  rod(0.011, armY, p.y - p.r * 0.8, M.brass, p.orbit, 0, piv);
+  const cup = add(B.MeshBuilder.CreateSphere('cup', { diameter: 0.05, segments: 12 }, scene), piv); cup.position.set(p.orbit, armY, 0); cup.material = M.brass;
+  let mesh, mat;
+  if (p.kind === 'gem') { mesh = B.MeshBuilder.CreateIcoSphere('pl', { radius: p.r, subdivisions: 2, flat: true }, scene); mat = pbr('pm', p.col.scale(0.6), 0, 0.04, { cc: 1, em: p.col.scale(0.07) }); }
+  else if (p.kind === 'ocean') { mesh = B.MeshBuilder.CreateSphere('pl', { diameter: p.r * 2, segments: 48 }, scene); mat = pbr('pm', new C3(1, 1, 1), 0, 0.15, { cc: 1, tex: oceanTex, em: new C3(0.0, 0.015, 0.05) }); }
+  else if (p.kind === 'agate') { mesh = B.MeshBuilder.CreateSphere('pl', { diameter: p.r * 2, segments: 64 }, scene); mat = pbr('pm', new C3(1, 1, 1), 0, 0.12, { cc: 1, tex: bandTex, em: new C3(0.03, 0.01, 0) }); }
+  else { mesh = B.MeshBuilder.CreateSphere('pl', { diameter: p.r * 2, segments: 48 }, scene); mat = pbr('pm', p.col, p.kind === 'pearl' ? 0.2 : 0, p.kind === 'pearl' ? 0.25 : 0.1, { cc: 1, em: p.col.scale(0.04) }); }
+  mesh.material = mat; mesh.position.set(p.orbit, p.y, 0); add(mesh, piv);
+  mesh.isPickable = true; mesh.metadata = { planet: p.name, em: mat.emissiveColor.clone() }; p.mesh = mesh;
+  const bez = add(B.MeshBuilder.CreateTorus('bezel', { diameter: p.r * 1.2, thickness: 0.018, tessellation: 32 }, scene), piv);
+  bez.position.set(p.orbit, p.y - p.r * 0.82, 0); bez.material = M.brass;
+  if (p.ringed) {
+    const rg = add(ring('pring', p.r * 2.1, p.r * 1.45, 0.01, 96), piv); rg.position.set(p.orbit, p.y, 0); rg.rotation.x = 0.45; rg.rotation.z = 0.2; rg.material = M.brass;
+  }
+  p.moonPivs = [];
+  for (let k = 0; k < (p.moons || 0); k++) {
+    const mp = new B.TransformNode('mp', scene); mp.parent = piv; mp.position.set(p.orbit, p.y + (k - 1) * 0.06 - 0.02, 0);
+    const len = p.r + 0.12 + k * 0.1;
+    const sub = add(B.MeshBuilder.CreateBox('sub', { width: len, height: 0.01, depth: 0.012 }, scene), mp); sub.position.x = len / 2; sub.material = M.brass;
+    const moon = add(B.MeshBuilder.CreateSphere('moon', { diameter: 0.07 - k * 0.01, segments: 20 }, scene), mp); moon.position.set(len, 0.03, 0);
+    moon.material = k === 1 ? M.ruby : M.steel;
+    rod(0.005, 0, 0.03, M.brass, len, 0, mp);
+    p.moonPivs.push({ node: mp, speed: 2.4 / (k + 1) * (k % 2 ? -1 : 1), off: k * 2 });
+  }
+}
+
+// ---------- sun ----------
+B.Effect.ShadersStore.sunVertexShader = `precision highp float;
+attribute vec3 position; attribute vec3 normal; uniform mat4 world; uniform mat4 worldViewProjection;
+varying vec3 vP; varying vec3 vN; varying vec3 vW;
+void main(){ vP=position; vN=normalize((world*vec4(normal,0.)).xyz); vW=(world*vec4(position,1.)).xyz; gl_Position=worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.sunFragmentShader = `precision highp float;
+varying vec3 vP; varying vec3 vN; varying vec3 vW; uniform float time; uniform vec3 camPos;
+float h(vec3 p){ p=fract(p*0.3183099+.1); p*=17.; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float n3(vec3 x){ vec3 i=floor(x), f=fract(x); f=f*f*(3.-2.*f);
+  return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z); }
+float fbm(vec3 p){ float a=.5,s=0.; for(int i=0;i<5;i++){ s+=a*n3(p); p=p*2.03+vec3(1.7,9.2,3.1); a*=.5; } return s; }
+void main(){
+  vec3 p=normalize(vP);
+  float f=fbm(p*5.+vec3(0.,time*.12,time*.05)+fbm(p*3.-time*.07)*1.5);
+  float g=fbm(p*14.-vec3(time*.2));
+  vec3 c=mix(vec3(.55,.08,.0),vec3(1.,.42,.06),smoothstep(.25,.75,f));
+  c=mix(c,vec3(1.,.82,.45),smoothstep(.6,.85,f*.6+g*.5));
+  float mu=max(dot(normalize(vN),normalize(camPos-vW)),0.);
+  c*= .45+.75*pow(mu,.6);
+  c+= vec3(1.,.35,.04)*pow(1.-mu,2.5)*.9;
+  gl_FragColor=vec4(c*1.6,1.);
+}`;
+const sunMat = new B.ShaderMaterial('sunM', scene, { vertex: 'sun', fragment: 'sun' }, { attributes: ['position', 'normal'], uniforms: ['world', 'worldViewProjection', 'time', 'camPos'] });
+const sun = B.MeshBuilder.CreateSphere('sun', { diameter: 0.7, segments: 64 }, scene);
+sun.position.y = SUN_Y; sun.material = sunMat; sun.isPickable = false;
+const sunLight = new B.PointLight('sunL', new V3(0, SUN_Y, 0), scene);
+sunLight.diffuse = new C3(1, 0.6, 0.28); sunLight.intensity = 5; sunLight.specular = new C3(1, 0.7, 0.4);
+const sunCup = add(B.MeshBuilder.CreateCylinder('suncup', { diameterTop: 0.36, diameterBottom: 0.08, height: 0.22, tessellation: 32 }, scene), mech);
+sunCup.position.y = SUN_Y - 0.36; sunCup.material = M.brass;
+
+// mini armillary around the sun
+const arm0 = new B.TransformNode('armil', scene); arm0.position.y = SUN_Y;
+const eq = add(ring('eq', 0.62, 0.56, 0.025, 96), arm0); eq.material = M.brass; ticks(eq, 0.56, 0.62, 0.013, 72, 6, 0.005);
+const meri = add(ring('meri', 0.6, 0.575, 0.04, 96), arm0); meri.rotation.x = Math.PI / 2; meri.material = M.brushed;
+const eclN = new B.TransformNode('ecl', scene); eclN.parent = arm0; eclN.rotation.z = 0.41;
+const ecl = add(ring('ecl', 0.58, 0.54, 0.02, 96), eclN); ecl.material = M.copper;
+for (const s of [-1, 1]) { const g = add(B.MeshBuilder.CreateSphere('pin', { diameter: 0.035, segments: 10 }, scene), arm0); g.position.set(0.6 * s, 0, 0); g.material = M.ruby; }
+
+// big tilted armillary band on posts
+const bigTilt = new B.TransformNode('tilt', scene); bigTilt.position.y = 2.55; bigTilt.rotation.x = 0.24;
+const bigBand = add(ring('band', 4.62, 4.36, 0.05, 192), bigTilt); bigBand.material = M.brass;
+ticks(bigBand, 4.36, 4.62, 0.026, 360, 10, 0.006);
+const bigBand2 = add(ring('band2', 4.34, 4.3, 0.035, 192), bigTilt); bigBand2.material = M.blued;
+for (const s of [-1, 1]) {
+  rod(0.035, 0, 2.55, M.brass, 4.49 * s, 0);
+  const knob = add(B.MeshBuilder.CreateSphere('knob', { diameter: 0.13, segments: 16 }, scene)); knob.position.set(4.49 * s, 2.55, 0); knob.material = M.brass;
+  const foot = add(B.MeshBuilder.CreateCylinder('foot', { diameterTop: 0.08, diameterBottom: 0.2, height: 0.12, tessellation: 24 }, scene)); foot.position.set(4.49 * s, 0.06, 0); foot.material = M.brass;
+}
+
+// ---------- escapement train ----------
+const esc = new B.TransformNode('esc', scene); esc.position.set(1.4, 0, -2.75);
+const EN = 15, em = 0.026;
+const escWheel = add(gear('escW', EN, em, 0.03, 0.012, M.steel, { ratchet: true, spokes: 4 }), esc); escWheel.position.y = 0.6;
+const escPin = add(gear('escP', 8, 0.02, 0.06, 0.01, M.blued, { solid: true }), esc); escPin.position.y = 0.48;
+const a3 = Math.PI - 0.15, d3 = 0.02 * (8 + 48) / 2, P3 = dir(a3).map(v => v * d3);
+const w3 = add(gear('w3', 48, 0.02, 0.04, 0.012, M.brass), esc); w3.position.set(P3[0], 0.48, P3[1]);
+const w3p = add(gear('w3p', 10, 0.02, 0.06, 0.01, M.blued, { solid: true }), esc); w3p.position.set(P3[0], 0.36, P3[1]);
+const a2 = Math.PI + 0.75, d2 = 0.02 * (10 + 60) / 2, P2 = [P3[0] + dir(a2)[0] * d2, P3[1] + dir(a2)[1] * d2];
+const w2 = add(gear('w2', 60, 0.02, 0.04, 0.012, M.copper), esc); w2.position.set(P2[0], 0.36, P2[1]);
+for (const [x, z, t] of [[0, 0, 0.7], [P3[0], P3[1], 0.7], [P2[0], P2[1], 0.45]]) rod(0.012, 0, t, M.steel, x, z, esc);
+// anchor (pallet fork) and balance wheel
+const aDir = dir(0.1), AP = [aDir[0] * 0.43, aDir[1] * 0.43];
+const anchor = new B.TransformNode('anchor', scene); anchor.parent = esc; anchor.position.set(AP[0], 0.6, AP[1]); anchor.rotation.y = 0.1;
+const forkArm = add(B.MeshBuilder.CreateBox('fork', { width: 0.06, height: 0.025, depth: 0.42 }, scene), anchor); forkArm.position.x = -0.1; forkArm.material = M.steel;
+for (const s of [-1, 1]) {
+  const pal = add(B.MeshBuilder.CreateBox('pal', { width: 0.13, height: 0.03, depth: 0.03 }, scene), anchor); pal.position.set(-0.16, 0, s * 0.19); pal.rotation.y = s * 0.5; pal.material = M.steel;
+  const jewel = add(B.MeshBuilder.CreateBox('jw', { width: 0.04, height: 0.034, depth: 0.026 }, scene), anchor); jewel.position.set(-0.22, 0, s * 0.165); jewel.material = M.ruby;
+}
+const lever = add(B.MeshBuilder.CreateBox('lever', { width: 0.32, height: 0.025, depth: 0.035 }, scene), anchor); lever.position.x = 0.15; lever.material = M.steel;
+rod(0.012, 0, 0.98, M.steel, AP[0], AP[1], esc);
+const balance = new B.TransformNode('bal', scene); balance.parent = esc; balance.position.set(AP[0], 0.88, AP[1]);
+const balRim = add(B.MeshBuilder.CreateTorus('balR', { diameter: 0.56, thickness: 0.035, tessellation: 64 }, scene), balance); balRim.material = M.brass;
+for (let s = 0; s < 3; s++) { const sp = add(B.MeshBuilder.CreateBox('bs', { width: 0.54, height: 0.012, depth: 0.025 }, scene), balance); sp.rotation.y = s * Math.PI / 3; sp.material = M.brass; }
+for (let s = 0; s < 8; s++) { const d = dir(s / 8 * Math.PI * 2); const sc = add(B.MeshBuilder.CreateSphere('bsc', { diameter: 0.04, segments: 8 }, scene), balance); sc.position.set(d[0] * 0.28, 0, d[1] * 0.28); sc.material = M.brass; }
+const spiral = []; for (let t = 0; t <= 1; t += 0.01) { const a = t * Math.PI * 2 * 5.5, r = 0.03 + t * 0.17, d = dir(a); spiral.push(new V3(d[0] * r, -0.05, d[1] * r)); }
+const hair = add(B.MeshBuilder.CreateTube('hair', { path: spiral, radius: 0.0045, tessellation: 6 }, scene), balance); hair.material = M.blued;
+// brass bridge with screws
+const bridgeLen = Math.hypot(AP[0] - P3[0], AP[1] - P3[1]) + 0.3;
+const bridge = add(B.MeshBuilder.CreateBox('bridge', { width: bridgeLen, height: 0.035, depth: 0.12 }, scene), esc);
+bridge.position.set((AP[0] + P3[0]) / 2, 0.72, (AP[1] + P3[1]) / 2); bridge.rotation.y = Math.atan2(-(AP[1] - P3[1]), AP[0] - P3[0]); bridge.material = M.brushed;
+for (const [x, z] of [[AP[0], AP[1]], [P3[0], P3[1]], [0, 0]]) screw(esc.position.x + x, 0.75, esc.position.z + z);
+for (const [x, z] of [[-0.3, 0.45], [0.75, 0.3], [0.2, -0.4], [-1.4, 0.2]]) screw(esc.position.x + x, 0.04, esc.position.z + z);
+const pillar = [[-0.15, 0.06], [P3[0] + 0.1, P3[1] - 0.12]];
+screwHead.thinInstanceAdd(screwMats); screwSlot.thinInstanceAdd(screwMats.map(mt => B.Matrix.Translation(0, 0.016, 0).multiply(mt)));
+
+// ---------- lights & shadows ----------
+const keyDir = new V3(0.62, -0.78, 0.4).normalize();
+const key = new B.DirectionalLight('key', keyDir, scene);
+key.position = keyDir.scale(-14); key.intensity = 3.2; key.diffuse = new C3(1, 0.8, 0.58); key.specular = new C3(1, 0.85, 0.65);
+key.shadowMinZ = 1; key.shadowMaxZ = 30;
+const rim = new B.DirectionalLight('rim', new V3(-0.45, -0.1, -0.88).normalize(), scene);
+rim.intensity = 1.6; rim.diffuse = new C3(0.45, 0.65, 1); rim.specular = new C3(0.5, 0.7, 1);
+const sg = new B.ShadowGenerator(small ? 1024 : 2048, key);
+sg.usePercentageCloserFiltering = true; sg.filteringQuality = B.ShadowGenerator.QUALITY_MEDIUM;
+sg.bias = 0.0008; sg.normalBias = 0.01; sg.darkness = 0.15;
+casters.forEach(c => sg.addShadowCaster(c, false));
+screwHead.receiveShadows = true;
+
+// ---------- procedural studio environment (rendered once into a reflection probe) ----------
+const panels = [];
+function panel(w, h, pos, col) {
+  const p = B.MeshBuilder.CreatePlane('panel', { width: w, height: h, sideOrientation: B.Mesh.DOUBLESIDE }, scene);
+  const mt = new B.StandardMaterial('pm', scene); mt.disableLighting = true; mt.emissiveColor = col; p.material = mt;
+  p.position = pos; p.lookAt(new V3(0, 2, 0)); p.isPickable = false; panels.push(p); return p;
+}
+panel(12, 7, new V3(-8, 15, -6), new C3(3.2, 2.5, 1.7));
+panel(2.2, 16, new V3(-18, 4, 3), new C3(1.6, 1.25, 0.95));
+panel(1.6, 12, new V3(16, 7, 12), new C3(0.5, 0.7, 1.2));
+panel(10, 1.6, new V3(4, 10, 19), new C3(0.4, 0.55, 0.95));
+panel(7, 4, new V3(2, 3, -20), new C3(0.5, 0.4, 0.32));
+panel(30, 30, new V3(0, -9, 0), new C3(0.05, 0.03, 0.02));
+panel(1.2, 10, new V3(10, 6, -14), new C3(1.0, 0.8, 0.6));
+// dim warm/cool room so metals never reflect pure black
+const roomTex = dynTex('room', 256, 256, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, '#5a4a3a'); gr.addColorStop(0.45, '#2a2420'); gr.addColorStop(0.55, '#141418'); gr.addColorStop(1, '#060505');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+});
+const room = B.MeshBuilder.CreateSphere('room', { diameter: 70, segments: 16, sideOrientation: B.Mesh.BACKSIDE }, scene);
+const roomM = new B.StandardMaterial('roomM', scene); roomM.disableLighting = true; roomM.emissiveTexture = roomTex; roomM.emissiveColor = new C3(0.5, 0.5, 0.5);
+room.material = roomM; room.isPickable = false; panels.push(room);
+const probe = new B.ReflectionProbe('probe', small ? 128 : 256, scene, true, true);
+probe.position = new V3(0, 2, 0); probe.refreshRate = 1;
+panels.forEach(p => { probe.renderList.push(p); p.setEnabled(false); });
+// studio panels exist only while the probe renders; main view never sees them
+probe.cubeTexture.onBeforeRenderObservable.add(() => panels.forEach(p => p.setEnabled(true)));
+probe.cubeTexture.onAfterRenderObservable.add(() => panels.forEach(p => p.setEnabled(false)));
+scene.environmentTexture = probe.cubeTexture; scene.environmentIntensity = 1.2;
+let envFrames = 0;
+scene.onAfterRenderObservable.add(() => {
+  if (++envFrames === 150) {
+    probe.refreshRate = 1e9; // freeze: rendered once with everything compiled
+    probe.cubeTexture.forceSphericalPolynomialsRecompute?.();
+  }
+});
+
+// ---------- backdrop, light shafts, dust ----------
+B.Effect.ShadersStore.bgVertexShader = `precision highp float; attribute vec3 position; uniform mat4 worldViewProjection; varying vec3 vD;
+void main(){ vD=position; gl_Position=worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.bgFragmentShader = `precision highp float; varying vec3 vD; uniform vec3 keyD;
+void main(){ vec3 d=normalize(vD); float k=max(dot(d,-keyD),0.); float hz=exp(-abs(d.y+.05)*5.);
+  vec3 c=vec3(.006,.005,.006)+vec3(.05,.03,.016)*pow(k,6.)+vec3(.01,.012,.018)*hz;
+  gl_FragColor=vec4(c,1.); }`;
+const bgMat = new B.ShaderMaterial('bgM', scene, { vertex: 'bg', fragment: 'bg' }, { attributes: ['position'], uniforms: ['worldViewProjection', 'keyD'] });
+bgMat.backFaceCulling = false; bgMat.setVector3('keyD', keyDir);
+const bg = B.MeshBuilder.CreateSphere('bg', { diameter: 160, segments: 24 }, scene); bg.material = bgMat; bg.isPickable = false; bg.infiniteDistance = true;
+
+B.Effect.ShadersStore.shaftVertexShader = `precision highp float; attribute vec3 position; attribute vec3 normal; uniform mat4 world; uniform mat4 worldViewProjection;
+varying float vY; varying vec3 vN; varying vec3 vW;
+void main(){ vY=position.y; vN=(world*vec4(normal,0.)).xyz; vW=(world*vec4(position,1.)).xyz; gl_Position=worldViewProjection*vec4(position,1.); }`;
+B.Effect.ShadersStore.shaftFragmentShader = `precision highp float; varying float vY; varying vec3 vN; varying vec3 vW;
+uniform vec3 camPos; uniform float time; uniform float len; uniform float amt;
+void main(){ float t=vY/len+.5; float e=abs(dot(normalize(vN),normalize(camPos-vW))); e=pow(e,3.);
+  float n=.65+.35*sin(vW.x*1.7+vW.z*.9+time*.25)*sin(vW.y*1.3-time*.17);
+  float a=amt*e*smoothstep(0.,.4,t)*smoothstep(1.,.75,t)*n;
+  gl_FragColor=vec4(vec3(1.,.78,.5),a); }`;
+const shafts = [];
+for (const [off, wTop, wBot, amt] of [[[0, 0, 0], 0.6, 6.5, 0.07], [[-1.6, 0, 1.2], 0.3, 3.2, 0.06], [[1.8, 0, -0.8], 0.25, 2.6, 0.05]]) {
+  const len = 22;
+  const s = B.MeshBuilder.CreateCylinder('shaft', { diameterTop: wTop, diameterBottom: wBot, height: len, tessellation: 48, cap: B.Mesh.NO_CAP }, scene);
+  const sm = new B.ShaderMaterial('shM', scene, { vertex: 'shaft', fragment: 'shaft' }, { attributes: ['position', 'normal'], uniforms: ['world', 'worldViewProjection', 'camPos', 'time', 'len', 'amt'], needAlphaBlending: true });
+  sm.backFaceCulling = false; sm.alphaMode = B.Engine.ALPHA_ADD; sm.disableDepthWrite = true; sm.setFloat('len', len); sm.setFloat('amt', amt);
+  s.material = sm; s.isPickable = false;
+  const up = keyDir.scale(-1);
+  s.rotationQuaternion = new B.Quaternion(); B.Quaternion.FromUnitVectorsToRef(V3.Up(), up, s.rotationQuaternion);
+  s.position = new V3(off[0], 1.2 + off[1], off[2]).add(up.scale(len / 2 - 3));
+  shafts.push(sm);
+}
+const dustTex = dynTex('dust', 64, 64, (g, w) => { const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.4, 'rgba(255,255,255,.35)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, w, w); });
+dustTex.hasAlpha = true;
+const ps = new B.ParticleSystem('dust', small ? 350 : 800, scene);
+ps.particleTexture = dustTex; ps.emitter = new V3(0, 2.5, 0);
+ps.minEmitBox = new V3(-8, -3, -8); ps.maxEmitBox = new V3(8, 6, 8);
+ps.color1 = new B.Color4(1, 0.85, 0.6, 0.55); ps.color2 = new B.Color4(1, 0.7, 0.45, 0.3); ps.colorDead = new B.Color4(0, 0, 0, 0);
+ps.minSize = 0.012; ps.maxSize = 0.04; ps.minLifeTime = 8; ps.maxLifeTime = 14;
+ps.emitRate = (small ? 350 : 800) / 11; ps.blendMode = B.ParticleSystem.BLENDMODE_ADD;
+ps.direction1 = new V3(-0.06, -0.03, -0.06); ps.direction2 = new V3(0.06, 0.05, 0.06);
+ps.minEmitPower = 0.3; ps.maxEmitPower = 0.8; ps.updateSpeed = 0.01; ps.gravity = V3.Zero();
+ps.preWarmCycles = 400; ps.preWarmStepOffset = 5; ps.start();
+
+// ---------- post ----------
+const pipe = new B.DefaultRenderingPipeline('pipe', true, scene, [camera]);
+pipe.samples = small ? 1 : 4;
+pipe.imageProcessing.toneMappingEnabled = true;
+pipe.imageProcessing.toneMappingType = B.ImageProcessingConfiguration.TONEMAPPING_ACES;
+pipe.imageProcessing.exposure = 1.0; pipe.imageProcessing.contrast = 1.15;
+pipe.imageProcessing.vignetteEnabled = true; pipe.imageProcessing.vignetteWeight = 2.2; pipe.imageProcessing.vignetteColor = new B.Color4(0, 0, 0, 0);
+pipe.bloomEnabled = true; pipe.bloomThreshold = 1.0; pipe.bloomWeight = 0.35; pipe.bloomKernel = 64; pipe.bloomScale = 0.5;
+pipe.depthOfFieldEnabled = true; pipe.depthOfFieldBlurLevel = small ? B.DepthOfFieldEffectBlurLevel.Low : B.DepthOfFieldEffectBlurLevel.Medium;
+pipe.depthOfField.focalLength = 60; pipe.depthOfField.fStop = 2.4;
+pipe.sharpenEnabled = true; pipe.sharpen.edgeAmount = 0.25;
+pipe.grainEnabled = true; pipe.grain.intensity = 6; pipe.grain.animated = true;
+pipe.fxaaEnabled = small;
+
+// ---------- interaction ----------
+const hl = new B.HighlightLayer('hl', scene, { mainTextureRatio: 0.5, renderingGroupId: 0 });
+// planets draw in group 1, after the glow is merged, so the halo never paints over them (the pipeline has no stencil)
+scene.setRenderingAutoClearDepthStencil(1, false, false, false);
+PLANETS.forEach(p => p.mesh.renderingGroupId = 1);
+hl.innerGlow = false; hl.blurHorizontalSize = 1.4; hl.blurVerticalSize = 1.4;
+const pname = document.getElementById('pname'), speedEl = document.getElementById('speed');
+let hovered = null;
+function hover() {
+  const pick = scene.pick(scene.pointerX, scene.pointerY, mm => !!(mm.metadata && mm.metadata.planet));
+  const h = pick && pick.hit ? pick.pickedMesh : null;
+  if (h === hovered) return;
+  if (hovered) { hl.removeMesh(hovered); hovered.material.emissiveColor = hovered.metadata.em; }
+  hovered = h;
+  if (h) { hl.addMesh(h, new C3(1.6, 1.15, 0.6)); h.material.emissiveColor = h.metadata.em.add(new C3(0.22, 0.15, 0.07)); pname.textContent = h.metadata.planet; pname.style.opacity = 1; }
+  else pname.style.opacity = 0;
+}
+canvas.addEventListener('pointermove', e => { if (e.pointerType === 'mouse') hover(); });
+const SPEEDS = [1, 20, -1], LABEL = ['time 1×', 'time 20×', 'time reversed'];
+let si = 0, target = 1, speed = 1, down = null;
+canvas.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', e => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) >= 5) return;
+  if (e.pointerType !== 'mouse') hover();
+  si = (si + 1) % 3; target = SPEEDS[si]; speedEl.textContent = LABEL[si];
+});
+
+// ---------- animation ----------
+let T = 40, clock = 0;
+const smooth = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+scene.onBeforeRenderObservable.add(() => {
+  const dt = Math.min(engine.getDeltaTime() / 1000, 0.05);
+  speed += (target - speed) * Math.min(1, dt * 2.2);
+  T += dt * speed; clock += dt;
+  // planetary train: drive -> copper wheel (same arbor as pinion) -> central brass wheel -> tube & arm
+  const thD = 0.5 * T;
+  drive.forEach(g => g.rotation.y = thD);
+  for (const p of PLANETS) {
+    const rb = meshRot(thD, ND, p.k, p.a);
+    p.bottom.rotation.y = p.pinion.rotation.y = rb;
+    const rw = meshRot(rb, p.n, p.N, p.a + Math.PI);
+    p.wheel.rotation.y = rw; p.piv.rotation.y = rw + p.i * 2.3;
+    p.mesh.rotation.y = T * (0.6 + p.i * 0.1);
+    for (const mm of p.moonPivs) mm.node.rotation.y = T * mm.speed + mm.off;
+  }
+  // escapement: two beats per balance swing, wheel jumps half a tooth per beat
+  const beats = T / 0.4, fb = Math.floor(beats), fr = beats - fb, parity = ((fb % 2) + 2) % 2 ? -1 : 1;
+  const escRot = -(fb + smooth(0, 0.18, fr)) * Math.PI / EN;
+  escWheel.rotation.y = escPin.rotation.y = escRot;
+  const r3 = meshRot(escRot, 8, 48, a3); w3.rotation.y = w3p.rotation.y = r3;
+  w2.rotation.y = meshRot(r3, 10, 60, a2);
+  anchor.rotation.y = 0.1 + 0.11 * parity * (2 * smooth(0, 0.18, fr) - 1);
+  balance.rotation.y = 1.6 * Math.sin(Math.PI * beats);
+  eclN.rotation.y = T * 0.05; meri.rotation.y = -T * 0.03; bigBand.rotation.y = T * 0.008;
+  sunMat.setFloat('time', clock * 0.6 + T * 0.02); sunMat.setVector3('camPos', camera.position);
+  for (const s of shafts) { s.setVector3('camPos', camera.position); s.setFloat('time', clock); }
+  pipe.depthOfField.focusDistance = V3.Distance(camera.position, new V3(0, 1.9, 0)) * 1000;
+});
+
+engine.runRenderLoop(() => scene.render());
+addEventListener('resize', () => engine.resize());
+})();
+</script>
+</body>
+</html>

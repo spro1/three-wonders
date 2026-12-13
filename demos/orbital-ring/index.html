@@ -1,0 +1,996 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orbital Ring — Three Wonders</title>
+<meta name="demo:title" content="Orbital Ring">
+<meta name="demo:description" content="A vast rotating ring-world station orbiting a gas giant, alive with city lights and traffic.">
+<meta name="demo:tags" content="Instancing, Procedural modelling">
+<meta name="demo:engine" content="playcanvas">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; z-index: 2; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+  .view { right: 28px; bottom: 34px; font-size: 11px; letter-spacing: .3em; text-transform: uppercase; opacity: .45; transition: opacity .6s; }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Orbital Ring</h1><p>Drag to orbit · scroll to zoom · click for cinematic views</p></div>
+<div class="ui view" id="view">Establishing shot</div>
+<canvas id="c"></canvas>
+<script type="module">
+import * as pc from 'https://cdn.jsdelivr.net/npm/playcanvas@2.24.4/build/playcanvas.mjs';
+
+const small = innerWidth < 700;
+const canvas = document.getElementById('c');
+const app = new pc.Application(canvas, { graphicsDeviceOptions: { antialias: false, powerPreference: 'high-performance' } });
+const device = app.graphicsDevice;
+device.maxPixelRatio = Math.min(devicePixelRatio, small ? 1.5 : 2);
+app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
+app.setCanvasResolution(pc.RESOLUTION_AUTO);
+addEventListener('resize', () => app.resizeCanvas());
+
+// ---------- world constants ----------
+const R = 100, HW = 12, TH = 2.5, WH = 3.0;          // ring radius, half width, hull thickness, rim wall height
+const SUN = new pc.Vec3(0.8, 0.36, 0.12).normalize();
+const PLANET_POS = new pc.Vec3(-1350, -520, -3400), PLANET_R = 1100;
+let seed = 1337;
+const rnd = () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const rr = (a, b) => a + (b - a) * rnd();
+
+// ---------- GLSL ----------
+const COMMON = `
+#define R ${R.toFixed(1)}
+#define HW ${HW.toFixed(1)}
+#define TH ${TH.toFixed(1)}
+#define WH ${WH.toFixed(1)}
+float h11(float n){ return fract(sin(n)*43758.5453123); }
+float h21(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+vec3 h33(vec3 p){ p = fract(p*vec3(.1031,.1030,.0973)); p += dot(p, p.yxz+33.33); return fract((p.xxy+p.yxx)*p.zyx); }
+float vnoise(vec3 x){ vec3 i=floor(x); vec3 f=fract(x); f=f*f*(3.0-2.0*f); float n=i.x+i.y*157.0+113.0*i.z;
+  return mix(mix(mix(h11(n),h11(n+1.0),f.x),mix(h11(n+157.0),h11(n+158.0),f.x),f.y),
+             mix(mix(h11(n+113.0),h11(n+114.0),f.x),mix(h11(n+270.0),h11(n+271.0),f.x),f.y),f.z); }
+float fbm(vec3 p){ float a=0.5, s=0.0; for(int i=0;i<5;i++){ s+=a*vnoise(p); p=p*2.03+vec3(1.7,9.2,3.1); a*=0.5; } return s; }
+float fbm3(vec3 p){ float a=0.5, s=0.0; for(int i=0;i<3;i++){ s+=a*vnoise(p); p=p*2.07+vec3(4.1,1.3,7.7); a*=0.5; } return s; }
+`;
+// analytic self-shadow of the ring band (ring-local space). 1 = lit.
+const SHADOW = `
+uniform vec3 uSunL;
+uniform mat4 uRingInv;
+float bandShadow(vec3 p, vec3 L){
+  vec2 o = p.xz, d = L.xz; float a = dot(d,d); if (a < 1e-5) return 1.0;
+  float RB = R + 0.25;
+  float b = dot(o,d), c = dot(o,o) - RB*RB, disc = b*b - a*c;
+  float s = 1.0;
+  if (disc > 0.0) {
+    float sq = sqrt(disc); float t1 = (-b - sq)/a, t2 = (-b + sq)/a;
+    if (t1 > 0.08) s *= smoothstep(HW-0.3, HW+0.05, abs(p.y + t1*L.y));
+    if (t2 > 0.08) s *= smoothstep(HW-0.3, HW+0.05, abs(p.y + t2*L.y));
+  }
+  // rim walls
+  if (abs(L.y) > 1e-4) {
+    float tw = (sign(L.y)*HW - p.y)/L.y;
+    if (tw > 0.05 && abs(p.y) < HW) { float r = length(o + d*tw); s *= 1.0 - smoothstep(R-WH-0.15, R-WH+0.15, r) * (1.0 - smoothstep(R+TH, R+TH+0.2, r)); }
+  }
+  return s;
+}
+`;
+
+const VS_BASIC = `
+attribute vec3 vertex_position; attribute vec3 vertex_normal; attribute vec2 vertex_texCoord0;
+uniform mat4 matrix_model; uniform mat4 matrix_viewProjection;
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW; varying vec2 vUv;
+void main(){ vLocal = vertex_position; vUv = vertex_texCoord0;
+  vec4 w = matrix_model*vec4(vertex_position,1.0); vWorld = w.xyz; vNW = normalize(mat3(matrix_model)*vertex_normal);
+  gl_Position = matrix_viewProjection*w; }`;
+
+const HAZE = `
+uniform vec3 view_position; uniform vec3 uSunW; uniform float uTime;
+vec3 haze(vec3 col, vec3 wpos, vec3 N, float litAtm){
+  vec3 Vd = view_position - wpos; float dist = length(Vd); vec3 V = Vd/dist;
+  float path = min(dist, 2.6 / max(abs(dot(V,N)), 0.03));
+  float f = 1.0 - exp(-path*0.008);
+  vec3 hz = mix(vec3(0.004,0.006,0.014), vec3(0.20,0.32,0.55), litAtm);
+  return mix(col, hz, f);
+}`;
+
+// ---- ring floor (terrain, rivers, cities) ----
+const NC = 30;
+const FS_FLOOR = COMMON + SHADOW + HAZE + `
+uniform vec4 uCities[${NC}]; uniform vec3 uToPlanet;
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW;
+const float C = 6.2831853*R;
+void main(){
+  vec3 p = vLocal;
+  float th = atan(p.z, p.x);
+  float s = th*R, y = p.y;
+  vec3 N = normalize(vNW);
+  vec3 V = normalize(view_position - vWorld);
+  float ndl = dot(N, uSunW);
+  float sh = bandShadow(p, uSunL);
+  float lit = max(ndl, 0.0)*sh;
+  float night = 1.0 - smoothstep(0.0, 0.22, lit);
+
+  vec3 q = p*0.045;
+  float n1 = fbm(q), n2 = fbm(q*2.7 + 7.3), n3 = vnoise(p*0.7);
+  vec3 alb = mix(vec3(0.075,0.15,0.05), vec3(0.03,0.075,0.035), smoothstep(0.42,0.62,n2));
+  alb = mix(alb, vec3(0.21,0.15,0.08), smoothstep(0.56,0.72,n1));
+  alb = mix(alb, vec3(0.12,0.11,0.10), smoothstep(0.7,0.85,n1+0.2*n3));
+  // field patchwork
+  vec2 fg = vec2(s, y)/vec2(0.42, 0.3); vec2 fc = floor(fg);
+  float ffw = max(fwidth(fg.x), fwidth(fg.y));
+  float fh = h21(fc);
+  vec3 field = mix(vec3(0.19,0.17,0.06), vec3(0.07,0.15,0.045), fh) * (0.8 + 0.35*h21(fc+3.7));
+  field = mix(field, vec3(0.13,0.15,0.06), smoothstep(0.3, 1.0, ffw));
+  float fieldMask = smoothstep(0.38,0.46,n1) * (1.0 - smoothstep(0.55,0.62,n1)) * step(0.5, h21(floor(fc/5.0)+1.3)*1.4);
+  alb = mix(alb, field, fieldMask);
+
+  // water: edge seas, lakes, a meandering river
+  float edgeD = HW - abs(y);
+  float sea = 1.0 - smoothstep(0.9, 1.25, edgeD + 0.6*(n3-0.5));
+  float lake = smoothstep(0.645, 0.665, n2);
+  float yr = 4.6*sin(th*3.0 + 1.3) + 1.1*sin(th*11.0 + 0.4) + 1.5*(n1-0.5);
+  float rw = 0.13 + 0.05*sin(th*7.0);
+  float fwy = fwidth(y);
+  float river = (1.0 - smoothstep(rw - fwy, rw + fwy, abs(y - yr))) * min(1.0, rw/max(fwy,1e-4));
+  float water = max(max(sea, lake), river);
+
+  // cities
+  float cm = 0.0;
+  for (int i = 0; i < ${NC}; i++) {
+    vec4 c = uCities[i];
+    float ds = mod(s - c.x + C*0.5, C) - C*0.5;
+    float d = length(vec2(ds, y - c.y) + 2.5*vec2(n1 - 0.5, n2 - 0.5)*c.z*0.4)/c.z;
+    cm = max(cm, (1.0 - smoothstep(0.3, 1.0, d + 0.55*(n3-0.5) + 0.4*(n2-0.5))) * c.w * (1.0 - 0.6*smoothstep(0.0, 1.0, d)));
+  }
+  float corr = max(exp(-pow((y - 2.3)/0.9, 2.0)), exp(-pow((y + 2.3)/0.9, 2.0))) * smoothstep(0.45, 0.6, n3*0.6 + n2*0.6);
+  cm = max(cm, corr*0.7);
+  float cdet = 0.25 + 1.2*smoothstep(0.35, 0.75, fbm3(p*0.9 + 4.0));
+  cm *= 1.0 - water;
+  vec2 g = vec2(s, y)/0.36; vec2 gf = fract(g); vec2 gc = floor(g);
+  float fw = max(fwidth(g.x), fwidth(g.y));
+  vec2 sd = min(gf, 1.0 - gf);
+  float sw = 0.075;
+  float street = 1.0 - smoothstep(sw - fw*0.7, sw + fw*0.7, min(sd.x, sd.y));
+  float avenue = step(mod(gc.x, 7.0), 0.5) + step(mod(gc.y, 5.0), 0.5);
+  street = mix(street, 0.2, smoothstep(0.35, 1.2, fw)) * (1.0 + 0.8*min(avenue, 1.0));
+  vec2 g5 = g*5.0;
+  float spk = step(1.0 - 0.45*cm, h21(floor(g5)));
+  spk = mix(spk, 0.45*cm, smoothstep(0.25, 0.9, fw*5.0));
+  vec3 winCol = mix(vec3(1.0,0.78,0.5), vec3(0.6,0.8,1.0), step(0.8, h21(gc+9.1)));
+  float flick = 0.85 + 0.15*sin(uTime*1.7 + h21(gc)*40.0);
+  vec3 emis = cm * cm * cdet * (street*vec3(1.0,0.48,0.16)*2.0 + spk*winCol*1.3*flick);
+  // arterial highways crossing the land, visible from afar
+  float art = exp(-pow(abs(y - 0.0 - 5.0*sin(th*5.0+2.0))/max(0.04, fwy), 2.0))*min(1.0, 0.04/max(fwy,1e-4));
+  emis += art*vec3(1.0,0.6,0.25)*1.2*(1.0 - water);
+  // scattered settlements outside cities
+  vec2 vg = vec2(s, y)/1.3; float vh = h21(floor(vg));
+  float vill = step(0.93, vh) * (1.0 - water) * (1.0 - smoothstep(0.08, 0.2, length(fract(vg)-0.5)));
+  emis += vill*vec3(1.0,0.6,0.25)*0.6*(1.0 - smoothstep(0.4, 1.0, fw));
+  emis *= mix(0.06, 2.0, night);
+
+  // rivers of light: two transit lines with moving trains
+  for (int k = 0; k < 2; k++) {
+    float yl = k == 0 ? 2.3 : -2.3; float dir = k == 0 ? 1.0 : -1.0;
+    float w = max(0.03, fwy*0.9);
+    float dy = y - yl;
+    float line = exp(-dy*dy/(w*w)) * sqrt(0.03/w);
+    float pk = pow(0.5 + 0.5*sin(s*0.21 - uTime*2.6*dir + float(k)*2.0), 18.0);
+    emis += line * (vec3(0.18,0.45,1.0)*0.55 + vec3(0.75,0.9,1.0)*pk*2.4) * mix(0.5, 1.0, night);
+  }
+
+  vec3 cityAlb = vec3(0.17,0.165,0.16) * (0.7 + 0.6*h21(gc));
+  cityAlb = mix(cityAlb, vec3(0.05), street*0.4);
+  alb = mix(alb, cityAlb, smoothstep(0.2, 0.7, cm));
+  vec3 wcol = vec3(0.012,0.035,0.07);
+  alb = mix(alb, wcol, water);
+
+  vec3 amb = vec3(0.35,0.45,0.65)*0.05*sh + vec3(0.55,0.36,0.2)*0.06*max(dot(N, uToPlanet), 0.0) + vec3(0.004,0.005,0.008);
+  vec3 col = alb*(lit*2.1 + amb);
+  vec3 H = normalize(uSunW + V);
+  col += water * pow(max(dot(N,H),0.0), 180.0) * 5.0 * sh * step(0.0, ndl);
+  col += water * emis * 0.0;
+  col += emis;
+  col = haze(col, vWorld, N, sh*smoothstep(-0.05, 0.25, ndl));
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+// ---- city towers (instanced) ----
+const VS_TOWER = COMMON + `
+attribute vec3 vertex_position; attribute vec3 vertex_normal;
+attribute vec4 instance_line1; attribute vec4 instance_line2;
+uniform mat4 uModel; uniform mat4 matrix_viewProjection;
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW; varying vec3 vBox; varying vec3 vSize; varying float vSeed; varying float vU;
+void main(){
+  float th = instance_line1.x, yy = instance_line1.y, h = instance_line1.z, wd = instance_line1.w, dp = instance_line2.x;
+  vec3 ro = vec3(cos(th), 0.0, sin(th)); vec3 tg = vec3(-sin(th), 0.0, cos(th)); vec3 ax = vec3(0,1,0);
+  vec3 b = vertex_position + vec3(0.0, 0.5, 0.0);
+  vec3 lp = ro*(R + 0.02) - ro*(b.y*h) + tg*(b.x*wd) + ax*(yy + b.z*dp);
+  vec3 ln = -ro*vertex_normal.y + tg*vertex_normal.x + ax*vertex_normal.z;
+  vLocal = lp; vBox = b; vU = abs(vertex_normal.x) > 0.5 ? b.z*dp : b.x*wd; vSize = vec3(wd, h, dp); vSeed = instance_line2.y;
+  vec4 w = uModel*vec4(lp,1.0); vWorld = w.xyz; vNW = normalize(mat3(uModel)*ln);
+  gl_Position = matrix_viewProjection*w;
+}`;
+const FS_TOWER = COMMON + SHADOW + HAZE + `
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW; varying vec3 vBox; varying vec3 vSize; varying float vSeed; varying float vU;
+void main(){
+  vec3 N = normalize(vNW);
+  vec3 V = normalize(view_position - vWorld);
+  float ndl = dot(N, uSunW);
+  float sh = bandShadow(vLocal, uSunL);
+  float lit = max(ndl,0.0)*sh;
+  // night factor from the ground beneath (roof-facing normal)
+  vec3 up = -normalize(vec3(vLocal.x, 0.0, vLocal.z));
+  float groundLit = bandShadow(vLocal, uSunL) * step(0.0, dot(up, uSunL));
+  float night = 1.0 - groundLit*0.85;
+  vec3 alb = mix(vec3(0.11,0.12,0.14), vec3(0.22,0.21,0.2), h21(vec2(vSeed, 3.1)));
+  vec3 emis = vec3(0.0);
+  float roof = step(0.98, vBox.y);
+  if (roof < 0.5) {
+    float u = vU;
+    vec2 wg = vec2(u/0.035, vBox.y*vSize.y/0.045);
+    vec2 wf = fract(wg); vec2 wc = floor(wg);
+    float m = step(0.22, wf.x)*step(wf.x, 0.78)*step(0.3, wf.y)*step(wf.y, 0.75);
+    float on = step(h21(wc + vSeed*17.0), 0.38 + 0.25*h21(vec2(vSeed, 1.0)));
+    float fw = max(fwidth(wg.x), fwidth(wg.y));
+    float v = mix(m*on, 0.17, smoothstep(0.3, 1.0, fw));
+    vec3 wcol = mix(vec3(1.0,0.75,0.45), vec3(0.65,0.85,1.0), step(0.75, h21(vec2(vSeed, 7.0))));
+    emis = wcol * v * 1.6 * mix(0.12, 1.0, night);
+    alb *= 0.8 + 0.2*m;
+  } else {
+    alb *= 0.6;
+    float beacon = step(0.9, h21(vec2(vSeed, 5.0))) * step(0.5, fract(uTime*0.7 + vSeed)) * (1.0 - smoothstep(0.0, 0.25, length(vBox.xz)));
+    emis = vec3(1.0, 0.1, 0.05)*beacon*4.0;
+  }
+  vec3 H = normalize(uSunW + V);
+  vec3 col = alb*(lit*2.1 + vec3(0.35,0.45,0.65)*0.05*sh + 0.006) + pow(max(dot(N,H),0.0), 60.0)*0.5*lit + emis;
+  col = haze(col, vWorld, up, sh*smoothstep(-0.05,0.25,dot(-normalize(vec3(vWorld.x,0,vWorld.z)), uSunW)));
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+// ---- hull / structure (instanced or not) ----
+const VS_HULL = COMMON + `
+attribute vec3 vertex_position; attribute vec3 vertex_normal; attribute vec2 vertex_texCoord0;
+#ifdef INSTANCING
+attribute vec4 instance_line1; attribute vec4 instance_line2; attribute vec4 instance_line3; attribute vec4 instance_line4;
+uniform mat4 uModel;
+#else
+uniform mat4 matrix_model;
+#endif
+uniform mat4 matrix_viewProjection;
+varying vec3 vWorld; varying vec3 vNW; varying vec2 vUv; varying float vVar;
+void main(){
+#ifdef INSTANCING
+  mat4 m = uModel * mat4(instance_line1, instance_line2, instance_line3, instance_line4);
+  vVar = 0.75 + 0.5*h11(dot(instance_line4.xyz, vec3(1.31, 7.13, 3.77)));
+#else
+  mat4 m = matrix_model; vVar = 1.0;
+#endif
+  vUv = vertex_texCoord0;
+  vec4 w = m*vec4(vertex_position,1.0); vWorld = w.xyz; vNW = normalize(mat3(m)*vertex_normal);
+  gl_Position = matrix_viewProjection*w;
+}`;
+const FS_HULL = COMMON + SHADOW + `
+uniform vec3 view_position; uniform vec3 uSunW; uniform float uTime; uniform vec3 uToPlanet;
+uniform vec3 uColor; uniform vec3 uEmis; uniform float uPanel; uniform float uShadowOn; uniform float uWin; uniform vec2 uWinBand; uniform vec2 uUvRep;
+varying vec3 vWorld; varying vec3 vNW; varying vec2 vUv; varying float vVar;
+void main(){
+  vec3 N = normalize(vNW); vec3 V = normalize(view_position - vWorld);
+  if (dot(N,V) < 0.0) N = -N;
+  float sh = 1.0;
+  if (uShadowOn > 0.5) sh = bandShadow((uRingInv*vec4(vWorld,1.0)).xyz, uSunL);
+  float ndl = max(dot(N, uSunW), 0.0)*sh;
+  vec3 alb = uColor*vVar;
+  vec3 emis = uEmis;
+#ifdef INSTANCING
+  vec2 e = min(vUv, 1.0 - vUv);
+  alb *= 0.6 + 0.4*smoothstep(0.0, 0.08, min(e.x, e.y));
+#else
+  vec2 g = vUv*uUvRep; vec2 f = fract(g); vec2 c = floor(g);
+  float fw = max(fwidth(g.x), fwidth(g.y));
+  float ln = smoothstep(0.0, 0.04 + fw, min(min(f.x, 1.0-f.x), min(f.y, 1.0-f.y)));
+  float ph = h21(c);
+  alb *= mix(1.0, (0.6 + 0.4*ln) * (0.55 + 0.7*ph) * (ph > 0.93 ? 0.35 : 1.0), uPanel * (1.0 - smoothstep(0.4, 1.0, fw)));
+  if (uWin > 0.0 && vUv.y > uWinBand.x && vUv.y < uWinBand.y) {
+    vec2 wg = vec2(vUv.x*uWin, (vUv.y - uWinBand.x)/(uWinBand.y - uWinBand.x)*3.0);
+    vec2 wf = fract(wg); vec2 wc = floor(wg);
+    float m = step(0.25, wf.x)*step(wf.x, 0.75)*step(0.28, wf.y)*step(wf.y, 0.72);
+    float on = step(h21(wc), 0.55);
+    float wfw = max(fwidth(wg.x), fwidth(wg.y));
+    float v = mix(m*on, 0.14, smoothstep(0.3, 1.0, wfw));
+    emis += mix(vec3(1.0,0.82,0.6), vec3(0.6,0.8,1.0), step(0.7, h21(wc+3.0))) * v * 1.3;
+  }
+#endif
+  vec3 H = normalize(uSunW + V);
+  float spec = pow(max(dot(N,H),0.0), 40.0)*0.45*ndl;
+  vec3 amb = vec3(0.55,0.36,0.22)*0.09*max(dot(N, uToPlanet), 0.0) + vec3(0.25,0.3,0.4)*0.03;
+  vec3 col = alb*(ndl*1.35 + amb) + spec*0.9 + emis;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+// ---- gas giant ----
+const FS_PLANET = COMMON + `
+uniform vec3 view_position; uniform vec3 uSunW; uniform float uTime; uniform vec3 uSunP; uniform float uStormLon;
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW;
+vec3 rotY(vec3 p, float a){ float c = cos(a), s = sin(a); return vec3(c*p.x - s*p.z, p.y, s*p.x + c*p.z); }
+void main(){
+  vec3 n = normalize(vLocal);
+  float lat = n.y;
+  float wr = 0.006 + 0.004*sin(lat*11.0) + 0.002*sin(lat*23.0);
+  vec3 p = rotY(n, uTime*wr);
+  float t = uTime*0.004;
+  vec3 q = vec3(p.x*2.2, p.y*13.0, p.z*2.2);
+  vec3 wq = vec3(fbm3(q*0.7 + vec3(0.0, t, 0.0)), fbm3(q*0.7 + vec3(5.2, 1.3 - t, 2.1)), 0.0);
+  float turb = fbm(q + 2.4*vec3(wq.x, wq.y*0.35, wq.x) + vec3(t*2.0, 0.0, 0.0));
+  float b = lat + 0.07*(turb - 0.5) + 0.02*(fbm(q*3.0 + vec3(t*4.0,0.0,0.0)) - 0.5);
+
+  // great storm in the southern belt
+  float lon = atan(p.z, p.x); float la = asin(clamp(p.y, -1.0, 1.0));
+  vec2 dl = vec2(mod(lon - uStormLon + 3.14159, 6.28318) - 3.14159, la + 0.36);
+  dl.x *= cos(la);
+  vec2 de = dl/vec2(0.21, 0.085);
+  float e = length(de);
+  float sw = (1.0 - smoothstep(0.0, 1.7, e));
+  float ang = sw*sw*5.0 + uTime*0.05*sw;
+  vec2 dr = mat2(cos(ang), -sin(ang), sin(ang), cos(ang)) * de;
+  float stormTex = fbm(vec3(dr*2.2, 3.0));
+  float storm = 1.0 - smoothstep(0.75, 1.05, e + 0.2*(stormTex - 0.5));
+  b += sw * 0.03 * (stormTex - 0.5);
+
+  float bands = 0.5 + 0.3*sin(b*31.0) + 0.2*sin(b*83.0 + 1.7) + 0.12*sin(b*170.0 + 0.3) + 0.15*sin(b*11.0 + 0.5);
+  vec3 cream = vec3(0.84,0.72,0.54), tan = vec3(0.68,0.45,0.26), rust = vec3(0.55,0.25,0.11), brown = vec3(0.22,0.12,0.07), bluegrey = vec3(0.50,0.56,0.62);
+  vec3 col = mix(brown, tan, smoothstep(0.15, 0.55, bands));
+  col = mix(col, cream, smoothstep(0.55, 0.9, bands));
+  col = mix(col, rust, smoothstep(0.55, 0.8, fbm3(vec3(b*20.0, turb*3.0, 1.0))) * 0.55);
+  col *= 0.65 + 0.6*turb;
+  col = mix(col, bluegrey*(0.7 + 0.4*turb), smoothstep(0.62, 0.9, abs(lat)));
+  vec3 stormCol = mix(vec3(0.72,0.30,0.14), vec3(0.95,0.72,0.52), smoothstep(0.3, 0.75, stormTex));
+  col = mix(col, stormCol, storm);
+  col = mix(col, vec3(0.92,0.86,0.75), (1.0 - smoothstep(0.0, 0.12, abs(e - 1.0))) * 0.35 * step(e, 1.6));
+
+  vec3 N = normalize(vNW); vec3 V = normalize(view_position - vWorld);
+  float ndl = dot(N, uSunW);
+  float diff = smoothstep(-0.12, 0.9, ndl);
+  diff *= diff*(3.0 - 2.0*diff);
+  // shadow of its own ring system
+  vec3 Lp = uSunP;
+  float rs = 1.0;
+  if (Lp.y * n.y < 0.0) {
+    float tt = -n.y / Lp.y; vec2 hit = (n + Lp*tt).xz; float rr = length(hit);
+    float dens = smoothstep(1.32, 1.4, rr) * (1.0 - smoothstep(2.2, 2.35, rr)) * (0.55 + 0.45*sin(rr*70.0)) * (1.0 - 0.8*(1.0 - smoothstep(0.02, 0.05, abs(rr - 1.92))));
+    rs = 1.0 - 0.6*dens;
+  }
+  vec3 lit = col * diff * 1.25 * rs;
+  // terminator warmth
+  lit += col * vec3(0.5,0.18,0.05) * 0.25 * (1.0 - smoothstep(0.0, 0.25, abs(ndl - 0.03)));
+  float fres = pow(1.0 - max(dot(N,V), 0.0), 3.0);
+  lit += vec3(0.55,0.65,0.95) * fres * smoothstep(-0.25, 0.6, ndl) * 0.55;
+  lit += col * 0.0035;
+  gl_FragColor = vec4(lit, 1.0);
+}`;
+const FS_ATMO = `
+uniform vec3 view_position; uniform vec3 uSunW;
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW;
+void main(){
+  vec3 N = normalize(vNW); vec3 V = normalize(view_position - vWorld);
+  float d = abs(dot(N, V));
+  float rim = pow(1.0 - d, 4.0) * smoothstep(0.0, 0.35, d);
+  float l = smoothstep(-0.1, 0.6, dot(N, uSunW));
+  gl_FragColor = vec4(vec3(0.5,0.65,1.0)*rim*l*0.9, 1.0);
+}`;
+const FS_PRING = COMMON + `
+uniform vec3 uSunP; uniform vec3 uSunW; uniform vec3 view_position;
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW;
+void main(){
+  float r = length(vLocal.xz);
+  float dens = 0.35 + 0.35*vnoise(vec3(r*45.0, 0.0, 0.0)) + 0.3*vnoise(vec3(r*190.0, 2.0, 0.0));
+  dens *= 0.7 + 0.5*vnoise(vec3(r*600.0, 5.0, 0.0));
+  dens *= smoothstep(1.42, 1.5, r) * (1.0 - smoothstep(1.95, 2.1, r));
+  dens *= 1.0 - 0.85*(1.0 - smoothstep(0.02, 0.05, abs(r - 1.92)));
+  dens *= mix(0.45, 1.0, smoothstep(1.6, 1.8, r));
+  vec3 o = vLocal; vec3 L = uSunP;
+  float bb = dot(o, L);
+  float perp = sqrt(max(dot(o,o) - bb*bb, 0.0));
+  float shadow = bb < 0.0 ? smoothstep(0.97, 1.03, perp) : 1.0;
+  vec3 col = mix(vec3(0.62,0.52,0.40), vec3(0.80,0.74,0.64), vnoise(vec3(r*40.0, 1.0, 1.0)));
+  vec3 V = normalize(view_position - vWorld);
+  float sameSide = sign(dot(vNW, uSunW)) * sign(dot(vNW, V));
+  float light = sameSide > 0.0 ? 1.0 : 0.35;
+  gl_FragColor = vec4(col * light * shadow * 1.0, dens*0.22);
+}`;
+const FS_MOON = COMMON + `
+uniform vec3 view_position; uniform vec3 uSunW; uniform vec3 uTint; uniform vec3 uToPlanet;
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW;
+void main(){
+  vec3 n = normalize(vLocal);
+  float f = fbm(n*4.0 + uTint*3.0);
+  float cr = fbm(n*14.0 + 2.0);
+  vec3 alb = uTint * (0.55 + 0.6*f) * (1.0 - 0.25*smoothstep(0.55, 0.62, cr)) * (0.9 + 0.2*smoothstep(0.5, 0.53, cr));
+  vec3 N = normalize(vNW);
+  float ndl = max(dot(N, uSunW), 0.0);
+  vec3 col = alb * (ndl*2.2 + vec3(0.5,0.3,0.18)*0.03*max(dot(N, uToPlanet), 0.0));
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const FS_STARS = COMMON + `
+varying vec3 vLocal; varying vec3 vWorld; varying vec3 vNW;
+vec3 starLayer(vec3 d, float sc, float thr, float sz){
+  vec3 p = d*sc; vec3 c = floor(p); vec3 h = h33(c);
+  if (h.x < thr) return vec3(0.0);
+  vec3 sp = normalize((c + 0.2 + 0.6*h33(c + 7.1))/sc);
+  float dist = length(d - sp);
+  float b = exp(-dist*dist/(sz*sz)) * (0.08 + 2.5*pow(h.z, 8.0));
+  vec3 tint = mix(vec3(1.0,0.75,0.55), vec3(0.65,0.78,1.0), h.y);
+  return tint*b;
+}
+void main(){
+  vec3 d = normalize(vLocal);
+  vec3 col = starLayer(d, 160.0, 0.975, 0.0015)*1.2 + starLayer(d, 380.0, 0.975, 0.0012)*0.35 + starLayer(d, 800.0, 0.985, 0.001)*0.18;
+  vec3 gp = normalize(vec3(0.35, 1.0, 0.15));
+  float band = exp(-pow(dot(d, gp)*3.2, 2.0));
+  float neb = fbm(d*5.0) * fbm(d*11.0 + 3.0);
+  col += band * (vec3(0.05,0.045,0.07)*neb*1.4 + vec3(0.012,0.012,0.02));
+  col += band * starLayer(d, 900.0, 0.94, 0.0009)*0.25;
+  col += vec3(0.06,0.02,0.05) * pow(fbm(d*3.0 + 9.0), 3.0) * 0.6;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const FS_SUN = `
+varying vec2 vUv;
+void main(){
+  float r = length(vUv);
+  float core = 1.0 - smoothstep(0.07, 0.085, r);
+  vec3 col = vec3(1.0,0.96,0.9)*core*40.0 + vec3(1.0,0.82,0.6)*(exp(-r*14.0)*2.5 + exp(-r*4.5)*0.22);
+  float rays = pow(abs(sin(atan(vUv.y, vUv.x)*6.0)), 30.0) * exp(-r*6.0) * 0.4;
+  col += vec3(1.0,0.85,0.7)*rays;
+  col *= 1.0 - smoothstep(0.85, 1.0, r);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const VS_QUAD = `
+attribute vec3 vertex_position; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; varying vec2 vUv;
+void main(){ vUv = vertex_position.xy; gl_Position = matrix_viewProjection*matrix_model*vec4(vertex_position,1.0); }`;
+const FS_FLARE = `
+uniform vec3 uFColor; uniform float uShape; uniform float uFI; varying vec2 vUv;
+void main(){
+  float r = length(vUv); float v;
+  if (uShape < 0.5) v = (1.0 - smoothstep(0.3, 1.0, r))*0.6;
+  else if (uShape < 1.5) v = exp(-pow((r - 0.82)/0.07, 2.0)) * 0.8;
+  else if (uShape < 2.5) { vec2 a = abs(vUv); float hx = max(a.x*0.866 + a.y*0.5, a.y); v = (1.0 - smoothstep(0.82, 1.0, hx))*0.45*(0.6 + 0.4*hx); }
+  else v = exp(-abs(vUv.y)*30.0)*exp(-abs(vUv.x)*3.0);
+  gl_FragColor = vec4(uFColor*v*uFI, 1.0);
+}`;
+
+// ---- ships (instanced, spline lanes computed on the GPU) ----
+const VS_SHIP = `
+attribute vec3 vertex_position;
+attribute vec4 instance_line1; attribute vec4 instance_line2; attribute vec4 instance_line3; attribute vec4 instance_line4;
+uniform mat4 uModel; uniform mat4 matrix_viewProjection; uniform vec3 view_position; uniform float uTime;
+varying vec2 vQ; varying float vA; varying vec3 vCol;
+vec3 bez(float t){ float u = 1.0 - t; return u*u*u*instance_line1.xyz + 3.0*u*u*t*instance_line2.xyz + 3.0*u*t*t*instance_line3.xyz + t*t*t*instance_line4.xyz; }
+vec3 orb(float t){
+  float a = t*6.2831853; float r = instance_line1.x;
+  vec3 q = vec3(cos(a)*r, instance_line1.y, sin(a)*r);
+  float cx = cos(instance_line2.x), sx = sin(instance_line2.x); q = vec3(q.x, cx*q.y - sx*q.z, sx*q.y + cx*q.z);
+  float cz = cos(instance_line2.y), sz = sin(instance_line2.y); q = vec3(cz*q.x - sz*q.y, sz*q.x + cz*q.y, q.z);
+  return q;
+}
+vec3 path(float t){ return instance_line1.w < 0.5 ? bez(t) : orb(t); }
+void main(){
+  float sp = instance_line2.w;
+  float t = fract(uTime*sp + instance_line3.w);
+  vec3 pL = path(t), pP = path(t - 0.002*sign(sp));
+  vec3 wp = (uModel*vec4(pL,1.0)).xyz;
+  vec3 dir = normalize(mat3(uModel)*(pL - pP) + vec3(1e-6));
+  vec3 toC = view_position - wp; float dist = length(toC);
+  vec3 side = normalize(cross(dir, toC/dist));
+  float w = max(0.12, dist*0.0015);
+  float lenW = 18.0;
+  float along = vertex_position.y*(lenW + 1.5) - 1.5;
+  vec3 pos = wp + side*vertex_position.x*w - dir*along*w;
+  vQ = vec2(vertex_position.x, along);
+  vA = instance_line1.w < 0.5 ? smoothstep(0.0, 0.05, t)*(1.0 - smoothstep(0.93, 1.0, t)) : 1.0;
+  vCol = instance_line4.w < 0.72 ? vec3(0.5,0.72,1.0) : vec3(1.0,0.55,0.22);
+  gl_Position = matrix_viewProjection*vec4(pos,1.0);
+}`;
+const FS_SHIP = `
+varying vec2 vQ; varying float vA; varying vec3 vCol;
+void main(){
+  float x = vQ.x, a = vQ.y;
+  float core = exp(-(x*x + a*a)*2.2);
+  float trail = exp(-x*x*5.0) * exp(-max(a, 0.0)*0.3) * step(0.0, a) * 0.22;
+  vec3 col = (vec3(1.0)*core*0.35 + vCol*(core*2.0 + trail)) * vA;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const VS_NAV = `
+attribute vec3 vertex_position;
+attribute vec4 instance_line1; attribute vec4 instance_line2;
+uniform mat4 uModel; uniform mat4 matrix_viewProjection; uniform mat4 matrix_view; uniform vec3 view_position; uniform float uTime;
+varying vec2 vQ; varying vec3 vCol;
+void main(){
+  vec3 wp = (uModel*vec4(instance_line1.xyz,1.0)).xyz;
+  float dist = length(view_position - wp);
+  float w = max(instance_line2.z, dist*0.003);
+  vec3 right = vec3(matrix_view[0][0], matrix_view[1][0], matrix_view[2][0]);
+  vec3 up = vec3(matrix_view[0][1], matrix_view[1][1], matrix_view[2][1]);
+  float k = instance_line1.w;
+  float f = fract(uTime*instance_line2.y + instance_line2.x);
+  float on;
+  vec3 c;
+  if (k < 0.5) { c = vec3(1.0,0.08,0.04); on = smoothstep(0.0,0.06,f)*(1.0 - smoothstep(0.35,0.5,f)); }
+  else if (k < 1.5) { c = vec3(0.1,1.0,0.25); on = smoothstep(0.0,0.06,f)*(1.0 - smoothstep(0.35,0.5,f)); }
+  else if (k < 2.5) { c = vec3(1.0,1.0,1.0)*1.6; on = step(f, 0.05) + step(0.12, f)*step(f, 0.16); }
+  else { c = vec3(1.0,0.6,0.25)*0.6; on = 1.0; }
+  vCol = c*on;
+  vQ = vertex_position.xy;
+  gl_Position = matrix_viewProjection*vec4(wp + (right*vertex_position.x + up*vertex_position.y)*w, 1.0);
+}`;
+const FS_NAV = `
+varying vec2 vQ; varying vec3 vCol;
+void main(){ float r2 = dot(vQ,vQ); gl_FragColor = vec4(vCol*(exp(-r2*9.0)*5.0 + exp(-r2*3.0)*0.25), 1.0); }`;
+
+// ---------- material helpers ----------
+const ATTR_BASE = { vertex_position: pc.SEMANTIC_POSITION, vertex_normal: pc.SEMANTIC_NORMAL, vertex_texCoord0: pc.SEMANTIC_TEXCOORD0 };
+const ATTR_INST = { ...ATTR_BASE, instance_line1: pc.SEMANTIC_ATTR11, instance_line2: pc.SEMANTIC_ATTR12, instance_line3: pc.SEMANTIC_ATTR14, instance_line4: pc.SEMANTIC_ATTR15 };
+let matId = 0;
+function shaderMat(vs, fs, opts = {}) {
+  const m = new pc.ShaderMaterial({ uniqueName: 'or' + (matId++), vertexGLSL: vs, fragmentGLSL: fs, attributes: opts.inst ? ATTR_INST : ATTR_BASE });
+  m.cull = opts.cull ?? pc.CULLFACE_NONE;
+  if (opts.additive) { m.blendType = pc.BLEND_ADDITIVE; m.depthWrite = false; }
+  if (opts.alpha) { m.blendType = pc.BLEND_NORMAL; m.depthWrite = false; }
+  if (opts.noDepth) { m.depthTest = false; m.depthWrite = false; }
+  for (const k in (opts.params || {})) m.setParameter(k, opts.params[k]);
+  m.update();
+  return m;
+}
+const instFormat = pc.VertexFormat.getDefaultInstancingFormat(device);
+function addRender(parent, mesh, mat, inst) {
+  const mi = new pc.MeshInstance(mesh, mat);
+  if (inst) {
+    const vb = new pc.VertexBuffer(device, instFormat, inst.length / 16, { data: inst });
+    mi.setInstancing(vb);
+  }
+  const e = new pc.Entity();
+  e.addComponent('render', { meshInstances: [mi], castShadows: false, receiveShadows: false });
+  parent.addChild(e);
+  return { e, mi };
+}
+function meshFrom(pos, nrm, uv, idx) {
+  const m = new pc.Mesh(device);
+  m.setPositions(pos); m.setNormals(nrm); if (uv) m.setUvs(0, uv); m.setIndices(idx); m.update();
+  return m;
+}
+// cylinder band, axis Y
+function cylMesh(r, y0, y1, segA, segY, inward) {
+  const pos = [], nrm = [], uv = [], idx = [];
+  for (let j = 0; j <= segY; j++) for (let i = 0; i <= segA; i++) {
+    const a = i / segA * Math.PI * 2, c = Math.cos(a), s = Math.sin(a), y = y0 + (y1 - y0) * j / segY;
+    pos.push(r * c, y, r * s); nrm.push(inward ? -c : c, 0, inward ? -s : s); uv.push(i / segA, j / segY);
+  }
+  for (let j = 0; j < segY; j++) for (let i = 0; i < segA; i++) {
+    const a = j * (segA + 1) + i, b = a + segA + 1;
+    idx.push(a, b, a + 1, a + 1, b, b + 1);
+  }
+  return meshFrom(pos, nrm, uv, idx);
+}
+function annulusMesh(r0, r1, y, segA, segR) {
+  const pos = [], nrm = [], uv = [], idx = [];
+  for (let j = 0; j <= segR; j++) for (let i = 0; i <= segA; i++) {
+    const a = i / segA * Math.PI * 2, r = r0 + (r1 - r0) * j / segR;
+    pos.push(r * Math.cos(a), y, r * Math.sin(a)); nrm.push(0, Math.sign(y) || 1, 0); uv.push(i / segA, j / segR);
+  }
+  for (let j = 0; j < segR; j++) for (let i = 0; i < segA; i++) {
+    const a = j * (segA + 1) + i, b = a + segA + 1;
+    idx.push(a, b, a + 1, a + 1, b, b + 1);
+  }
+  return meshFrom(pos, nrm, uv, idx);
+}
+function quadMesh() {
+  return meshFrom([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], [0, 0, 1, 0, 1, 1, 0, 1], [0, 1, 2, 0, 2, 3]);
+}
+function shipQuadMesh() { // x across [-1,1], y along [0,1]
+  return meshFrom([-1, 0, 0, 1, 0, 0, 1, 1, 0, -1, 1, 0], [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], null, [0, 1, 2, 0, 2, 3]);
+}
+// instance matrix from basis (column-major)
+function pushBasis(arr, X, Y, Z, P, sx, sy, sz) {
+  arr.push(X[0] * sx, X[1] * sx, X[2] * sx, 0, Y[0] * sy, Y[1] * sy, Y[2] * sy, 0, Z[0] * sz, Z[1] * sz, Z[2] * sz, 0, P[0], P[1], P[2], 1);
+}
+// box sitting on a cylindrical surface: up = radial (sign), angle a, axial y, height offset base
+function pushOnRing(arr, a, y, rBase, upSign, w, h, d) {
+  const c = Math.cos(a), s = Math.sin(a);
+  const U = [c * upSign, 0, s * upSign], T = [-s, 0, c], A = [0, 1, 0];
+  const r = rBase + upSign * h / 2;
+  pushBasis(arr, T, U, A, [r * c, y, r * s], w, h, d);
+}
+
+const boxMesh = pc.Mesh.fromGeometry(device, new pc.BoxGeometry());
+const quad = quadMesh();
+
+// ---------- scene ----------
+const root = app.root;
+const camera = new pc.Entity('camera');
+camera.addComponent('camera', { clearColor: new pc.Color(0, 0, 0), fov: 50, nearClip: 0.3, farClip: 22000 });
+root.addChild(camera);
+
+const scope = device.scope;
+const uTime = scope.resolve('uTime'), uSunW = scope.resolve('uSunW'), uSunL = scope.resolve('uSunL'), uRingInv = scope.resolve('uRingInv'), uToPlanet = scope.resolve('uToPlanet');
+const sunArr = [SUN.x, SUN.y, SUN.z];
+
+// stars
+const starsMat = shaderMat(VS_BASIC, FS_STARS);
+const stars = addRender(root, pc.Mesh.fromGeometry(device, new pc.SphereGeometry({ radius: 1, latitudeBands: 32, longitudeBands: 48 })), starsMat).e;
+stars.setLocalScale(16000, 16000, 16000);
+
+// sun
+const sunMat = shaderMat(VS_QUAD, FS_SUN, { additive: true });
+const sunE = addRender(root, quad, sunMat).e;
+
+// gas giant
+const planet = new pc.Entity('planet'); root.addChild(planet);
+planet.setPosition(PLANET_POS); planet.setLocalEulerAngles(5, 0, -16);
+const sphereHi = pc.Mesh.fromGeometry(device, new pc.SphereGeometry({ radius: 1, latitudeBands: 128, longitudeBands: 192 }));
+const planetMat = shaderMat(VS_BASIC, FS_PLANET, { cull: pc.CULLFACE_BACK });
+const pBody = addRender(planet, sphereHi, planetMat).e; pBody.setLocalScale(PLANET_R, PLANET_R, PLANET_R);
+const atmoMat = shaderMat(VS_BASIC, FS_ATMO, { additive: true, cull: pc.CULLFACE_FRONT });
+const pAtmo = addRender(planet, sphereHi, atmoMat).e; pAtmo.setLocalScale(PLANET_R * 1.045, PLANET_R * 1.045, PLANET_R * 1.045);
+const pringMat = shaderMat(VS_BASIC, FS_PRING, { alpha: true });
+const pRing = addRender(planet, annulusMesh(1.3, 2.4, 0.0001, 256, 8), pringMat).e; pRing.setLocalScale(PLANET_R, PLANET_R, PLANET_R);
+{ // sun in planet-local space
+  const inv = planet.getWorldTransform().clone().invert(); const v = inv.transformVector(SUN, new pc.Vec3()).normalize();
+  planetMat.setParameter('uSunP', [v.x, v.y, v.z]);
+  const vc = inv.transformVector(new pc.Vec3(0.5, 0.25, 1).normalize().add(v.clone().mulScalar(0.6)), new pc.Vec3());
+  planetMat.setParameter('uStormLon', Math.atan2(vc.z, vc.x)); pringMat.setParameter('uSunP', [v.x, v.y, v.z]);
+}
+// moons
+const sphereMd = pc.Mesh.fromGeometry(device, new pc.SphereGeometry({ radius: 1, latitudeBands: 48, longitudeBands: 64 }));
+const moons = [];
+for (const [pos, r, tint] of [[[700, 380, -2500], 85, [0.62, 0.58, 0.54]], [[-2900, 160, -2000], 48, [0.66, 0.52, 0.38]]]) {
+  const m = shaderMat(VS_BASIC, FS_MOON, { cull: pc.CULLFACE_BACK, params: { uTint: tint } });
+  const e = addRender(root, sphereMd, m).e; e.setPosition(pos[0], pos[1], pos[2]); e.setLocalScale(r, r, r);
+  const tp = PLANET_POS.clone().sub(e.getPosition()).normalize(); m.setParameter('uToPlanet', [tp.x, tp.y, tp.z]);
+  moons.push({ e, r });
+}
+
+// station
+const station = new pc.Entity('station'); root.addChild(station);
+{ const A = new pc.Vec3(0.35, 1, 0.1).normalize(); const ax = new pc.Vec3().cross(pc.Vec3.UP, A).normalize();
+  station.setRotation(new pc.Quat().setFromAxisAngle(ax, Math.acos(A.y) * 57.2958)); }
+const ring = new pc.Entity('ring'); station.addChild(ring);
+const core = new pc.Entity('core'); station.addChild(core);
+
+// cities
+const cities = new Float32Array(NC * 4); const cityList = [];
+for (let i = 0; i < NC; i++) {
+  const a = (i + rr(-0.3, 0.3)) / NC * Math.PI * 2 - Math.PI;
+  const c = { s: a * R, y: rr(-7, 7), r: rr(3.5, 9), w: rr(0.6, 1.0) };
+  if (i % 5 === 0) { c.r = rr(10, 14); c.w = 1.0; c.y = rr(-3, 3); }
+  cityList.push(c); cities.set([c.s, c.y, c.r, c.w], i * 4);
+}
+const floorMat = shaderMat(VS_BASIC, FS_FLOOR);
+floorMat.setParameter('uCities[0]', cities);
+addRender(ring, cylMesh(R, -HW, HW, small ? 900 : 1440, 12, true), floorMat);
+
+const hullMatRing = shaderMat(VS_HULL, FS_HULL, { params: { uColor: [0.24, 0.25, 0.27], uEmis: [0, 0, 0], uPanel: 1, uShadowOn: 1, uWin: 0, uWinBand: [0, 0], uUvRep: [500, 5] } });
+addRender(ring, cylMesh(R + TH, -HW, HW, 720, 4, false), hullMatRing);
+const wallMatOut = shaderMat(VS_HULL, FS_HULL, { params: { uColor: [0.28, 0.28, 0.3], uEmis: [0, 0, 0], uPanel: 1, uShadowOn: 1, uWin: 2400, uWinBand: [0.62, 0.92], uUvRep: [1200, 3] } });
+addRender(ring, annulusMesh(R - WH, R + TH, HW, 720, 4), wallMatOut);
+addRender(ring, annulusMesh(R - WH, R + TH, -HW, 720, 4), wallMatOut);
+const wallMatIn = shaderMat(VS_HULL, FS_HULL, { params: { uColor: [0.3, 0.31, 0.34], uEmis: [0, 0, 0], uPanel: 1, uShadowOn: 1, uWin: 3000, uWinBand: [0.3, 0.7], uUvRep: [1500, 2] } });
+addRender(ring, cylMesh(R - WH, -HW - 0.0, -HW + 0.0001, 720, 1, true), wallMatIn); // thin lip line
+// rim lip walls facing inward (vertical faces at y = ±HW run from R-WH..R handled by annulus); add inner glazed strips
+addRender(ring, cylMesh(R - WH, HW - 0.35, HW, 720, 1, true), wallMatIn);
+addRender(ring, cylMesh(R - WH, -HW, -HW + 0.35, 720, 1, true), wallMatIn);
+
+// greebles on outer hull and side walls
+const greebles = { panel: [], truss: [], rad: [], ant: [], spoke: [] };
+const navRing = [];
+const NG = small ? 1400 : 2800;
+for (let i = 0; i < NG; i++) {
+  const a = rnd() * Math.PI * 2, y = rr(-HW + 0.5, HW - 0.5);
+  pushOnRing(greebles.panel, a, y, R + TH, 1, rr(0.5, 3.2), rr(0.08, 0.45), rr(0.4, 2.6));
+}
+for (let i = 0; i < 360; i++) {
+  const a = rnd() * Math.PI * 2, y = rr(-HW + 1, HW - 1);
+  pushOnRing(greebles.truss, a, y, R + TH + 0.5, 1, rr(4, 12), 0.18, 0.18);
+  pushOnRing(greebles.truss, a, y, R + TH, 1, 0.12, 0.5, 0.12);
+}
+for (let g = 0; g < 24; g++) { // radiator fin groups
+  const a0 = g / 24 * Math.PI * 2 + rr(0, 0.05), side = g % 2 ? 1 : -1;
+  for (let k = 0; k < 7; k++) {
+    const a = a0 + k * 0.006;
+    pushOnRing(greebles.rad, a, side * rr(2.5, 5), R + TH, 1, 0.05, rr(1.4, 2.6), rr(1.8, 3));
+  }
+}
+for (let i = 0; i < 160; i++) {
+  const a = rnd() * Math.PI * 2, y = rr(-HW + 0.6, HW - 0.6), h = rr(1.2, 4.5);
+  pushOnRing(greebles.ant, a, y, R + TH, 1, 0.07, h, 0.07);
+  if (i % 2 === 0) navRing.push(Math.cos(a) * (R + TH + h), y, Math.sin(a) * (R + TH + h), 0, rnd(), 0.7, 0.12, 0);
+}
+// side-wall panels (facing ±Y)
+for (let i = 0; i < (small ? 500 : 1000); i++) {
+  const a = rnd() * Math.PI * 2, side = rnd() < 0.5 ? 1 : -1, r = rr(R - WH + 0.3, R + TH - 0.2);
+  const c = Math.cos(a), s = Math.sin(a), h = rr(0.05, 0.3);
+  pushBasis(greebles.panel, [-s, 0, c], [0, side, 0], [c, 0, s], [r * c, side * (HW + h / 2), r * s], rr(0.4, 2.5), h, rr(0.2, 0.9));
+}
+// spokes: hub (r=7) to floor
+const NSP = 6;
+for (let k = 0; k < NSP; k++) {
+  const a = k / NSP * Math.PI * 2, c = Math.cos(a), s = Math.sin(a);
+  const X = [c, 0, s], Y = [0, 1, 0], Z = [-s, 0, c], mid = (7 + R) / 2, len = R - 7;
+  pushBasis(greebles.spoke, X, Y, Z, [mid * c, 0, mid * s], len, 1.4, 1.4);
+  for (const off of [-1.6, 1.6]) pushBasis(greebles.spoke, X, Y, Z, [mid * c - s * off, 0, mid * s + c * off], len, 0.3, 0.3);
+  for (let j = 0; j < 22; j++) { // truss rungs
+    const r = 9 + j * (R - 12) / 22;
+    pushBasis(greebles.truss, Z, Y, X, [r * c, 0, r * s], 3.4, 0.16, 0.16);
+  }
+  // spoke elevators pods / junction blocks
+  pushBasis(greebles.panel, X, Y, Z, [(R - 3) * c, 0, (R - 3) * s], 4, 2.6, 3.2);
+  navRing.push((R - 5) * c, 1.4, (R - 5) * s, 3, 0, 0, 0.18, 0, (R - 5) * c, -1.4, (R - 5) * s, 3, 0, 0, 0.18, 0);
+  navRing.push(12 * c, 0.9, 12 * s, 2, k / NSP, 0.5, 0.15, 0);
+}
+const greebleMats = {
+  panel: [0.32, 0.32, 0.34, 0, 0, 0], truss: [0.16, 0.17, 0.18, 0, 0, 0], rad: [0.5, 0.5, 0.49, 0.01, 0.004, 0.002],
+  ant: [0.3, 0.3, 0.32, 0, 0, 0], spoke: [0.2, 0.21, 0.23, 0, 0, 0]
+};
+const instMats = [];
+for (const k in greebles) {
+  const c = greebleMats[k];
+  const m = shaderMat(VS_HULL, FS_HULL, { inst: true, params: { uColor: c.slice(0, 3), uEmis: c.slice(3), uPanel: 0, uShadowOn: 1, uWin: 0, uWinBand: [0, 0], uUvRep: [1, 1] } });
+  addRender(ring, boxMesh, m, new Float32Array(greebles[k]));
+  instMats.push([m, ring]);
+}
+// hub (rotates with the ring)
+const hubMat = shaderMat(VS_HULL, FS_HULL, { params: { uColor: [0.22, 0.225, 0.24], uEmis: [0, 0, 0], uPanel: 1, uShadowOn: 1, uWin: 160, uWinBand: [0.45, 0.55], uUvRep: [96, 20] } });
+const hub = addRender(ring, pc.Mesh.fromGeometry(device, new pc.CylinderGeometry({ radius: 7, height: 11, heightSegments: 4, capSegments: 48 })), hubMat).e;
+const torusMesh = pc.Mesh.fromGeometry(device, new pc.TorusGeometry({ tubeRadius: 1.5, ringRadius: 7.2, segments: 64, sides: 20 }));
+for (const y of [-5.5, 5.5]) { const t = addRender(ring, torusMesh, hubMat).e; t.setLocalPosition(0, y, 0); }
+// counter-rotating docking core
+const coreMat = shaderMat(VS_HULL, FS_HULL, { params: { uColor: [0.25, 0.25, 0.27], uEmis: [0, 0, 0], uPanel: 1, uShadowOn: 0, uWin: 90, uWinBand: [0.47, 0.53], uUvRep: [16, 24] } });
+addRender(core, pc.Mesh.fromGeometry(device, new pc.CylinderGeometry({ radius: 3, height: 52, heightSegments: 8, capSegments: 32 })), coreMat);
+const coreG = [], navCore = [];
+for (const sgn of [-1, 1]) {
+  for (let k = 0; k < 4; k++) {
+    const a = k / 4 * Math.PI * 2 + 0.4, c = Math.cos(a), s = Math.sin(a);
+    pushBasis(coreG, [c, 0, s], [0, 1, 0], [-s, 0, c], [c * 7.5, sgn * 22, s * 7.5], 10, 0.7, 0.9);
+    pushBasis(coreG, [c, 0, s], [0, 1, 0], [-s, 0, c], [c * 12.5, sgn * 22.6, s * 12.5], 1.6, 2.2, 2.2);
+    navCore.push(c * 13.5, sgn * 23.8, s * 13.5, 2, k * 0.25 + (sgn > 0 ? 0.1 : 0.6), 0.45, 0.2, 0);
+  }
+  for (let k = 0; k < 16; k++) {
+    const a = k / 16 * Math.PI * 2, c = Math.cos(a), s = Math.sin(a);
+    pushBasis(coreG, [c, 0, s], [0, 1, 0], [-s, 0, c], [c * 3.6, sgn * rr(14, 19), s * 3.6], 1.2, rr(2, 5), 0.9);
+    navCore.push(c * 3.4, sgn * 26.1, s * 3.4, sgn > 0 ? 1 : 0, k / 16, 0.8, 0.12, 0);
+  }
+  pushBasis(coreG, [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, sgn * 9, 0], 9, 1.0, 9);
+  pushBasis(coreG, [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, sgn * 24.5, 0], 4.2, 3, 4.2);
+}
+for (let k = 0; k < 3; k++) { const a = k * 2.1; pushBasis(coreG, [1, 0, 0], [0, 1, 0], [0, 0, 1], [Math.cos(a) * 2.5, 30, Math.sin(a) * 2.5], 0.12, 8, 0.12); }
+const coreGMat = shaderMat(VS_HULL, FS_HULL, { inst: true, params: { uColor: [0.22, 0.22, 0.24], uEmis: [0, 0, 0], uPanel: 0, uShadowOn: 0, uWin: 0, uWinBand: [0, 0], uUvRep: [1, 1] } });
+addRender(core, boxMesh, coreGMat, new Float32Array(coreG));
+instMats.push([coreGMat, core]);
+
+// towers
+const towers = [];
+const NT = small ? 6000 : 14000;
+const blk = 0.36;
+for (let i = 0; i < NT; i++) {
+  const c = cityList[Math.floor(rnd() * NC)];
+  const rad = Math.pow(rnd(), 0.8) * c.r * 0.55, ang = rnd() * Math.PI * 2;
+  let s = c.s + Math.cos(ang) * rad, y = c.y + Math.sin(ang) * rad;
+  if (Math.abs(y) > HW - 1.4) continue;
+  s = (Math.floor(s / blk) + 0.5) * blk; y = (Math.floor(y / blk) + 0.5) * blk;
+  const f = 1 - rad / (c.r * 0.55);
+  const h = (0.06 + Math.pow(rnd(), 3) * 0.5 + f * f * rnd() * 0.75) * c.w;
+  const wd = rr(0.12, 0.26);
+  towers.push(s / R, y + rr(-0.03, 0.03), h, wd, rr(0.12, 0.26), rnd(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+const towerMat = shaderMat(VS_TOWER, FS_TOWER, { inst: true });
+addRender(ring, boxMesh, towerMat, new Float32Array(towers));
+instMats.push([towerMat, ring]);
+
+// nav lights
+for (let k = 0; k < 96; k++) {
+  const a = k / 96 * Math.PI * 2;
+  for (const sgn of [-1, 1]) navRing.push(Math.cos(a) * (R + TH + 0.05), sgn * (HW + 0.05), Math.sin(a) * (R + TH + 0.05), sgn > 0 ? 0 : 1, (k % 8) / 8, 0.5, 0.14, 0);
+  if (k % 8 === 0) navRing.push(Math.cos(a) * (R + TH + 0.6), 0, Math.sin(a) * (R + TH + 0.6), 2, k / 96, 0.35, 0.18, 0);
+}
+const pad8to16 = (a) => { const o = []; for (let i = 0; i < a.length; i += 8) o.push(...a.slice(i, i + 8), 0, 0, 0, 0, 0, 0, 0, 0); return new Float32Array(o); };
+const navMat1 = shaderMat(VS_NAV, FS_NAV, { inst: true, additive: true });
+addRender(ring, quad, navMat1, pad8to16(navRing)); instMats.push([navMat1, ring]);
+const navMat2 = shaderMat(VS_NAV, FS_NAV, { inst: true, additive: true });
+addRender(core, quad, navMat2, pad8to16(navCore)); instMats.push([navMat2, core]);
+
+// ships along lanes (station frame)
+const ships = [];
+const SH = small ? 0.5 : 1;
+const V3 = (x, y, z) => new pc.Vec3(x, y, z);
+const jit = (v, a) => V3(v.x + rr(-a, a), v.y + rr(-a, a), v.z + rr(-a, a));
+function lane(P0, P1, P2, P3, n, period, twoWay) {
+  for (let i = 0; i < n * SH; i++) {
+    const out = twoWay && i % 2 === 1;
+    const off = out ? 3.5 : 0;
+    const a = jit(P0, 4), b = jit(P1, 2.5 + off), c = jit(P2, 1.5 + off), d = jit(P3, 0.6);
+    const sp = 1 / (period * rr(0.85, 1.15)) * (out ? -1 : 1);
+    ships.push(a.x, a.y, a.z, 0, b.x, b.y, b.z, sp, c.x, c.y, c.z, rnd(), d.x, d.y, d.z, rnd());
+  }
+}
+for (const sgn of [-1, 1]) {
+  const port = V3(0, sgn * 27, 0);
+  for (let k = 0; k < 4; k++) {
+    const az = k / 4 * Math.PI * 2 + rr(-0.3, 0.3) + (sgn > 0 ? 0 : 0.7), el = rr(0.6, 1.2);
+    const dir = V3(Math.cos(az) * Math.sin(el), sgn * Math.cos(el), Math.sin(az) * Math.sin(el));
+    const far = dir.clone().mulScalar(rr(550, 900));
+    const p1 = far.clone().mulScalar(0.5).add(V3(rr(-60, 60), 0, rr(-60, 60)));
+    lane(far, p1, V3(0, sgn * 110, 0), port, 42, rr(55, 80), true);
+  }
+  for (let k = 0; k < 3; k++) { // hub <-> ring rim shuttles
+    const a = rnd() * Math.PI * 2, rim = V3(Math.cos(a) * (R + TH + 3), sgn * (HW + 3), Math.sin(a) * (R + TH + 3));
+    lane(port, V3(0, sgn * 55, 0), V3(rim.x * 0.8, sgn * 45, rim.z * 0.8), rim, 16, rr(30, 45), true);
+  }
+}
+for (const [r, yo, tx, tz, n] of [[116, HW + 3, 0.05, -0.03, 40], [126, -HW - 4, -0.04, 0.06, 36], [138, 2, 0.12, 0.02, 30], [152, -6, -0.1, -0.08, 26]]) {
+  const sp = 1 / rr(150, 220) * (rnd() < 0.5 ? 1 : -1);
+  for (let i = 0; i < n * SH; i++) ships.push(r + rr(-1.5, 1.5), yo + rr(-1, 1), 0, 1, tx, tz, 0, sp * rr(0.95, 1.05), 0, 0, 0, rnd(), 0, 0, 0, rnd());
+}
+for (let k = 0; k < 6; k++) { // departures into deep space
+  const a = rnd() * Math.PI * 2, c = Math.cos(a), s = Math.sin(a), sg = k % 2 ? 1 : -1;
+  const p0 = V3(c * (R + TH + 2), sg * (HW - 2), s * (R + TH + 2));
+  const p1 = V3(c * (R + 40) - s * 50, sg * 20, s * (R + 40) + c * 50);
+  const p3 = V3(c * 800 - s * 300, sg * rr(150, 350), s * 800 + c * 300);
+  lane(p0, p1, p3.clone().mulScalar(0.45), p3, 22, rr(60, 90), false);
+}
+const shipMat = shaderMat(VS_SHIP, FS_SHIP, { inst: true, additive: true });
+addRender(station, shipQuadMesh(), shipMat, new Float32Array(ships)); instMats.push([shipMat, station]);
+
+// lens flare (children of the camera)
+const flares = [];
+for (const [k, size, col, shape] of [[0, 0.5, [1.0, 0.8, 0.6], 3], [0.3, 0.05, [0.5, 0.7, 1.0], 2], [0.55, 0.09, [0.4, 1.0, 0.6], 0], [0.75, 0.035, [1.0, 0.6, 0.3], 2], [1.05, 0.16, [0.6, 0.5, 1.0], 1], [1.3, 0.07, [1.0, 0.5, 0.4], 2], [-0.2, 0.25, [1.0, 0.75, 0.5], 1]]) {
+  const m = shaderMat(VS_QUAD, FS_FLARE, { additive: true, noDepth: true, params: { uFColor: col, uShape: shape, uFI: 0 } });
+  const e = addRender(camera, quad, m).e;
+  flares.push({ e, m, k, size, shape });
+}
+
+// ---------- post ----------
+const cf = new pc.CameraFrame(app, camera.camera);
+cf.rendering.toneMapping = pc.TONEMAP_ACES;
+cf.rendering.samples = small ? 1 : 4;
+cf.bloom.intensity = 0.03;
+cf.bloom.blurLevel = 14;
+cf.bloom.threshold = 0.9;
+cf.vignette.intensity = 0.5; cf.vignette.inner = 0.45; cf.vignette.outer = 1.25; cf.vignette.curvature = 0.6;
+cf.fringing.intensity = 2.5;
+cf.update();
+
+// ---------- camera control ----------
+const stationM = station.getWorldTransform();
+const toWorld = (v) => stationM.transformPoint(v, new pc.Vec3());
+function presetFrom(C, T, up) {
+  const d = C.clone().sub(T); const dist = d.length(); d.normalize();
+  return { t: T, yaw: Math.atan2(d.x, d.z), pitch: Math.asin(d.y), dist, up };
+}
+const sunSt = stationM.clone().invert().transformVector(SUN, new pc.Vec3());
+const phiDay = Math.atan2(-sunSt.z, -sunSt.x);
+const inA = phiDay + 0.15, inB = phiDay + 0.75;
+const views = [
+  { name: 'Establishing shot', p: { t: toWorld(V3(0, -8, 0)), yaw: 0.42, pitch: 0.2, dist: 305, up: V3(0, 1, 0) } },
+  { name: 'Along the ring', p: presetFrom(toWorld(V3((R - 2.6) * Math.cos(inA), -6.5, (R - 2.6) * Math.sin(inA))), toWorld(V3((R - 9) * Math.cos(inB), -2.5, (R - 9) * Math.sin(inB))), stationM.transformVector(V3(-Math.cos(inA), 0, -Math.sin(inA)), new pc.Vec3()).normalize()) },
+  { name: 'Hub and docking core', p: presetFrom(toWorld(V3(44, 20, 50)), toWorld(V3(0, 3, 0)), V3(0, 1, 0)) },
+];
+let viewIdx = 0;
+const cur = { t: views[0].p.t.clone(), yaw: 0.2, pitch: 0.24, dist: 400, up: V3(0, 1, 0) };
+const goal = { t: views[0].p.t.clone(), yaw: 0.42, pitch: 0.2, dist: 305, up: V3(0, 1, 0) };
+let smooth = 1.2, lastInput = -10, momYaw = 0, momPitch = 0;
+const viewEl = document.getElementById('view');
+function setView(i) {
+  viewIdx = i; const p = views[i].p;
+  goal.t = p.t.clone(); goal.dist = p.dist; goal.pitch = p.pitch; goal.up = p.up.clone();
+  let dy = p.yaw - goal.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); goal.yaw += dy;
+  smooth = 1.1; viewEl.textContent = views[i].name; momYaw = momPitch = 0;
+}
+const pointers = new Map(); let downPos = null, moved = 0, pinch0 = 0;
+canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]); if (pointers.size === 1) { downPos = [e.clientX, e.clientY]; moved = 0; } lastInput = time; });
+canvas.addEventListener('pointermove', (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  const prev = pointers.get(e.pointerId); const dx = e.clientX - prev[0], dy = e.clientY - prev[1];
+  pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  if (pointers.size === 1) {
+    moved = Math.max(moved, Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]));
+    if (moved >= 5) { goal.yaw -= dx * 0.005; goal.pitch += dy * 0.004; momYaw = -dx * 0.005; momPitch = dy * 0.004; smooth = 7; }
+  } else if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()]; const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinch0) goal.dist *= pinch0 / d; pinch0 = d; moved = 99; smooth = 7;
+  }
+  goal.pitch = Math.max(-1.35, Math.min(1.35, goal.pitch)); goal.dist = Math.max(6, Math.min(700, goal.dist));
+  lastInput = time;
+});
+const endPtr = (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.delete(e.pointerId); if (pointers.size < 2) pinch0 = 0;
+  if (pointers.size === 0 && moved < 5 && e.type === 'pointerup') setView((viewIdx + 1) % views.length);
+  lastInput = time;
+};
+canvas.addEventListener('pointerup', endPtr); canvas.addEventListener('pointercancel', endPtr);
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); goal.dist = Math.max(6, Math.min(700, goal.dist * Math.exp(e.deltaY * 0.0012))); smooth = 6; lastInput = time; }, { passive: false });
+
+// ---------- frame loop ----------
+let time = 0, ringAng = 0, coreAng = 0, flareVis = 0;
+const tmpM = new pc.Mat4(), tmpV = new pc.Vec3(), camPos = new pc.Vec3(), inv = new pc.Mat4();
+const toPlanet = new pc.Vec3();
+function rayHitsSphere(o, d, c, r) { const oc = o.clone().sub(c); const b = oc.dot(d), cc = oc.dot(oc) - r * r; const disc = b * b - cc; return disc > 0 && (-b + Math.sqrt(disc)) > 0; }
+function sunOccluded(o) {
+  if (rayHitsSphere(o, SUN, PLANET_POS, PLANET_R * 1.01)) return true;
+  for (const m of moons) if (rayHitsSphere(o, SUN, m.e.getPosition(), m.r)) return true;
+  // ring band, hub (station local)
+  const si = station.getWorldTransform().clone().invert();
+  const lo = si.transformPoint(o, new pc.Vec3()), ld = si.transformVector(SUN, new pc.Vec3());
+  if (rayHitsSphere(lo, ld, V3(0, 0, 0), 9)) return true;
+  const a = ld.x * ld.x + ld.z * ld.z, b = lo.x * ld.x + lo.z * ld.z;
+  for (const rc of [R, R + TH]) {
+    const c = lo.x * lo.x + lo.z * lo.z - rc * rc, disc = b * b - a * c;
+    if (disc > 0 && a > 1e-6) for (const t of [(-b - Math.sqrt(disc)) / a, (-b + Math.sqrt(disc)) / a]) if (t > 0 && Math.abs(lo.y + t * ld.y) < HW + 0.1) return true;
+  }
+  return false;
+}
+app.on('update', (dt) => {
+  dt = Math.min(dt, 0.05); time += dt;
+  ringAng += dt * 0.03; coreAng -= dt * 0.05;
+  ring.setLocalEulerAngles(0, ringAng * 57.2958, 0);
+  core.setLocalEulerAngles(0, coreAng * 57.2958, 0);
+
+  // camera
+  if (time - lastInput > 3) goal.yaw += dt * (viewIdx === 0 ? 0.03 : 0.012);
+  if (pointers.size === 0) { goal.yaw += momYaw; goal.pitch += momPitch; momYaw *= Math.exp(-dt * 4); momPitch *= Math.exp(-dt * 4); goal.pitch = Math.max(-1.35, Math.min(1.35, goal.pitch)); }
+  smooth += (3.5 - smooth) * (1 - Math.exp(-dt * 0.6));
+  const k = 1 - Math.exp(-dt * smooth);
+  cur.t.lerp(cur.t, goal.t, k); cur.yaw += (goal.yaw - cur.yaw) * k; cur.pitch += (goal.pitch - cur.pitch) * k;
+  cur.dist = Math.exp(Math.log(cur.dist) + (Math.log(goal.dist) - Math.log(cur.dist)) * k);
+  cur.up.lerp(cur.up, goal.up, k);
+  const cp = Math.cos(cur.pitch);
+  camPos.set(cur.t.x + cur.dist * cp * Math.sin(cur.yaw), cur.t.y + cur.dist * Math.sin(cur.pitch), cur.t.z + cur.dist * cp * Math.cos(cur.yaw));
+  camera.setPosition(camPos);
+  camera.lookAt(cur.t, tmpV.copy(cur.up).normalize());
+
+  // shared uniforms
+  uTime.setValue(time); uSunW.setValue(sunArr);
+  inv.copy(ring.getWorldTransform()).invert();
+  uRingInv.setValue(inv.data);
+  const sl = inv.transformVector(SUN, tmpV).normalize(); uSunL.setValue([sl.x, sl.y, sl.z]);
+  toPlanet.copy(PLANET_POS).sub(station.getPosition()).normalize(); uToPlanet.setValue([toPlanet.x, toPlanet.y, toPlanet.z]);
+  for (const [m, e] of instMats) m.setParameter('uModel', e.getWorldTransform().data);
+
+  stars.setPosition(camPos);
+  const sunPos = camPos.clone().add(SUN.clone().mulScalar(14000));
+  sunE.setPosition(sunPos); sunE.setRotation(camera.getRotation()); sunE.setLocalScale(2000, 2000, 2000);
+
+  // flare: sun in camera space
+  const view = camera.getWorldTransform().clone().invert();
+  const vs = view.transformPoint(sunPos, new pc.Vec3());
+  const th = Math.tan(camera.camera.fov * Math.PI / 360), asp = device.width / device.height;
+  let target = 0, nx = 0, ny = 0;
+  if (vs.z < 0) {
+    nx = (vs.x / -vs.z) / (th * asp); ny = (vs.y / -vs.z) / th;
+    const edge = Math.max(Math.abs(nx), Math.abs(ny));
+    target = (1 - Math.min(1, Math.max(0, (edge - 0.8) / 0.5))) * (sunOccluded(camPos) ? 0 : 1);
+  }
+  flareVis += (target - flareVis) * (1 - Math.exp(-dt * 8));
+  for (const f of flares) {
+    const px = nx * (1 - 2 * f.k), py = ny * (1 - 2 * f.k);
+    f.e.setLocalPosition(px * th * asp, py * th, -1);
+    const sz = f.size * th;
+    if (f.shape === 3) f.e.setLocalScale(sz * 2.4, sz * 0.5, 1); else f.e.setLocalScale(sz, sz, 1);
+    f.e.enabled = flareVis > 0.01;
+    f.m.setParameter('uFI', flareVis * (f.shape === 3 ? 0.4 : 0.09));
+  }
+});
+setView(0);
+app.start();
+</script>
+</body>
+</html>

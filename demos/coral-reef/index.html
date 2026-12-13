@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coral Reef — Three Wonders</title>
+<meta name="demo:title" content="Coral Reef">
+<meta name="demo:description" content="A sunlit coral reef with caustics, swaying anemones and schooling fish.">
+<meta name="demo:tags" content="Caustics, Flocking">
+<meta name="demo:engine" content="babylon">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; outline: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; text-shadow: 0 1px 12px rgba(0,20,40,.5); }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .26em; opacity: .55; text-transform: uppercase; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@9.39.0/babylon.js"></script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Coral Reef</h1><p>Drag to look around · move near fish to scatter them · click for bubbles</p></div>
+<script>
+'use strict';
+const SMALL = innerWidth < 700;
+const canvas = document.getElementById('c');
+const engine = new BABYLON.Engine(canvas, true, { antialias: false, stencil: false }, false);
+engine.setHardwareScalingLevel(1 / Math.min(2, devicePixelRatio || 1));
+const scene = new BABYLON.Scene(engine);
+scene.clearColor = new BABYLON.Color4(0.0, 0.05, 0.08, 1);
+scene.skipPointerMovePicking = true;
+
+const SURF = 16;                         // water surface height
+const SUN = new BABYLON.Vector3(0.32, 1, 0.22).normalize();
+
+// ---------- deterministic random + noise ----------
+let seed = 1337;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const rr = (a, b) => a + (b - a) * rnd();
+function hash3(x, y, z) { let h = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return h - Math.floor(h); }
+function noise3(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  const xf = x - xi, yf = y - yi, zf = z - zi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf), w = zf * zf * (3 - 2 * zf);
+  const L = (a, b, t) => a + (b - a) * t;
+  const c = (i, j, k) => hash3(xi + i, yi + j, zi + k);
+  return L(L(L(c(0,0,0), c(1,0,0), u), L(c(0,1,0), c(1,1,0), u), v),
+           L(L(c(0,0,1), c(1,0,1), u), L(c(0,1,1), c(1,1,1), u), v), w);
+}
+const fbm2 = (x, z) => noise3(x, 0.5, z) * 0.6 + noise3(x * 2.1, 3.3, z * 2.1) * 0.3 + noise3(x * 4.3, 7.1, z * 4.3) * 0.1;
+function floorH(x, z) {
+  const r = Math.hypot(x, z);
+  return 1.6 * fbm2(x * 0.045, z * 0.045) - 0.8 + 0.25 * noise3(x * 0.3, 1.7, z * 0.3) - Math.max(0, r - 34) * 0.18;
+}
+
+// diver path: slow loop through the reef
+function pathAt(a) {
+  return [19 * Math.cos(a), 3.0 + 0.4 * Math.sin(3 * a), 12 * Math.sin(a) + 3.5 * Math.sin(2 * a)];
+}
+const pathPts = []; for (let i = 0; i < 240; i++) pathPts.push(pathAt(i / 240 * Math.PI * 2));
+function distToPath(x, z) { let m = 1e9; for (const p of pathPts) m = Math.min(m, (p[0] - x) ** 2 + (p[2] - z) ** 2); return Math.sqrt(m); }
+
+// ---------- vector helpers ----------
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+function perpOf(d) { return norm(cross(d, Math.abs(d[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0])); }
+function tilt(d, ang) { const u = perpOf(d), v = cross(d, u), az = rnd() * 6.283; const p = add(mul(u, Math.cos(az)), mul(v, Math.sin(az))); return norm(add(mul(d, Math.cos(ang)), mul(p, Math.sin(ang)))); }
+const hsl = (h, s, l) => { const c = BABYLON.Color3.FromHSV(((h % 360) + 360) % 360, s, l); return [c.r, c.g, c.b]; };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+
+// ---------- geometry accumulator (colour.a = sway weight) ----------
+class Geo {
+  constructor() { this.p = []; this.c = []; this.i = []; }
+  v(p, c, w) { this.p.push(p[0], p[1], p[2]); this.c.push(c[0], c[1], c[2], w); return this.p.length / 3 - 1; }
+  tube(a, b, r0, r1, c0, c1, w0, w1, seg = 6, cap = false) {
+    const d = norm(sub(b, a)), u = perpOf(d), v = cross(d, u), base = this.p.length / 3;
+    for (let k = 0; k < 2; k++) for (let j = 0; j < seg; j++) {
+      const an = j / seg * 6.2832, n = add(mul(u, Math.cos(an)), mul(v, Math.sin(an)));
+      this.v(add(k ? b : a, mul(n, k ? r1 : r0)), k ? c1 : c0, k ? w1 : w0);
+    }
+    for (let j = 0; j < seg; j++) { const j1 = (j + 1) % seg; this.i.push(base + j, base + seg + j, base + j1, base + j1, base + seg + j, base + seg + j1); }
+    if (cap) { const t = this.v(add(b, mul(d, r1 * 1.2)), c1, w1); for (let j = 0; j < seg; j++) this.i.push(base + seg + j, t, base + seg + (j + 1) % seg); }
+  }
+  sphere(ctr, sx, sy, sz, lat, lon, fn) {
+    const base = this.p.length / 3;
+    for (let i = 0; i <= lat; i++) {
+      const th = i / lat * Math.PI;
+      for (let j = 0; j < lon; j++) {
+        const ph = j / lon * 6.2832, n = [Math.sin(th) * Math.cos(ph), Math.cos(th), Math.sin(th) * Math.sin(ph)];
+        const o = fn(n);
+        this.v([ctr[0] + n[0] * sx * o.r, ctr[1] + n[1] * sy * o.r, ctr[2] + n[2] * sz * o.r], o.c, o.w || 0);
+      }
+    }
+    for (let i = 0; i < lat; i++) for (let j = 0; j < lon; j++) {
+      const a = base + i * lon + j, b = base + i * lon + (j + 1) % lon, c = a + lon, d = b + lon;
+      this.i.push(a, c, b, b, c, d);
+    }
+  }
+  mesh(name, mat) {
+    const m = new BABYLON.Mesh(name, scene), vd = new BABYLON.VertexData();
+    const nrm = []; BABYLON.VertexData.ComputeNormals(this.p, this.i, nrm);
+    vd.positions = this.p; vd.indices = this.i; vd.normals = nrm; vd.colors = this.c;
+    vd.applyToMesh(m); m.material = mat; m.isPickable = false; m.freezeWorldMatrix();
+    return m;
+  }
+}
+
+// ---------- shared GLSL ----------
+const GL_COMMON = `
+precision highp float;
+uniform float time; uniform vec3 camPos; uniform vec3 sunDir;
+float caustic(vec2 uv, float t){
+  vec2 p = mod(uv * 6.28318, 6.28318) - 250.0; vec2 i = p; float c = 1.0; float inten = 0.005;
+  for (int n = 0; n < 4; n++) {
+    float tt = t * (1.0 - (3.5 / float(n + 1)));
+    i = p + vec2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
+    c += 1.0 / length(vec2(p.x / (sin(i.x + tt) / inten), p.y / (cos(i.y + tt) / inten)));
+  }
+  c /= 4.0; c = 1.17 - pow(c, 1.4); return pow(abs(c), 7.0);
+}
+float causticAt(vec3 w){
+  vec2 uv = (w.xz + sunDir.xz / sunDir.y * (${SURF.toFixed(1)} - w.y)) * 0.085;
+  return caustic(uv, time * 0.55) * 0.75 + caustic(uv * 1.9 + 0.37, time * 0.45) * 0.45;
+}
+vec3 waterCol(vec3 d){
+  vec3 deep = vec3(0.002, 0.018, 0.045), mid = vec3(0.01, 0.10, 0.17), up = vec3(0.05, 0.30, 0.40);
+  vec3 c = mix(deep, mid, smoothstep(-0.7, 0.05, d.y));
+  c = mix(c, up, smoothstep(0.0, 0.95, d.y));
+  c += vec3(0.03, 0.11, 0.12) * pow(max(dot(d, sunDir), 0.0), 5.0);
+  return c;
+}
+vec3 applyWater(vec3 col, vec3 w){
+  vec3 dv = w - camPos; float dist = length(dv);
+  vec3 ext = exp(-dist * vec3(0.065, 0.04, 0.034));
+  return col * ext + waterCol(dv / dist) * (1.0 - exp(-dist * 0.042));
+}
+vec3 lightUp(vec3 alb, vec3 n, vec3 w, float caus){
+  float sunL = max(dot(n, sunDir), 0.0);
+  vec3 amb = mix(vec3(0.05, 0.06, 0.08), vec3(0.24, 0.3, 0.33), n.y * 0.5 + 0.5);
+  float depthAtt = exp(-(${SURF.toFixed(1)} - w.y) * 0.035);
+  vec3 sunC = vec3(1.0, 0.96, 0.85) * 1.7;
+  return alb * (amb + sunC * sunL * depthAtt * (0.35 + 2.6 * caus * smoothstep(-0.2, 0.6, n.y)));
+}
+`;
+
+const reefVS = `
+precision highp float;
+attribute vec3 position; attribute vec3 normal; attribute vec4 color;
+uniform mat4 world; uniform mat4 viewProjection; uniform float time;
+varying vec3 vW; varying vec3 vN; varying vec3 vC;
+void main(){
+  vec3 w = (world * vec4(position, 1.0)).xyz;
+  float s = color.a;
+  vec2 cur = vec2(sin(time * 0.9 + w.x * 0.35 + w.z * 0.2), cos(time * 0.75 + w.z * 0.3 - w.x * 0.1)) * 0.55
+           + vec2(0.5, 0.18) * sin(time * 0.42 + w.x * 0.08);
+  w.xz += cur * s * 0.32; w.y -= s * s * 0.06 * (1.0 + sin(time * 0.9 + w.x));
+  vW = w; vN = normalize((world * vec4(normal, 0.0)).xyz); vC = color.rgb;
+  gl_Position = viewProjection * vec4(w, 1.0);
+}`;
+const reefFS = GL_COMMON + `
+varying vec3 vW; varying vec3 vN; varying vec3 vC;
+float h31(vec3 p){ return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+float vnoise(vec3 p){ vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h31(i), h31(i + vec3(1,0,0)), f.x), mix(h31(i + vec3(0,1,0)), h31(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(h31(i + vec3(0,0,1)), h31(i + vec3(1,0,1)), f.x), mix(h31(i + vec3(0,1,1)), h31(i + vec3(1,1,1)), f.x), f.y), f.z) - 0.5; }
+void main(){
+  vec3 n = normalize(vN); vec3 V = normalize(camPos - vW);
+  if (dot(n, V) < 0.0) n = -n;
+  vec3 alb = vC;
+#ifdef SAND
+  float ang = vW.x * 0.8 + vW.z * 0.55 + sin(vW.z * 0.21 + vW.x * 0.05) * 2.5;
+  float rip = cos(ang * 3.2);
+  n = normalize(n + vec3(0.8, 0.0, 0.55) * rip * 0.22);
+  float g = fract(sin(dot(floor(vW.xz * 40.0), vec2(12.9898, 78.233))) * 43758.5453);
+  alb *= 0.9 + 0.12 * g + 0.06 * rip;
+  float ao = 1.0;
+#else
+  float ao = 0.5 + 0.5 * smoothstep(-0.6, 1.4, vW.y);
+  alb *= 0.72 + 0.5 * vnoise(vW * 9.0) + 0.2 * vnoise(vW * 31.0);
+#endif
+  float c = causticAt(vW);
+  vec3 col = lightUp(alb * 1.25, n, vW, c) * ao;
+  col += vec3(0.01, 0.06, 0.08) * pow(1.0 - max(dot(n, V), 0.0), 3.0);
+  gl_FragColor = vec4(applyWater(col, vW), 1.0);
+}`;
+
+const domeVS = `
+precision highp float;
+attribute vec3 position; uniform mat4 world; uniform mat4 viewProjection; varying vec3 vW;
+void main(){ vW = (world * vec4(position, 1.0)).xyz; gl_Position = viewProjection * vec4(vW, 1.0); }`;
+const domeFS = GL_COMMON + `
+varying vec3 vW;
+void main(){
+  vec3 d = normalize(vW - camPos);
+  vec3 col = waterCol(d);
+  if (d.y > 0.0) {
+    float t = (${SURF.toFixed(1)} - camPos.y) / d.y; vec3 hit = camPos + d * t;
+    vec2 q = hit.xz * 0.05;
+    float r = caustic(q, time * 0.35) + 0.5 * caustic(q * 2.3 + 0.2, time * 0.42);
+    float win = smoothstep(0.55, 0.8, d.y);   // Snell's window
+    vec3 inside = vec3(0.18, 0.52, 0.6) * (0.55 + 1.1 * r);
+    vec3 outside = vec3(0.02, 0.15, 0.21) + vec3(0.05, 0.16, 0.18) * r;
+    vec3 surf = mix(outside, inside, win);
+    float s = max(dot(d, normalize(sunDir + vec3(0.0, 0.6, 0.0))), 0.0);
+    vec2 wob = vec2(sin(time * 1.3 + hit.x * 0.7), cos(time * 1.1 + hit.z * 0.6)) * 0.004;
+    s = max(dot(normalize(d + vec3(wob.x, 0.0, wob.y)), normalize(sunDir + vec3(0.0, 0.6, 0.0))), 0.0);
+    surf += vec3(1.0, 0.92, 0.75) * (pow(s, 900.0) * 9.0 + pow(s, 60.0) * 0.7 + pow(s, 8.0) * 0.12);
+    col = mix(surf, col, (1.0 - exp(-t * 0.03)) * 0.9);
+  }
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const fishVS = `
+precision highp float;
+attribute vec3 position; attribute vec3 normal; attribute vec4 fcol;
+#include<instancesDeclaration>
+uniform mat4 viewProjection; uniform float time;
+varying vec3 vW; varying vec3 vN; varying vec3 vL; varying vec4 vF;
+void main(){
+  #include<instancesVertex>
+  vec3 p = position; float ph = fract(fcol.a) * 6.2832;
+#ifdef MANTA
+  float ax = abs(p.x);
+  p.y += sin(time * 1.1 + ph - ax * 1.6) * 0.32 * pow(ax, 1.4);
+  p.z += -0.06 * ax * ax;
+#else
+  float tw = smoothstep(0.25, -0.8, p.z);
+  p.x += sin(time * 9.0 + ph - p.z * 7.0) * 0.11 * tw;
+#endif
+  vec3 w = (finalWorld * vec4(p, 1.0)).xyz;
+  vW = w; vL = position; vF = fcol;
+  vN = normalize((finalWorld * vec4(normal, 0.0)).xyz);
+  gl_Position = viewProjection * vec4(w, 1.0);
+}`;
+const fishFS = GL_COMMON + `
+varying vec3 vW; varying vec3 vN; varying vec3 vL; varying vec4 vF;
+void main(){
+  vec3 n = normalize(vN); vec3 V = normalize(camPos - vW);
+  if (dot(n, V) < 0.0) n = -n;
+  vec3 base = vF.rgb; float sp = floor(vF.a + 0.001);
+  vec3 alb = base;
+#ifdef MANTA
+  alb = mix(vec3(0.02, 0.025, 0.035), vec3(0.75, 0.78, 0.8), step(dot(n, vec3(0.0, -1.0, 0.0)), -0.2) * 0.0 + step(0.3, -n.y));
+  alb += 0.04 * sin(vL.x * 30.0) * sin(vL.z * 26.0);
+#else
+  float z = vL.z, y = vL.y;
+  if (sp < 0.5) {            // blue tang: dark marking, yellow tail
+    alb = mix(base, vec3(0.01, 0.02, 0.08), smoothstep(0.05, 0.0, abs(y - 0.06 - 0.25 * sin(z * 3.0 + 1.0)) - 0.03) * step(-0.35, z));
+    alb = mix(alb, vec3(1.0, 0.75, 0.0), step(z, -0.48));
+  } else if (sp < 1.5) {     // clown-like bands
+    float b = step(abs(z - 0.22), 0.05) + step(abs(z + 0.08), 0.06) + step(abs(z + 0.5), 0.04);
+    alb = mix(base, vec3(0.95), clamp(b, 0.0, 1.0));
+  } else if (sp < 2.5) {     // yellow tang
+    alb = base * (0.85 + 0.15 * sin(z * 40.0));
+  } else if (sp < 3.5) {     // anthias: pink with orange stripe
+    alb = mix(base, vec3(1.0, 0.45, 0.05), smoothstep(0.03, 0.0, abs(y - 0.02 + z * 0.15) - 0.015));
+  } else if (sp < 4.5) {     // chromis
+    alb = mix(base, base * vec3(0.4, 1.2, 1.3), smoothstep(0.0, 0.1, y));
+  } else {                   // big parrotfish: scale pattern + pink bands
+    alb = mix(base, vec3(1.0, 0.35, 0.55), 0.6 * smoothstep(0.75, 1.0, sin(z * 24.0 + y * 10.0) * sin(y * 30.0)));
+    alb = mix(alb, vec3(1.0, 0.4, 0.6), step(z, -0.5));
+  }
+  alb = mix(alb, alb * 0.6 + 0.35, smoothstep(0.0, -0.12, y) * 0.6);     // pale belly
+  float e = length(vec2(z - 0.36, y - 0.04));
+  alb = mix(alb, vec3(0.0), smoothstep(0.035, 0.025, e));                 // eye
+#endif
+  float c = causticAt(vW);
+  vec3 col = lightUp(alb, n, vW, c);
+  vec3 R = reflect(-V, n);
+  col += vec3(0.25, 0.4, 0.45) * pow(max(dot(R, sunDir), 0.0), 24.0) * 0.4;
+  gl_FragColor = vec4(applyWater(col, vW), 1.0);
+}`;
+
+const bubbleVS = `
+precision highp float;
+attribute vec3 position; attribute vec3 normal;
+#include<instancesDeclaration>
+uniform mat4 viewProjection;
+varying vec3 vW; varying vec3 vN;
+void main(){
+  #include<instancesVertex>
+  vW = (finalWorld * vec4(position, 1.0)).xyz; vN = normalize((finalWorld * vec4(normal, 0.0)).xyz);
+  gl_Position = viewProjection * vec4(vW, 1.0);
+}`;
+const bubbleFS = GL_COMMON + `
+varying vec3 vW; varying vec3 vN;
+void main(){
+  vec3 n = normalize(vN); vec3 V = normalize(camPos - vW);
+  float f = 1.0 - abs(dot(n, V));
+  float rim = pow(f, 2.5);
+  float spec = pow(max(dot(reflect(-V, n), sunDir), 0.0), 40.0);
+  vec3 col = vec3(0.55, 0.85, 1.0) * (rim * 0.7 + 0.03) + vec3(1.0) * spec * 1.4;
+  float dist = length(vW - camPos);
+  gl_FragColor = vec4(col * exp(-dist * 0.06), 1.0);
+}`;
+
+const snowVS = `
+precision highp float;
+attribute vec3 position; uniform mat4 viewProjection; uniform float time; uniform vec3 camPos; uniform float pscale;
+varying float vA;
+void main(){
+  vec3 B = vec3(28.0, 16.0, 28.0);
+  vec3 p = position + vec3(sin(time * 0.1 + position.y) * 0.6, -time * 0.05, time * 0.12);
+  p = mod(p - camPos + B * 0.5, B) - B * 0.5 + camPos;
+  vec4 cp = viewProjection * vec4(p, 1.0);
+  float d = length(p - camPos);
+  vA = smoothstep(14.0, 4.0, d) * smoothstep(0.3, 1.2, d) * (0.5 + 0.5 * fract(position.x * 13.7));
+  gl_PointSize = clamp(pscale * 26.0 / cp.w, 1.0, 7.0);
+  gl_Position = cp;
+}`;
+const snowFS = `
+precision highp float; varying float vA;
+void main(){
+  vec2 q = gl_PointCoord - 0.5; float a = smoothstep(0.5, 0.1, length(q)) * vA;
+  gl_FragColor = vec4(vec3(0.5, 0.75, 0.75) * a * 0.32, 1.0);
+}`;
+
+const rayVS = `
+precision highp float;
+attribute vec3 position; attribute vec3 normal; uniform mat4 world; uniform mat4 viewProjection;
+varying vec3 vW; varying vec3 vN;
+void main(){ vW = (world * vec4(position, 1.0)).xyz; vN = normalize((world * vec4(normal, 0.0)).xyz); gl_Position = viewProjection * vec4(vW, 1.0); }`;
+const rayFS = GL_COMMON + `
+varying vec3 vW; varying vec3 vN;
+void main(){
+  vec3 V = normalize(camPos - vW);
+  float a = pow(abs(dot(normalize(vN), V)), 4.0);
+  a *= smoothstep(-1.0, 6.0, vW.y) * smoothstep(${SURF.toFixed(1)}, 9.0, vW.y);
+  float d = length(vW - camPos);
+  a *= smoothstep(2.0, 9.0, d) * exp(-d * 0.035);
+  a *= 0.55 + 0.45 * sin(time * 0.6 + vW.x * 0.37 + vW.z * 0.23 + vW.y * 0.15);
+  gl_FragColor = vec4(vec3(0.35, 0.8, 0.85) * a * 0.16, 1.0);
+}`;
+
+function shader(name, vs, fs, opt) {
+  const m = new BABYLON.ShaderMaterial(name, scene, { vertexSource: vs, fragmentSource: fs }, {
+    attributes: opt.attributes || ['position', 'normal'],
+    uniforms: ['world', 'viewProjection', 'time', 'camPos', 'sunDir', 'pscale'],
+    defines: opt.defines || [],
+    needAlphaBlending: !!opt.add,
+  });
+  m.backFaceCulling = false;
+  if (opt.add) { m.alphaMode = BABYLON.Constants.ALPHA_ONEONE; m.disableDepthWrite = true; }
+  m.setVector3('sunDir', SUN);
+  mats.push(m);
+  return m;
+}
+const mats = [];
+const reefMat = shader('reef', reefVS, reefFS, { attributes: ['position', 'normal', 'color'] });
+const sandMat = shader('sand', reefVS, reefFS, { attributes: ['position', 'normal', 'color'], defines: ['#define SAND'] });
+const domeMat = shader('dome', domeVS, domeFS, { attributes: ['position'] });
+const fishMat = shader('fish', fishVS, fishFS, { attributes: ['position', 'normal', 'fcol'] });
+const mantaMat = shader('manta', fishVS, fishFS, { attributes: ['position', 'normal', 'fcol'], defines: ['#define MANTA'] });
+const bubbleMat = shader('bubble', bubbleVS, bubbleFS, { add: true });
+const snowMat = shader('snow', snowVS, snowFS, { attributes: ['position'], add: true });
+snowMat.pointsCloud = true;
+const rayMat = shader('ray', rayVS, rayFS, { add: true });
+
+// ---------- camera ----------
+const camera = new BABYLON.FreeCamera('cam', new BABYLON.Vector3(0, 4, 0), scene);
+camera.minZ = 0.08; camera.maxZ = 400; camera.fov = 0.95;
+
+// ---------- dome ----------
+const dome = BABYLON.MeshBuilder.CreateSphere('dome', { diameter: 360, segments: 24 }, scene);
+dome.material = domeMat; dome.isPickable = false; dome.infiniteDistance = true;
+
+// ---------- sea floor ----------
+{
+  const g = new Geo(), N = SMALL ? 110 : 170, S = 150;
+  for (let i = 0; i <= N; i++) for (let j = 0; j <= N; j++) {
+    const x = (i / N - 0.5) * S, z = (j / N - 0.5) * S, h = floorH(x, z);
+    const n = noise3(x * 0.12, 9.1, z * 0.12);
+    let c = mix3([0.52, 0.45, 0.33], [0.4, 0.37, 0.31], n);
+    c = mix3(c, [0.36, 0.38, 0.3], Math.max(0, noise3(x * 0.5, 2.0, z * 0.5) - 0.6) * 1.5);
+    g.v([x, h, z], c, 0);
+  }
+  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+    const a = i * (N + 1) + j, b = a + 1, c = a + N + 1, d = c + 1;
+    g.i.push(a, b, c, b, d, c);
+  }
+  g.mesh('floor', sandMat);
+}
+
+// ---------- reef ----------
+const reef = new Geo();
+const PAL = {
+  branch: [[285, 0.8, 0.85], [325, 0.85, 1.0], [200, 0.8, 0.9], [28, 0.95, 1.0], [75, 0.85, 0.9], [350, 0.85, 1.0], [45, 0.95, 1.0], [5, 0.9, 1.0]],
+  fan: [[340, 0.85, 0.8], [290, 0.75, 0.75], [15, 0.85, 0.85], [45, 0.85, 0.9]],
+  sponge: [[285, 0.85, 0.85], [22, 0.95, 1.0], [48, 0.95, 1.0], [185, 0.85, 0.9], [325, 0.85, 1.0]],
+};
+const pick = a => a[Math.floor(rnd() * a.length)];
+function spot(minPath) {
+  for (let k = 0; k < 40; k++) {
+    const p = pathAt(rnd() * 6.283), an = rnd() * 6.283, d = rr(1.8, 9);
+    const x = p[0] + Math.cos(an) * d, z = p[2] + Math.sin(an) * d;
+    if (distToPath(x, z) > minPath) return [x, floorH(x, z), z];
+  }
+  return [rr(-30, 30), 0, rr(-30, 30)];
+}
+
+function branchCoral(g, base, size) {
+  const hc = pick(PAL.branch), col = hsl(hc[0], hc[1], hc[2]), tip = hsl(hc[0] + rr(-30, 30), hc[1] * 0.5, 1.0);
+  const grow = (p, d, len, r, depth) => {
+    const e = add(p, mul(d, len)), t = 1 - depth / 4;
+    g.tube(p, e, r, r * 0.75, mix3(col, tip, Math.max(0, t - 0.25)), mix3(col, tip, Math.max(0, t)), 0, 0, 6, depth === 0);
+    if (depth === 0) return;
+    const k = 2 + (rnd() < 0.45 ? 1 : 0);
+    for (let i = 0; i < k; i++) grow(e, norm(add(tilt(d, rr(0.35, 0.75)), [0, 0.35, 0])), len * rr(0.7, 0.85), r * 0.72, depth - 1);
+  };
+  const stems = 2 + Math.floor(rnd() * 3);
+  for (let s = 0; s < stems; s++) grow(add(base, [rr(-0.2, 0.2), -0.1, rr(-0.2, 0.2)]), tilt([0, 1, 0], rr(0, 0.5)), 0.55 * size, 0.09 * size, 4);
+}
+function brainCoral(g, base, r) {
+  const h = rr(80, 130), c1 = hsl(h, 0.65, 0.55), c2 = hsl(h + rr(-40, 20), 0.5, 0.95), off = rnd() * 50;
+  g.sphere([base[0], base[1] - r * 0.25, base[2]], r, r * 0.72, r, 22, 36, n => {
+    const v = noise3(n[0] * 3 + off, n[1] * 3, n[2] * 3) * 14;
+    const ridge = 1 - Math.abs(Math.sin(v));
+    return { r: 1 + 0.07 * ridge, c: mix3(c1, c2, ridge * ridge) };
+  });
+}
+function fanCoral(g, base, size) {
+  const hc = pick(PAL.fan), col = hsl(hc[0], hc[1], hc[2] * 0.8), an = rnd() * 3.14;
+  const side = [Math.cos(an), 0, Math.sin(an)];
+  const grow = (p, a, len, r, depth) => {
+    const d = norm(add(mul([0, 1, 0], Math.cos(a)), mul(side, Math.sin(a))));
+    const e = add(p, mul(d, len)), w0 = Math.max(0, p[1] - base[1]) / (2.2 * size), w1 = Math.max(0, e[1] - base[1]) / (2.2 * size);
+    g.tube(p, e, r, r * 0.8, col, col, w0 * 0.6, w1 * 0.6, 4);
+    if (depth === 0) return;
+    grow(e, a + rr(0.15, 0.45), len * 0.84, r * 0.78, depth - 1);
+    grow(e, a - rr(0.15, 0.45), len * 0.84, r * 0.78, depth - 1);
+  };
+  grow(base, rr(-0.15, 0.15), 0.42 * size, 0.045 * size, SMALL ? 5 : 6);
+}
+function spongeCluster(g, base) {
+  const hc = pick(PAL.sponge), n = 2 + Math.floor(rnd() * 4);
+  for (let k = 0; k < n; k++) {
+    const r = rr(0.12, 0.22), H = rr(0.5, 1.5), dir = tilt([0, 1, 0], rr(0, 0.3));
+    const b = add(base, [rr(-0.35, 0.35), -0.1, rr(-0.35, 0.35)]);
+    const col = hsl(hc[0] + rr(-12, 12), hc[1], hc[2]), dark = mul(col, 0.5);
+    let prev = b;
+    for (let s = 1; s <= 5; s++) {
+      const t = s / 5, p = add(b, mul(dir, H * t)), r0 = r * (1 + 0.35 * ((s - 1) / 5) ** 2), r1 = r * (1 + 0.35 * t * t);
+      g.tube(prev, p, r0, r1, mix3(dark, col, (s - 1) / 5), mix3(dark, col, t), 0, 0, 12);
+      prev = p;
+    }
+  }
+}
+function tableCoral(g, base, R) {
+  const col = hsl(rr(70, 200), 0.6, 0.75), rim = hsl(rr(280, 330), 0.5, 1.0), top = base[1] + rr(0.7, 1.2);
+  g.tube(add(base, [0, -0.2, 0]), [base[0], top, base[2]], 0.12, 0.09, mul(col, 0.6), col, 0, 0, 7);
+  const rings = 8, segs = 40, b0 = g.p.length / 3, off = rnd() * 9;
+  for (let i = 0; i <= rings; i++) for (let j = 0; j < segs; j++) {
+    const a = j / segs * 6.2832, ru = i / rings, rad = R * ru * (0.85 + 0.25 * noise3(Math.cos(a) * 1.7 + off, Math.sin(a) * 1.7, 0));
+    g.v([base[0] + Math.cos(a) * rad, top + 0.25 * ru * ru + 0.04 * Math.sin(a * 5), base[2] + Math.sin(a) * rad], mix3(col, rim, ru * ru), 0);
+  }
+  for (let i = 0; i < rings; i++) for (let j = 0; j < segs; j++) {
+    const a = b0 + i * segs + j, b = b0 + i * segs + (j + 1) % segs;
+    g.i.push(a, a + segs, b, b, a + segs, b + segs);
+  }
+}
+function anemone(g, base) {
+  const h = rr(0, 1) < 0.5 ? rr(90, 140) : rr(20, 45), body = hsl(h, 0.7, 0.95), tipC = hsl(rr(300, 345), 0.9, 1.0);
+  const top = add(base, [0, 0.28, 0]);
+  g.tube(add(base, [0, -0.1, 0]), top, 0.22, 0.19, mul(body, 0.6), body, 0, 0, 10);
+  const n = SMALL ? 30 : 55;
+  for (let k = 0; k < n; k++) {
+    const a = rnd() * 6.283, rad = Math.sqrt(rnd()) * 0.2, out = [Math.cos(a), 0, Math.sin(a)];
+    let p = add(top, mul(out, rad)), d = norm(add(mul(out, rad * 2.5 + 0.2), [0, 1, 0]));
+    const L = rr(0.12, 0.17);
+    for (let s = 0; s < 4; s++) {
+      const e = add(p, mul(d, L)), t0 = s / 4, t1 = (s + 1) / 4;
+      g.tube(p, e, 0.03 * (1 - t0 * 0.6), 0.03 * (1 - t1 * 0.6), mix3(body, tipC, t0 * t0), mix3(body, tipC, t1 * t1), t0 * 1.3, t1 * 1.3, 4, s === 3);
+      p = e; d = norm(add(d, add(mul(out, 0.25), [0, -0.12, 0])));
+    }
+  }
+}
+function grassPatch(g, base) {
+  const n = SMALL ? 12 : 22;
+  for (let k = 0; k < n; k++) {
+    const b = add(base, [rr(-0.8, 0.8), 0, rr(-0.8, 0.8)]); b[1] = floorH(b[0], b[2]) - 0.05;
+    const H = rr(0.6, 1.5), a = rnd() * 6.283, side = [Math.cos(a) * 0.035, 0, Math.sin(a) * 0.035], lean = [rr(-0.2, 0.2), 0, rr(-0.2, 0.2)];
+    const col = hsl(rr(75, 110), 0.7, 0.6), tip = hsl(rr(55, 75), 0.6, 0.85), b0 = g.p.length / 3, S = 6;
+    for (let s = 0; s <= S; s++) {
+      const t = s / S, c = add(add(b, [0, H * t, 0]), mul(lean, t * t * H)), w = 1 - t * 0.7;
+      g.v(add(c, mul(side, w)), mix3(col, tip, t), t * t * 1.5); g.v(sub(c, mul(side, w)), mix3(col, tip, t), t * t * 1.5);
+    }
+    for (let s = 0; s < S; s++) { const a0 = b0 + s * 2; g.i.push(a0, a0 + 1, a0 + 2, a0 + 1, a0 + 3, a0 + 2); }
+  }
+}
+function rock(g, base, r) {
+  const off = rnd() * 40, c1 = hsl(rr(20, 40), 0.35, 0.32), c2 = hsl(rr(340, 370), 0.75, 0.9);
+  g.sphere([base[0], base[1] - r * 0.3, base[2]], r * rr(1, 1.5), r * rr(0.6, 0.9), r * rr(1, 1.4), 18, 28, n => {
+    const v = noise3(n[0] * 2 + off, n[1] * 2, n[2] * 2) * 0.7 + noise3(n[0] * 6 + off, n[1] * 6, n[2] * 6) * 0.3, m = noise3(n[0] * 5 + off, n[1] * 5, n[2] * 5);
+    return { r: 0.75 + 0.5 * v + 0.08 * m, c: mix3(mix3(c1, [0.35, 0.5, 0.2], Math.max(0, n[1]) * 0.6), c2, Math.min(1, Math.max(0, m - 0.5) * 3)) };
+  });
+}
+
+const F = SMALL ? 0.5 : 1;
+for (let k = 0; k < 60 * F; k++) { const b = spot(0.9); rock(reef, b, rr(0.35, 1.0)); }
+for (let k = 0; k < 110 * F; k++) branchCoral(reef, spot(1.4), rr(0.8, 1.4));
+for (let k = 0; k < 60 * F; k++) brainCoral(reef, spot(0.6), rr(0.35, 0.8));
+for (let k = 0; k < 40 * F; k++) fanCoral(reef, spot(2.2), rr(0.9, 1.4));
+for (let k = 0; k < 70 * F; k++) spongeCluster(reef, spot(1.2));
+for (let k = 0; k < 16 * F; k++) tableCoral(reef, spot(2.4), rr(0.8, 1.5));
+const anemoneSpots = [];
+for (let k = 0; k < 36 * F; k++) { const b = spot(0.6); anemoneSpots.push(b); anemone(reef, b); }
+for (let k = 0; k < 50 * F; k++) grassPatch(reef, spot(0.8));
+reef.mesh('reef', reefMat);
+
+// ---------- god rays ----------
+{
+  const parts = [];
+  for (let k = 0; k < 11; k++) {
+    const c = BABYLON.MeshBuilder.CreateCylinder('ray' + k, { height: 26, diameterTop: rr(2.5, 5), diameterBottom: rr(1.2, 2.5), tessellation: 20, cap: BABYLON.Mesh.NO_CAP }, scene);
+    const p = pathAt(rnd() * 6.283), an = rnd() * 6.283, d = rr(3, 14);
+    c.position.set(p[0] + Math.cos(an) * d, 7, p[2] + Math.sin(an) * d);
+    const axis = BABYLON.Vector3.Cross(BABYLON.Vector3.Up(), SUN).normalize();
+    c.rotationQuaternion = BABYLON.Quaternion.RotationAxis(axis, Math.acos(SUN.y));
+    parts.push(c);
+  }
+  const rays = BABYLON.Mesh.MergeMeshes(parts, true);
+  rays.material = rayMat; rays.isPickable = false;
+}
+
+// ---------- fish geometry ----------
+function fishGeo() {
+  const g = new Geo(), S = 12, R = 10, b0 = 0;
+  for (let i = 0; i <= S; i++) {
+    const z = 0.5 - i / S, t = 1 - (2 * z) ** 2;
+    const hgt = 0.2 * Math.sqrt(Math.max(t, 0)) * (z > 0 ? 1 : 0.85 + 0.15 * (1 + 2 * z)) + 0.012, wid = 0.06 * Math.sqrt(Math.max(t, 0)) + 0.006;
+    for (let j = 0; j < R; j++) { const a = j / R * 6.2832; g.v([Math.cos(a) * wid, Math.sin(a) * hgt, z], [1, 1, 1], 0); }
+  }
+  for (let i = 0; i < S; i++) for (let j = 0; j < R; j++) {
+    const a = b0 + i * R + j, b = b0 + i * R + (j + 1) % R; g.i.push(a, a + R, b, b, a + R, b + R);
+  }
+  const t0 = g.v([0, 0, -0.42], [1, 1, 1], 0), t1 = g.v([0, 0.2, -0.72], [1, 1, 1], 0), t2 = g.v([0, -0.2, -0.72], [1, 1, 1], 0), t3 = g.v([0, 0, -0.62], [1, 1, 1], 0);
+  g.i.push(t0, t1, t3, t0, t3, t2);
+  const d0 = g.v([0, 0.17, 0.15], [1, 1, 1], 0), d1 = g.v([0, 0.3, -0.12], [1, 1, 1], 0), d2 = g.v([0, 0.14, -0.3], [1, 1, 1], 0);
+  g.i.push(d0, d1, d2);
+  const v0 = g.v([0, -0.14, 0.0], [1, 1, 1], 0), v1 = g.v([0, -0.25, -0.2], [1, 1, 1], 0), v2 = g.v([0, -0.12, -0.3], [1, 1, 1], 0);
+  g.i.push(v0, v1, v2);
+  return g;
+}
+function mantaGeo() {
+  const g = new Geo(), NX = 24, NZ = 8;
+  for (let i = 0; i <= NX; i++) for (let j = 0; j <= NZ; j++) {
+    const x = i / NX * 2 - 1, ax = Math.abs(x), zf = 0.55 * (1 - ax ** 1.6) + 0.02 - 0.25 * ax, zb = -0.35 * (1 - ax) - 0.25 * ax * (1 - ax);
+    const z = zb + (zf - zb) * (j / NZ), thick = 0.09 * (1 - ax) ** 2 * Math.sin(Math.PI * j / NZ);
+    g.v([x, thick, z], [1, 1, 1], 0);
+  }
+  for (let i = 0; i < NX; i++) for (let j = 0; j < NZ; j++) {
+    const a = i * (NZ + 1) + j, b = a + NZ + 1; g.i.push(a, b, a + 1, a + 1, b, b + 1);
+  }
+  const t0 = g.v([-0.015, 0, -0.3], [1, 1, 1], 0), t1 = g.v([0.015, 0, -0.3], [1, 1, 1], 0), t2 = g.v([0, 0, -1.3], [1, 1, 1], 0);
+  g.i.push(t0, t1, t2);
+  const h0 = g.v([-0.12, 0.02, 0.5], [1, 1, 1], 0), h1 = g.v([-0.16, -0.02, 0.72], [1, 1, 1], 0), h2 = g.v([-0.06, 0.0, 0.52], [1, 1, 1], 0);
+  const h3 = g.v([0.12, 0.02, 0.5], [1, 1, 1], 0), h4 = g.v([0.16, -0.02, 0.72], [1, 1, 1], 0), h5 = g.v([0.06, 0.0, 0.52], [1, 1, 1], 0);
+  g.i.push(h0, h1, h2, h3, h4, h5);
+  return g;
+}
+
+// ---------- schools ----------
+const SPECIES = [
+  { n: 90, col: [0.04, 0.22, 1.0], scale: 0.32, speed: 1.6 },   // blue tang
+  { n: 36, col: [1.0, 0.35, 0.02], scale: 0.2, speed: 1.3 },    // clown-like
+  { n: 70, col: [1.0, 0.82, 0.02], scale: 0.3, speed: 1.6 },    // yellow tang
+  { n: 160, col: [1.0, 0.25, 0.55], scale: 0.17, speed: 1.9 },  // anthias
+  { n: 200, col: [0.1, 0.65, 0.75], scale: 0.13, speed: 2.1 },  // chromis
+  { n: 7, col: [0.1, 0.65, 0.55], scale: 0.95, speed: 0.75 },   // big parrotfish
+];
+const schools = [];
+let total = 0;
+SPECIES.forEach((sp, si) => {
+  const n = Math.max(3, Math.round(sp.n * F));
+  schools.push({ sp, si, start: total, n, goal: [0, 3, 0], off: si * 0.9 + 0.4, lat: rr(-4, 4) });
+  total += n;
+});
+const P = new Float32Array(total * 3), Vv = new Float32Array(total * 3), H = new Float32Array(total * 3), SC = new Float32Array(total);
+const fishMats = new Float32Array(total * 16), fishCols = new Float32Array(total * 4);
+const fishMesh = fishGeo().mesh('fish', fishMat);
+fishMesh.unfreezeWorldMatrix();
+fishMesh.alwaysSelectAsActiveMesh = true;
+
+let pathA = 0.0;
+function goalFor(s, a, t) {
+  const p = pathAt(a + 0.22 + s.off * 0.06), q = pathAt(a + 0.23 + s.off * 0.06);
+  const tx = q[0] - p[0], tz = q[2] - p[2], l = Math.hypot(tx, tz) || 1;
+  const lat = s.lat + 3.5 * Math.sin(t * 0.07 + s.off * 2.1);
+  return [p[0] - tz / l * lat, 2.2 + s.si * 0.25 + 0.8 * Math.sin(t * 0.13 + s.off), p[2] + tx / l * lat];
+}
+schools.forEach(s => {
+  s.goal = goalFor(s, pathA, 0);
+  for (let k = 0; k < s.n; k++) {
+    const i = s.start + k;
+    P[i * 3] = s.goal[0] + rr(-2, 2); P[i * 3 + 1] = s.goal[1] + rr(-0.8, 0.8); P[i * 3 + 2] = s.goal[2] + rr(-2, 2);
+    const a = rnd() * 6.28; Vv[i * 3] = Math.cos(a); Vv[i * 3 + 2] = Math.sin(a);
+    H[i * 3] = Vv[i * 3]; H[i * 3 + 2] = Vv[i * 3 + 2];
+    SC[i] = s.sp.scale * rr(0.85, 1.15);
+    const c = s.sp.col, j = rr(0.85, 1.1);
+    fishCols[i * 4] = c[0] * j; fishCols[i * 4 + 1] = c[1] * j; fishCols[i * 4 + 2] = c[2] * j; fishCols[i * 4 + 3] = s.si + rnd() * 0.95;
+  }
+});
+fishMesh.thinInstanceSetBuffer('matrix', fishMats, 16, false);
+fishMesh.thinInstanceSetBuffer('fcol', fishCols, 4, true);
+
+// mantas
+const mantaMesh = mantaGeo().mesh('manta', mantaMat);
+mantaMesh.unfreezeWorldMatrix(); mantaMesh.alwaysSelectAsActiveMesh = true;
+const MANTAS = 2, mantaMats = new Float32Array(MANTAS * 16), mantaCols = new Float32Array(MANTAS * 4);
+for (let k = 0; k < MANTAS; k++) mantaCols[k * 4 + 3] = k * 0.37;
+mantaMesh.thinInstanceSetBuffer('matrix', mantaMats, 16, false);
+mantaMesh.thinInstanceSetBuffer('fcol', mantaCols, 4, true);
+
+function writeMat(arr, o, px, py, pz, fx, fy, fz, s, roll) {
+  let rx = fz, rz = -fx; const rl = Math.hypot(rx, rz) || 1; rx /= rl; rz /= rl;           // right = up x f
+  let ux = -rz * fy, uy = rz * fx - rx * fz, uz = rx * fy;                                // up = f x right
+  if (roll) { const c = Math.cos(roll), sn = Math.sin(roll);
+    const nrx = rx * c + ux * sn, nry = uy * sn, nrz = rz * c + uz * sn;
+    ux = ux * c - rx * sn; uy = uy * c; uz = uz * c - rz * sn; rx = nrx; rz = nrz;
+    arr[o + 1] = nry * s; } else arr[o + 1] = 0;
+  arr[o] = rx * s; arr[o + 2] = rz * s; arr[o + 3] = 0;
+  arr[o + 4] = ux * s; arr[o + 5] = uy * s; arr[o + 6] = uz * s; arr[o + 7] = 0;
+  arr[o + 8] = fx * s; arr[o + 9] = fy * s; arr[o + 10] = fz * s; arr[o + 11] = 0;
+  arr[o + 12] = px; arr[o + 13] = py; arr[o + 14] = pz; arr[o + 15] = 1;
+}
+
+// ---------- bubbles ----------
+const NB = SMALL ? 300 : 600;
+const bubbleMesh = BABYLON.MeshBuilder.CreateSphere('bub', { diameter: 1, segments: 6 }, scene);
+bubbleMesh.material = bubbleMat; bubbleMesh.isPickable = false; bubbleMesh.alwaysSelectAsActiveMesh = true;
+const bubMats = new Float32Array(NB * 16), bP = new Float32Array(NB * 3), bS = new Float32Array(NB), bAlive = new Uint8Array(NB), bPh = new Float32Array(NB);
+bubbleMesh.thinInstanceSetBuffer('matrix', bubMats, 16, false);
+let bNext = 0;
+function spawnBubble(x, y, z, s) {
+  const i = bNext; bNext = (bNext + 1) % NB;
+  bP[i * 3] = x; bP[i * 3 + 1] = y; bP[i * 3 + 2] = z; bS[i] = s; bAlive[i] = 1; bPh[i] = rnd() * 6.28;
+}
+const vents = []; for (let k = 0; k < 7; k++) { const b = spot(1.4); vents.push({ p: b, t: rnd() }); }
+
+// ---------- marine snow ----------
+{
+  const N = SMALL ? 1500 : 3500, pos = [], idx = [];
+  for (let k = 0; k < N; k++) { pos.push(rr(0, 28), rr(0, 16), rr(0, 28)); idx.push(k); }
+  const m = new BABYLON.Mesh('snow', scene), vd = new BABYLON.VertexData();
+  vd.positions = pos; vd.indices = idx; vd.applyToMesh(m);
+  m.material = snowMat; m.alwaysSelectAsActiveMesh = true; m.isPickable = false;
+}
+
+// ---------- post ----------
+const pipe = new BABYLON.DefaultRenderingPipeline('pp', true, scene, [camera]);
+pipe.samples = 4;
+pipe.imageProcessingEnabled = true;
+pipe.imageProcessing.toneMappingEnabled = true;
+pipe.imageProcessing.toneMappingType = BABYLON.ImageProcessingConfiguration.TONEMAPPING_ACES;
+pipe.imageProcessing.exposure = 1.25;
+pipe.imageProcessing.contrast = 1.15;
+pipe.imageProcessing.colorCurvesEnabled = true;
+{ const cc = new BABYLON.ColorCurves(); cc.globalSaturation = 45; pipe.imageProcessing.colorCurves = cc; }
+pipe.imageProcessing.vignetteEnabled = true;
+pipe.imageProcessing.vignetteWeight = 2.2;
+pipe.imageProcessing.vignetteColor = new BABYLON.Color4(0, 0.02, 0.05, 0);
+pipe.bloomEnabled = true; pipe.bloomThreshold = 0.75; pipe.bloomWeight = 0.35; pipe.bloomKernel = 64; pipe.bloomScale = 0.5;
+if (!SMALL) {
+  pipe.depthOfFieldEnabled = true;
+  pipe.depthOfFieldBlurLevel = BABYLON.DepthOfFieldEffectBlurLevel.Low;
+  pipe.depthOfField.focalLength = 40; pipe.depthOfField.fStop = 2.4; pipe.depthOfField.focusDistance = 7000;
+}
+pipe.chromaticAberrationEnabled = true; pipe.chromaticAberration.aberrationAmount = 4;
+pipe.grainEnabled = true; pipe.grain.intensity = 6; pipe.grain.animated = true;
+
+// ---------- input ----------
+let yawU = 0, pitchU = 0, drag = null, lastPointer = -10, ptr = { x: 0, y: 0 }, startle = 0;
+const ray = { o: [0, 0, 0], d: [0, 0, 1] };
+canvas.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, moved: 0 }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  ptr.x = e.clientX; ptr.y = e.clientY; lastPointer = performance.now() / 1000;
+  if (drag) {
+    yawU += (e.clientX - drag.x) * 0.0035; pitchU += (e.clientY - drag.y) * 0.0035;
+    pitchU = Math.max(-0.9, Math.min(1.1, pitchU));
+    drag.moved = Math.max(drag.moved, Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy));
+    drag.x = e.clientX; drag.y = e.clientY;
+  }
+});
+canvas.addEventListener('pointerup', e => {
+  if (drag && drag.moved < 5) { ptr.x = e.clientX; ptr.y = e.clientY; updateRay(); burst(); }
+  drag = null;
+});
+function updateRay() {
+  const r = scene.createPickingRay(ptr.x, ptr.y, BABYLON.Matrix.Identity(), camera);
+  ray.o = [r.origin.x, r.origin.y, r.origin.z]; ray.d = [r.direction.x, r.direction.y, r.direction.z];
+}
+function burst() {
+  let t = 1.5, p;
+  for (; t < 30; t += 0.4) { p = add(ray.o, mul(ray.d, t)); if (p[1] < floorH(p[0], p[2]) + 0.3) break; }
+  if (t >= 30) p = add(ray.o, mul(ray.d, 8));
+  for (let k = 0; k < 90; k++) spawnBubble(p[0] + rr(-0.3, 0.3), p[1] + rr(0, 0.6), p[2] + rr(-0.3, 0.3), rr(0.03, 0.14));
+  startle = 1.6;
+  for (let i = 0; i < total; i++) {
+    const dx = P[i * 3] - p[0], dy = P[i * 3 + 1] - p[1], dz = P[i * 3 + 2] - p[2], d = Math.hypot(dx, dy, dz) + 0.1;
+    if (d < 9) { const k = 6 * (1 - d / 9) / d; Vv[i * 3] += dx * k; Vv[i * 3 + 1] += dy * k * 0.5; Vv[i * 3 + 2] += dz * k; }
+  }
+}
+
+// ---------- simulation ----------
+let T = 0;
+function simFish(dt) {
+  const pointerOn = performance.now() / 1000 - lastPointer < 2.5;
+  if (pointerOn) updateRay();
+  const boost = 1 + startle * 0.9;
+  for (const s of schools) {
+    s.goal = goalFor(s, pathA, T);
+    const { start, n } = s, sp = s.sp, big = s.si === 5;
+    const nr = big ? 6 : 0.9 + sp.scale * 2, nr2 = nr * nr, sep = sp.scale * (big ? 4 : 2.2), sep2 = sep * sep;
+    const maxV = sp.speed * boost, minV = sp.speed * 0.35;
+    for (let a = 0; a < n; a++) {
+      const i = (start + a) * 3;
+      const px = P[i], py = P[i + 1], pz = P[i + 2];
+      let cx = 0, cy = 0, cz = 0, ax = 0, ay = 0, az = 0, sx = 0, sy = 0, sz = 0, cnt = 0;
+      for (let b = 0; b < n; b++) {
+        if (b === a) continue;
+        const j = (start + b) * 3, dx = P[j] - px, dy = P[j + 1] - py, dz = P[j + 2] - pz, d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < nr2) {
+          cnt++; cx += dx; cy += dy; cz += dz; ax += Vv[j]; ay += Vv[j + 1]; az += Vv[j + 2];
+          if (d2 < sep2) { const k = 1 / (d2 + 1e-4); sx -= dx * k; sy -= dy * k; sz -= dz * k; }
+        }
+      }
+      let fx = 0, fy = 0, fz = 0;
+      if (cnt) { fx += cx / cnt * 0.9 + (ax / cnt - Vv[i]) * 1.4; fy += cy / cnt * 0.9 + (ay / cnt - Vv[i + 1]) * 1.4; fz += cz / cnt * 0.9 + (az / cnt - Vv[i + 2]) * 1.4; }
+      const sepK = sp.scale * sp.scale * 1.2;
+      fx += sx * sepK; fy += sy * sepK; fz += sz * sepK;
+      const gx = s.goal[0] - px, gy = s.goal[1] - py, gz = s.goal[2] - pz, gd = Math.hypot(gx, gy, gz) + 0.01;
+      const gk = (big ? 0.25 : 0.5) * Math.min(gd, 6) / gd;
+      fx += gx * gk; fy += gy * gk; fz += gz * gk;
+      const fh = floorH(px, pz) + 0.7 + sp.scale * 2;
+      if (py < fh) fy += (fh - py) * 6;
+      if (py > 10) fy -= (py - 10) * 3;
+      if (pointerOn) {
+        const ox = px - ray.o[0], oy = py - ray.o[1], oz = pz - ray.o[2];
+        const tp = Math.max(0, ox * ray.d[0] + oy * ray.d[1] + oz * ray.d[2]);
+        const qx = ox - ray.d[0] * tp, qy = oy - ray.d[1] * tp, qz = oz - ray.d[2] * tp, qd = Math.hypot(qx, qy, qz) + 1e-3;
+        const R = 1.2 + tp * 0.12;
+        if (qd < R) { const k = (R - qd) / qd * 14; fx += qx * k; fy += qy * k; fz += qz * k; }
+      }
+      let vx = Vv[i] + fx * dt, vy = Vv[i + 1] + fy * dt, vz = Vv[i + 2] + fz * dt;
+      vy *= 0.97;
+      const v = Math.hypot(vx, vy, vz) + 1e-5;
+      const cl = v > maxV ? maxV / v : v < minV ? minV / v : 1;
+      vx *= cl; vy *= cl; vz *= cl;
+      Vv[i] = vx; Vv[i + 1] = vy; Vv[i + 2] = vz;
+      P[i] = px + vx * dt; P[i + 1] = py + vy * dt; P[i + 2] = pz + vz * dt;
+      const hk = Math.min(1, dt * (big ? 2 : 7));
+      H[i] += (vx - H[i]) * hk; H[i + 1] += (vy * 0.6 - H[i + 1]) * hk; H[i + 2] += (vz - H[i + 2]) * hk;
+      const hl = Math.hypot(H[i], H[i + 1], H[i + 2]) || 1;
+      writeMat(fishMats, (start + a) * 16, P[i], P[i + 1], P[i + 2], H[i] / hl, H[i + 1] / hl, H[i + 2] / hl, SC[start + a], 0);
+    }
+  }
+  fishMesh.thinInstanceBufferUpdated('matrix');
+  // mantas glide on wide loops ahead of the diver
+  for (let k = 0; k < MANTAS; k++) {
+    const a = T * 0.045 + k * 3.1, c = pathAt(pathA + 0.3 + k * 0.25);
+    const R = 9 + k * 3;
+    const x = c[0] + Math.cos(a) * R, z = c[2] + Math.sin(a) * R * 0.7, y = 6.2 + k * 1.3 + 0.6 * Math.sin(T * 0.2 + k);
+    const fx = -Math.sin(a), fz = Math.cos(a) * 0.7, l = Math.hypot(fx, fz);
+    writeMat(mantaMats, k * 16, x, y, z, fx / l, 0, fz / l, 2.2 + k * 0.4, 0.15 * Math.sin(T * 0.3 + k));
+  }
+  mantaMesh.thinInstanceBufferUpdated('matrix');
+}
+function simBubbles(dt) {
+  for (const v of vents) { v.t -= dt; if (v.t < 0) { v.t = rr(0.05, 0.25); spawnBubble(v.p[0] + rr(-0.05, 0.05), v.p[1] + 0.1, v.p[2] + rr(-0.05, 0.05), rr(0.025, 0.08)); } }
+  for (let i = 0; i < NB; i++) {
+    const o = i * 16;
+    if (!bAlive[i]) { bubMats[o] = bubMats[o + 5] = bubMats[o + 10] = 0; bubMats[o + 15] = 1; continue; }
+    const s = bS[i];
+    bP[i * 3 + 1] += (0.7 + s * 8) * dt;
+    bPh[i] += dt * (4 + s * 10);
+    bP[i * 3] += Math.sin(bPh[i]) * 0.25 * dt; bP[i * 3 + 2] += Math.cos(bPh[i] * 1.3) * 0.25 * dt;
+    if (bP[i * 3 + 1] > SURF - 0.2) bAlive[i] = 0;
+    const sq = s * (1 + 0.12 * Math.sin(bPh[i] * 2));
+    bubMats[o] = sq * 1.1; bubMats[o + 1] = bubMats[o + 2] = bubMats[o + 3] = 0;
+    bubMats[o + 4] = 0; bubMats[o + 5] = s * 0.85; bubMats[o + 6] = bubMats[o + 7] = 0;
+    bubMats[o + 8] = bubMats[o + 9] = 0; bubMats[o + 10] = sq * 1.1; bubMats[o + 11] = 0;
+    bubMats[o + 12] = bP[i * 3]; bubMats[o + 13] = bP[i * 3 + 1]; bubMats[o + 14] = bP[i * 3 + 2]; bubMats[o + 15] = 1;
+  }
+  bubbleMesh.thinInstanceBufferUpdated('matrix');
+}
+
+// warm up the schools so they look settled from the first frame
+for (let k = 0; k < 90; k++) { T += 1 / 30; simFish(1 / 30); }
+for (let k = 0; k < 120; k++) simBubbles(1 / 30);
+
+const camV = new BABYLON.Vector3();
+scene.onBeforeRenderObservable.add(() => {
+  const dt = Math.min(engine.getDeltaTime() / 1000, 0.05);
+  T += dt; startle = Math.max(0, startle - dt);
+  pathA += dt * (Math.PI * 2 / 160);
+  const p = pathAt(pathA), q = pathAt(pathA + 0.02);
+  camera.position.set(p[0], p[1], p[2]);
+  if (!drag) { yawU *= 1 - dt * 0.08; pitchU *= 1 - dt * 0.12; }
+  const yaw = Math.atan2(q[0] - p[0], q[2] - p[2]) - 0.45 + 0.3 * Math.sin(T * 0.11) + yawU;
+  const pitch = 0.1 + 0.18 * Math.sin(T * 0.09) + pitchU;
+  camera.rotation.set(pitch, yaw, 0.02 * Math.sin(T * 0.3));
+  simFish(dt); simBubbles(dt);
+  camV.copyFrom(camera.position);
+  for (const m of mats) { m.setFloat('time', T); m.setVector3('camPos', camV); }
+  snowMat.setFloat('pscale', engine.getRenderHeight() / 720);
+});
+
+engine.runRenderLoop(() => scene.render());
+addEventListener('resize', () => engine.resize());
+</script>
+</body>
+</html>

@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stardust Vortex — Three Wonders</title>
+<meta name="demo:title" content="Stardust Vortex">
+<meta name="demo:description" content="A quarter-million GPU-simulated particles swirling through curl-noise currents.">
+<meta name="demo:tags" content="GPGPU, Curl noise">
+<meta name="demo:engine" content="ogl">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-13">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  .ui { position: fixed; pointer-events: none; color: rgba(255,255,255,.9); font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 200; }
+  .back { top: 22px; left: 26px; font-size: 12px; letter-spacing: .28em; text-transform: uppercase; pointer-events: auto; text-decoration: none; opacity: .6; color: #fff; transition: opacity .3s; }
+  .back:hover { opacity: 1; }
+  .title { left: 28px; bottom: 30px; }
+  .title h1 { margin: 0; font-weight: 100; font-size: clamp(30px, 6vw, 64px); letter-spacing: .22em; text-transform: uppercase; line-height: 1; }
+  .title p { margin: 12px 0 0 3px; font-size: 12px; letter-spacing: .2em; opacity: .55; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Stardust Vortex</h1><p>Move to stir · hold to pull · release to burst · click to change shape</p></div>
+<script type="module">
+import { Renderer, Camera, Transform, Geometry, Program, Mesh, Triangle, GPGPU, Post, Orbit, Vec3 } from 'https://cdn.jsdelivr.net/npm/ogl@1.0.11/src/index.js';
+
+const small = innerWidth < 700;
+const N = small ? 256 : 512;
+const dpr = Math.min(devicePixelRatio || 1, small ? 1.5 : 1.5);
+const renderer = new Renderer({ dpr, alpha: false, antialias: false, powerPreference: 'high-performance' });
+const gl = renderer.gl;
+gl.getExtension('EXT_color_buffer_float');
+gl.getExtension('OES_texture_float_linear');
+document.body.appendChild(gl.canvas);
+gl.clearColor(0, 0, 0, 1);
+
+const camera = new Camera(gl, { fov: 45, near: 0.1, far: 60 });
+camera.position.set(0, 1.4, 6.6);
+const orbit = new Orbit(camera, { element: gl.canvas, enablePan: false, minDistance: 3.5, maxDistance: 14, autoRotate: true, autoRotateSpeed: 0.7, ease: 0.12, inertia: 0.9, rotateSpeed: 0.12 });
+
+// ---------- shared GLSL ----------
+const HASH = /* glsl */`
+vec3 hash33(vec3 p){
+  p = fract(p * vec3(.1031, .1030, .0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}`;
+const NOISE = HASH + /* glsl */`
+vec3 n3(vec3 p){
+  vec3 i = floor(p), f = fract(p);
+  f = f*f*(3.-2.*f);
+  vec3 a = mix(mix(hash33(i), hash33(i+vec3(1,0,0)), f.x), mix(hash33(i+vec3(0,1,0)), hash33(i+vec3(1,1,0)), f.x), f.y);
+  vec3 b = mix(mix(hash33(i+vec3(0,0,1)), hash33(i+vec3(1,0,1)), f.x), mix(hash33(i+vec3(0,1,1)), hash33(i+vec3(1,1,1)), f.x), f.y);
+  return mix(a, b, f.z) - .5;
+}
+vec3 curl1(vec3 p){
+  const float e = .1;
+  vec3 dx = vec3(e,0,0), dy = vec3(0,e,0), dz = vec3(0,0,e);
+  vec3 px0 = n3(p-dx), px1 = n3(p+dx), py0 = n3(p-dy), py1 = n3(p+dy), pz0 = n3(p-dz), pz1 = n3(p+dz);
+  return vec3(py1.z-py0.z - (pz1.y-pz0.y), pz1.x-pz0.x - (px1.z-px0.z), px1.y-px0.y - (py1.x-py0.x)) / (2.*e);
+}
+vec3 curl(vec3 p){ return curl1(p) + .5*curl1(p*2.07 + 7.3); }
+`;
+
+// ---------- simulation ----------
+const posData = new Float32Array(N * N * 4), velData = new Float32Array(N * N * 4);
+for (let i = 0; i < N * N; i++) {
+  let x, y, z; do { x = Math.random() * 2 - 1; y = Math.random() * 2 - 1; z = Math.random() * 2 - 1; } while (x*x + y*y + z*z > 1);
+  const life = 5 + Math.random() * 7;
+  posData.set([x * 3, y * 3, z * 3, Math.random() * life], i * 4);
+  velData.set([0, 0, 0, life], i * 4);
+}
+const pos = new GPGPU(gl, { data: posData, type: gl.FLOAT });
+const vel = new GPGPU(gl, { data: velData, type: gl.FLOAT });
+
+const simVert = /* glsl */`attribute vec2 uv; attribute vec2 position; varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position,0.,1.); }`;
+
+const U = {
+  uTime: { value: 0 }, uDt: { value: 0.016 },
+  uShapeA: { value: 0 }, uShapeB: { value: 2 }, uMix: { value: 1 }, uCond: { value: 0 },
+  uPtr: { value: new Vec3() }, uAxis: { value: new Vec3(0, 0, 1) },
+  uMove: { value: 0 }, uHold: { value: 0 }, uBurst: { value: 0 },
+};
+
+const posPass = pos.addPass({
+  vertex: simVert,
+  textureUniform: 'tPos',
+  uniforms: { tVel: vel.uniform, uTime: U.uTime, uDt: U.uDt },
+  fragment: /* glsl */`precision highp float;
+  uniform sampler2D tPos, tVel; uniform float uTime, uDt; varying vec2 vUv;
+  ${HASH}
+  void main(){
+    vec4 p = texture2D(tPos, vUv), v = texture2D(tVel, vUv);
+    float age = p.w + uDt;
+    if (age > v.w) {
+      vec3 h = hash33(vec3(vUv*517., uTime*1.37)) * 2. - 1.;
+      p.xyz = normalize(h + 1e-4) * (3.4 + 1.6*fract(h.x*91.7));
+      age = 0.;
+    } else p.xyz += v.xyz * uDt;
+    gl_FragColor = vec4(p.xyz, age);
+  }`,
+});
+
+const velPass = vel.addPass({
+  vertex: simVert,
+  textureUniform: 'tVel',
+  uniforms: { tPos: pos.uniform, ...U },
+  fragment: /* glsl */`precision highp float;
+  uniform sampler2D tPos, tVel; uniform float uTime, uDt, uMix, uCond, uMove, uHold, uBurst;
+  uniform float uShapeA, uShapeB; uniform vec3 uPtr, uAxis; varying vec2 vUv;
+  ${NOISE}
+  mat2 rot(float a){ float c=cos(a), s=sin(a); return mat2(c,-s,s,c); }
+  vec3 shape(float id, vec3 s){
+    const float TAU = 6.2831853;
+    vec3 q;
+    if (id < .5) { // torus
+      float u = s.x*TAU, v = s.y*TAU, r = .5 + .12*s.z;
+      q = vec3((1.45 + r*cos(v))*cos(u), r*sin(v)*1.0, (1.45 + r*cos(v))*sin(u));
+    } else if (id < 1.5) { // sphere shell
+      float u = s.x*TAU, c = s.y*2.-1., r = 1.9 + .06*s.z;
+      q = r * vec3(sqrt(1.-c*c)*cos(u), c, sqrt(1.-c*c)*sin(u));
+    } else if (id < 2.5) { // figure-eight knot
+      float t = s.x*TAU, v = s.y*TAU, rr = .22*sqrt(s.z);
+      vec3 k = vec3((2.+cos(2.*t))*cos(3.*t), sin(4.*t)*1.3, (2.+cos(2.*t))*sin(3.*t)) * .6;
+      q = k + rr*vec3(cos(v), sin(v), cos(v*2.));
+    } else { // spiral disc
+      float r = 2.5*pow(s.x, .7), arm = floor(s.y*3.)/3.;
+      float a = r*1.7 + arm*TAU + (s.z-.5)*.5*(1.2-r*.3);
+      q = vec3(r*cos(a), (s.z-.5)*.18*(1.+ (1.-r/2.5)*2.), r*sin(a));
+    }
+    return q;
+  }
+  void main(){
+    vec4 p = texture2D(tPos, vUv), v = texture2D(tVel, vUv);
+    vec3 h = hash33(vec3(vUv*311., 1.7));
+    if (p.w == 0.) { v = vec4(0., 0., 0., 5. + 7.*hash33(vec3(vUv*733., uTime)).x); }
+    vec3 pp = p.xyz;
+    // flow field
+    vec3 acc = curl(pp*.4 + vec3(0., uTime*.07, uTime*.05)) * mix(7., 3., uCond);
+    // morphing attractor, slowly turning
+    vec3 s = h + 0.0;
+    vec3 tgt = mix(shape(uShapeA, s), shape(uShapeB, s), smoothstep(0.,1.,uMix));
+    tgt *= 1.55;
+    tgt.xz = rot(uTime*.22) * tgt.xz;
+    tgt += .09*(n3(tgt*3.+uTime*.4)) ;
+    acc += (tgt - pp) * 16. * uCond;
+    // pointer: gentle vortex repulsion, strong pull, burst
+    vec3 d = uPtr - pp; float r2 = dot(d,d); vec3 nd = d * inversesqrt(r2 + 1e-4);
+    float fall = exp(-r2*.5);
+    acc += (-nd*2.5 + cross(nd, uAxis)*6.) * fall * uMove;
+    acc += d / (r2 + .25) * 22. * uHold * exp(-r2*.04);
+    acc -= nd * uBurst * 70. * exp(-r2*.12);
+    acc -= pp * max(length(pp) - 3.1, 0.) * 4.;
+    vec3 nv = v.xyz * exp(-uDt*mix(1.3, 4.5, uCond)) + acc * uDt;
+    float sp = length(nv); if (sp > 9.) nv *= 9./sp;
+    gl_FragColor = vec4(nv, v.w);
+  }`,
+});
+
+// ---------- render ----------
+const scene = new Transform();
+const geom = new Geometry(gl, {
+  uv: { size: 2, data: pos.coords },
+  position: { size: 3, data: new Float32Array(N * N * 3) },
+});
+geom.setDrawRange(0, N * N);
+geom.drawMode = gl.POINTS;
+
+const POINT_VERT = /* glsl */`
+  attribute vec2 uv; attribute vec3 position;
+  uniform sampler2D tPos, tVel; uniform mat4 modelViewMatrix, projectionMatrix; uniform float uScale, uCond, uTrail, uAlpha;
+  varying vec4 vCol;
+  ${HASH}
+  void main(){
+    vec4 p = texture2D(tPos, uv), v = texture2D(tVel, uv);
+    vec4 mv = modelViewMatrix * vec4(p.xyz - v.xyz * uTrail, 1.);
+    gl_Position = projectionMatrix * mv;
+    float life = v.w, t = clamp(p.w / life, 0., 1.);
+    float sp = length(v.xyz);
+    float k = smoothstep(0., 4.5, sp);
+    vec3 h = hash33(vec3((uv + .5/${N}.)*311., 1.7));
+    float seed = hash33(vec3(uv*977., 3.)).x;
+    // palette stop position: shape parameter + speed + age
+    float x = clamp(h.x*.95 + k*.25 - .05 + .5*step(.8, seed)*(1.-k), 0., 1.);
+    vec3 c0 = vec3(.05,.12,1.), c1 = vec3(.02,.72,1.), c2 = vec3(.55,.18,1.), c3 = vec3(1.,.12,.62), c4 = vec3(1.,.78,.4);
+    vec3 col = mix(c0, c1, smoothstep(.08, .24, x));
+    col = mix(col, c2, smoothstep(.3, .42, x));
+    col = mix(col, c3, smoothstep(.52, .64, x));
+    col = mix(col, c4, smoothstep(.74, .86, x));
+    col = mix(col, vec3(1., .93, .8), smoothstep(.9, 1., k) * .5);
+    float fade = smoothstep(0., .1, t) * (1. - smoothstep(.75, 1., t));
+    float depthFade = clamp(1.25 - (-mv.z - 3.) * .075, .35, 1.);
+    float a = uAlpha * mix(.4, 1., uCond) * fade * depthFade * (.6 + .8*k);
+    vCol = vec4(col * a, 1.);
+    gl_PointSize = clamp(uScale * (4.2 / -mv.z) * (1. + .6*k), 1.5, 16.);
+  }`;
+const POINT_FRAG = /* glsl */`precision highp float; varying vec4 vCol;
+  void main(){ vec2 c = gl_PointCoord - .5; float d = dot(c,c)*4.; if (d > 1.) discard; float f = (1.-d); gl_FragColor = vec4(vCol.rgb * f*f, 1.); }`;
+// main layer + two fainter, offset copies along -velocity = streaming trails
+for (const [trail, alpha, size, order] of [[0, .36, 2.0, 1], [.06, .1, 1.6, 2], [.14, .05, 1.3, 3]]) {
+  const prog = new Program(gl, {
+    transparent: true, depthTest: false, depthWrite: false, vertex: POINT_VERT, fragment: POINT_FRAG,
+    uniforms: { tPos: pos.uniform, tVel: vel.uniform, uScale: { value: size * dpr }, uCond: U.uCond, uTrail: { value: trail }, uAlpha: { value: alpha } },
+  });
+  prog.setBlendFunc(gl.ONE, gl.ONE);
+  const m = new Mesh(gl, { geometry: geom, program: prog, mode: gl.POINTS });
+  m.frustumCulled = false; m.renderOrder = order;
+  m.setParent(scene);
+}
+
+const bgProg = new Program(gl, {
+  depthTest: false, depthWrite: false,
+  vertex: /* glsl */`attribute vec2 uv; attribute vec2 position; varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position, 1., 1.); }`,
+  fragment: /* glsl */`precision highp float; varying vec2 vUv; uniform vec2 uRes; uniform float uTime;
+  ${HASH}
+  void main(){
+    vec2 q = vUv - .5; q.x *= uRes.x/uRes.y;
+    float r = length(q);
+    vec3 col = mix(vec3(.018,.03,.085), vec3(.002,.004,.012), smoothstep(0., 1.1, r));
+    vec3 n = vec3(0.); float am = .5;
+    vec2 np = q*2.2 + vec2(uTime*.01, 0.);
+    for (int i = 0; i < 4; i++) { vec3 a = hash33(vec3(floor(np), float(i))); vec3 b = hash33(vec3(floor(np)+1., float(i)));
+      vec2 f = fract(np); f = f*f*(3.-2.*f);
+      float v = mix(mix(hash33(vec3(floor(np), float(i))).x, hash33(vec3(floor(np)+vec2(1,0), float(i))).x, f.x), mix(hash33(vec3(floor(np)+vec2(0,1), float(i))).x, hash33(vec3(floor(np)+1., float(i))).x, f.x), f.y);
+      n.x += v*am; np = np*2.03 + 3.1; am *= .5; }
+    float neb = smoothstep(.3, .9, n.x);
+    col += neb * mix(vec3(.16,.03,.32), vec3(.02,.2,.34), smoothstep(-.5,.5,q.x+q.y*.5)) * (1.-smoothstep(.2, 1.2, r*.8)*.5) * .55;
+    col += vec3(.07,.01,.08) * smoothstep(1., 0., length(q - vec2(.5,-.3)));
+    vec2 g = vUv * uRes / 3.2;
+    vec2 id = floor(g), f = fract(g) - .5;
+    vec3 h = hash33(vec3(id, 5.));
+    float star = step(.93, h.x) * smoothstep(.28*h.y + .05, 0., length(f - (h.yz-.5)*.5));
+    star *= .35 + .35*sin(uTime*(.5+h.z*2.) + h.y*40.);
+    col += star * mix(vec3(.6,.75,1.), vec3(1.,.85,.7), h.z) * 1.2;
+    gl_FragColor = vec4(col, 1.);
+  }`,
+  uniforms: { uRes: { value: [1, 1] }, uTime: U.uTime },
+});
+const bg = new Mesh(gl, { geometry: new Triangle(gl), program: bgProg });
+bg.frustumCulled = false;
+bg.renderOrder = 0;
+
+bg.setParent(scene);
+
+// ---------- post ----------
+const post = new Post(gl, { dpr });
+const postU = { uRes: { value: [1, 1] }, uTime: U.uTime };
+post.addPass({
+  uniforms: postU,
+  fragment: /* glsl */`precision highp float; uniform sampler2D tMap; uniform vec2 uRes; uniform float uTime; varying vec2 vUv;
+  void main(){
+    vec2 c = vUv - .5; float r2 = dot(c,c);
+    vec2 o = c * r2 * .018;
+    vec3 col = vec3(texture2D(tMap, vUv + o).r, texture2D(tMap, vUv).g, texture2D(tMap, vUv - o).b);
+    vec3 bl = vec3(0.);
+    float asp = uRes.x/uRes.y;
+    for (int i = 0; i < 20; i++) {
+      float fi = float(i) + .5, a = fi * 2.39996, rad = sqrt(fi/20.);
+      vec2 d = vec2(cos(a)/asp, sin(a)) * rad;
+      bl += max(texture2D(tMap, vUv + d*.022).rgb - .1, 0.) + max(texture2D(tMap, vUv + d*.07).rgb - .1, 0.) * .7;
+    }
+    col += bl / 20. * .75;
+    col = 1. - exp(-col * 1.25);
+    col = pow(col, vec3(.92));
+    col *= smoothstep(.95, .25, sqrt(r2) * 1.25) * .85 + .15;
+    gl_FragColor = vec4(col, 1.);
+  }`,
+});
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.perspective({ aspect: innerWidth / innerHeight });
+  post.resize();
+  const w = innerWidth * dpr, h = innerHeight * dpr;
+  bgProg.uniforms.uRes.value = [w, h]; postU.uRes.value = [w, h];
+}
+addEventListener('resize', resize); resize();
+
+// ---------- pointer ----------
+const ptr = { x: 0, y: 0, down: false, sx: 0, sy: 0, st: 0, seen: false, lastMove: -9, moved: 0 };
+const el = gl.canvas;
+el.addEventListener('pointerdown', e => {
+  if (e.button > 0) return;
+  ptr.down = true; ptr.seen = true; ptr.x = ptr.sx = e.clientX; ptr.y = ptr.sy = e.clientY; ptr.st = performance.now(); ptr.moved = 0;
+});
+el.addEventListener('pointermove', e => {
+  ptr.x = e.clientX; ptr.y = e.clientY; ptr.seen = true; ptr.lastMove = performance.now() / 1000;
+  ptr.moved = Math.max(ptr.moved, Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy));
+});
+const up = e => {
+  if (!ptr.down) return; ptr.down = false;
+  if (e.type !== 'pointercancel' && ptr.moved < 5 && performance.now() - ptr.st < 300) nextShape(true);
+  else burst = 1;
+  ptr.lastMove = -9;
+};
+el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+
+// ---------- timeline ----------
+const PERIOD = 18;
+let shape = 2, mixT = 1, boost = 0, burst = 0, move = 0, hold = 0, cyc = 0;
+function nextShape(manual) {
+  U.uShapeA.value = U.uShapeB.value; shape = (shape + 1) % 4; U.uShapeB.value = shape; mixT = 0;
+  if (manual) boost = 1;
+}
+const ss = (a, b, x) => { x = Math.min(Math.max((x - a) / (b - a), 0), 1); return x * x * (3 - 2 * x); };
+
+const tmp = new Vec3(), org = new Vec3(), fwd = new Vec3();
+let last = performance.now() / 1000, T = PERIOD * 0.3;
+requestAnimationFrame(function frame() {
+  requestAnimationFrame(frame);
+  const now = performance.now() / 1000;
+  const dt = Math.min(now - last, 1 / 30); last = now; T += dt;
+  U.uTime.value = T; U.uDt.value = dt;
+
+  const cy = Math.floor(T / PERIOD);
+  if (cy !== cyc) { cyc = cy; nextShape(false); }
+  const ph = (T % PERIOD) / PERIOD;
+  boost = Math.max(0, boost - dt / 5);
+  U.uCond.value = Math.max(ss(0.06, 0.3, ph) * (1 - ss(0.78, 0.95, ph)), boost, T < 1.5 ? ss(0, 1.5, T) * .0 : 0);
+  mixT = Math.min(1, mixT + dt / 2.2); U.uMix.value = mixT;
+
+  hold += ((ptr.down ? 1 : 0) - hold) * Math.min(1, dt * 10);
+  const active = ptr.seen && !ptr.down && now - ptr.lastMove < 2.5 ? 1 : 0;
+  move += (active - move) * Math.min(1, dt * 5);
+  burst = Math.max(0, burst - dt * 2.4);
+  U.uHold.value = hold; U.uMove.value = move; U.uBurst.value = burst * burst;
+
+  orbit.update();
+  camera.updateMatrixWorld();
+  // pointer ray -> plane through the origin facing the camera
+  tmp.set((ptr.x / innerWidth) * 2 - 1, -(ptr.y / innerHeight) * 2 + 1, 0.5);
+  camera.unproject(tmp);
+  org.copy(camera.position);
+  tmp.sub(org).normalize();
+  fwd.copy(camera.position).multiply(-1).normalize();
+  const denom = tmp.dot(fwd);
+  const tt = Math.abs(org.dot(fwd)) / Math.max(denom, 1e-3);
+  U.uPtr.value.set(org.x + tmp.x * tt, org.y + tmp.y * tt, org.z + tmp.z * tt);
+  U.uAxis.value.copy(fwd).multiply(-1);
+
+  pos.render(); vel.render();
+  // order matters: pos pass uses old vel; vel pass uses new pos (pos swapped first)
+  post.render({ scene, camera });
+});
+</script>
+</body>
+</html>
