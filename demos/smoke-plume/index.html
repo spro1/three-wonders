@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coloured Smoke — Three Wonders</title>
+<meta name="demo:title" content="Coloured Smoke">
+<meta name="demo:description" content="A real-time 3D fluid simulation: coloured smoke plumes collide, lit from inside by their own lamps.">
+<meta name="demo:tags" content="Fluid Simulation, Volumetric Raymarching">
+<meta name="demo:engine" content="webgpu">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-22">
+<style>
+html,body{margin:0;height:100%;background:#020207;overflow:hidden}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#fff}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:crosshair}
+.ui{position:fixed;pointer-events:none;text-shadow:0 1px 10px rgba(0,0,0,.85),0 0 3px rgba(0,0,0,.9)}
+#back{left:18px;top:16px;font-size:14px;letter-spacing:.06em;color:#fff;opacity:.85;text-decoration:none;pointer-events:auto}
+#back:hover{opacity:1}
+#ttl{left:24px;bottom:50px;font-weight:200;letter-spacing:.4em;text-transform:uppercase;font-size:clamp(20px,3.2vw,42px);opacity:.92;white-space:nowrap}
+#hint{left:26px;bottom:26px;font-size:12px;letter-spacing:.04em;opacity:.6}
+#ctl{position:fixed;right:20px;bottom:22px;display:flex;gap:10px}
+#ctl button{cursor:pointer;background:rgba(6,6,16,.55);color:#fff;border:1px solid rgba(255,255,255,.28);border-radius:20px;padding:9px 16px;font:500 12px/1 system-ui,sans-serif;letter-spacing:.2em;text-transform:uppercase;opacity:.88;backdrop-filter:blur(4px);transition:border-color .2s,opacity .2s}
+#ctl button:hover{opacity:1;border-color:rgba(255,255,255,.65)}
+#ctl button b{font-weight:500;opacity:.55;margin-right:.5em}
+#ctl i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-left:4px;vertical-align:-1px}
+#msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;text-align:center;padding:30px;font-size:16px;letter-spacing:.04em;opacity:.85}
+@media(max-width:700px){#ttl{bottom:96px;left:18px}#hint{bottom:74px;left:19px;right:16px}#ctl{left:16px;right:16px;bottom:18px}#ctl button{flex:1;padding:11px 6px;letter-spacing:.12em}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="ttl" class="ui">Coloured Smoke</div>
+<div id="hint" class="ui">Drag to pour smoke · click for a burst · move to stir</div>
+<div id="ctl"><button id="pal" aria-label="Change palette"><b>Palette</b><span></span></button><button id="wnd" aria-label="Change wind"><b>Wind</b><span></span></button></div>
+<div id="msg"></div>
+<script>
+(()=>{
+'use strict';
+const NOGPU='This demo needs WebGPU (recent Chrome, Edge or Safari)';
+const $=id=>document.getElementById(id);
+const msg=t=>{const m=$('msg');m.textContent=t;m.style.display='flex'};
+
+const COMMON=/* wgsl */`
+struct Em { pos: vec4f, vel: vec4f, col: vec4f, par: vec4f }
+struct Li { pos: vec4f, col: vec4f }
+struct U {
+  dims: vec4f, par: vec4f, wind: vec4f,
+  eye: vec4f, right: vec4f, up: vec4f, fwd: vec4f, res: vec4f,
+  em: array<Em,7>, li: array<Li,4>,
+}
+@group(0) @binding(0) var<uniform> u: U;
+const KS = 0.3;
+const TOPL = vec3f(0.07, 0.1, 0.17);
+const TOPD = vec3f(0.24, 0.94, 0.24);
+fn h3(p: vec3f) -> f32 {
+  var q = fract(p * vec3f(.1031, .1030, .0973));
+  q += dot(q, q.yxz + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+fn vn(p: vec3f) -> f32 {
+  let i = floor(p); let f = fract(p); let w = f * f * (3. - 2. * f);
+  return mix(mix(mix(h3(i), h3(i + vec3f(1, 0, 0)), w.x), mix(h3(i + vec3f(0, 1, 0)), h3(i + vec3f(1, 1, 0)), w.x), w.y),
+             mix(mix(h3(i + vec3f(0, 0, 1)), h3(i + vec3f(1, 0, 1)), w.x), mix(h3(i + vec3f(0, 1, 1)), h3(i + vec3f(1, 1, 1)), w.x), w.y), w.z);
+}
+fn max3(v: vec3f) -> f32 { return max(v.x, max(v.y, v.z)); }
+// shaped density: thin haze is squeezed out so billows read as surfaces
+fn rho(m: f32) -> f32 { return smoothstep(.07, .5, m) * (.3 + m); }
+`;
+
+const CURL=/* wgsl */`
+@group(0) @binding(1) var vel: texture_3d<f32>;
+@group(0) @binding(2) var outT: texture_storage_3d<rgba16float, write>;
+fn L(c: vec3i) -> vec3f { return textureLoad(vel, clamp(c, vec3i(0), vec3i(u.dims.xyz) - 1), 0).xyz; }
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(id);
+  let xp = L(c + vec3i(1, 0, 0)); let xn = L(c - vec3i(1, 0, 0));
+  let yp = L(c + vec3i(0, 1, 0)); let yn = L(c - vec3i(0, 1, 0));
+  let zp = L(c + vec3i(0, 0, 1)); let zn = L(c - vec3i(0, 0, 1));
+  let w = .5 * vec3f((yp.z - yn.z) - (zp.y - zn.y), (zp.x - zn.x) - (xp.z - xn.z), (xp.y - xn.y) - (yp.x - yn.x));
+  textureStore(outT, c, vec4f(w, length(w)));
+}`;
+
+const ADVECT=/* wgsl */`
+@group(0) @binding(1) var vel: texture_3d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var curlT: texture_3d<f32>;
+@group(0) @binding(4) var dye: texture_3d<f32>;
+@group(0) @binding(5) var outT: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(6) var nzT: texture_3d<f32>;
+@group(0) @binding(7) var nzS: sampler;
+fn W(c: vec3i) -> f32 { return textureLoad(curlT, clamp(c, vec3i(0), vec3i(u.dims.xyz) - 1), 0).w; }
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(id); let V = u.dims.xyz; let p = vec3f(id) + .5;
+  let v0 = textureLoad(vel, c, 0).xyz;
+  // the velocity field is solved every second step, so it advances two steps at a time
+  var v = textureSampleLevel(vel, samp, (p - 2. * v0) / V, 0.).xyz;
+  // vorticity confinement keeps the small curls alive on a coarse grid
+  let w = textureLoad(curlT, c, 0).xyz;
+  let g = vec3f(W(c + vec3i(1, 0, 0)) - W(c - vec3i(1, 0, 0)), W(c + vec3i(0, 1, 0)) - W(c - vec3i(0, 1, 0)), W(c + vec3i(0, 0, 1)) - W(c - vec3i(0, 0, 1)));
+  v += u.par.y * cross(g / (length(g) + 1e-4), w);
+  let d = textureSampleLevel(dye, samp, p / V, 0.);
+  v.y += u.par.z * d.a;
+  let ctr = (p - V * .5) / (min(V.x, V.z) * .5);
+  let wt = u.wind.xyz + u.wind.w * vec3f(-ctr.z, .15, ctr.x);
+  v += (wt - v) * u.res.z;
+  for (var i = 0; i < 7; i++) {
+    let e = u.em[i];
+    if (e.pos.w <= 0.) { continue; }
+    var dv = p - e.pos.xyz;
+    // jets are forced along a short pipe so they are established before the floor can pull them down
+    if (e.par.x > 0.) { let ax = normalize(e.vel.xyz); dv -= ax * clamp(dot(dv, ax), 0., 11.); }
+    let k = exp(-dot(dv, dv) / (e.pos.w * e.pos.w));
+    if (k < .002) { continue; }
+    let jig = textureSampleLevel(nzT, nzS, (p * .45 + u.dims.w * vec3f(.21, -.17, .13)) / 32., 0.).xyz - .5;
+    v = mix(v, e.vel.xyz + jig * e.par.z, min(1., k * e.par.x));
+    v += 2. * k * (e.vel.xyz * e.par.y + e.vel.w * dv / (length(dv) + 1.));
+  }
+  v *= .994;
+  let sp = length(v);
+  if (sp > 5.) { v *= 5. / sp; }
+  if (c.y == 0) { v.y = max(v.y, 0.); }
+  textureStore(outT, c, vec4f(v, 0.));
+}`;
+
+const DIVG=/* wgsl */`
+@group(0) @binding(1) var vel: texture_3d<f32>;
+@group(0) @binding(2) var outT: texture_storage_3d<r32float, write>;
+fn L(c: vec3i) -> vec3f { return textureLoad(vel, clamp(c, vec3i(0), vec3i(u.dims.xyz) - 1), 0).xyz; }
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(id);
+  let m = vec3i(u.dims.xyz) - 1;
+  var xp = L(c + vec3i(1, 0, 0)).x; var xn = L(c - vec3i(1, 0, 0)).x;
+  var zp = L(c + vec3i(0, 0, 1)).z; var zn = L(c - vec3i(0, 0, 1)).z;
+  var yn = L(c - vec3i(0, 1, 0)).y;
+  if (c.y == 0) { yn = -yn; }
+  if (c.x == 0) { xn = -xn; }
+  if (c.x == m.x) { xp = -xp; }
+  if (c.z == 0) { zn = -zn; }
+  if (c.z == m.z) { zp = -zp; }
+  let dv = .5 * (xp - xn + L(c + vec3i(0, 1, 0)).y - yn + zp - zn);
+  textureStore(outT, c, vec4f(dv, 0., 0., 0.));
+}`;
+
+// solid floor and walls, open top (pressure 0 above): no wind can blow straight through
+const PFN=/* wgsl */`
+fn P(c: vec3i, pc: f32) -> f32 {
+  let m = vec3i(u.dims.xyz) - 1;
+  if (c.y > m.y) { return 0.; }
+  if (c.y < 0 || c.x < 0 || c.z < 0 || c.x > m.x || c.z > m.z) { return pc; }
+  return textureLoad(prs, c, 0).x;
+}`;
+const JACOBI=/* wgsl */`
+@group(0) @binding(1) var prs: texture_3d<f32>;
+@group(0) @binding(2) var dvg: texture_3d<f32>;
+@group(0) @binding(3) var outT: texture_storage_3d<r32float, write>;
+${PFN}
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(id); let pc = textureLoad(prs, c, 0).x;
+  let s = P(c + vec3i(1, 0, 0), pc) + P(c - vec3i(1, 0, 0), pc) + P(c + vec3i(0, 1, 0), pc) + P(c - vec3i(0, 1, 0), pc) + P(c + vec3i(0, 0, 1), pc) + P(c - vec3i(0, 0, 1), pc);
+  textureStore(outT, c, vec4f((s - textureLoad(dvg, c, 0).x) / 6., 0., 0., 0.));
+}`;
+const PROJECT=/* wgsl */`
+@group(0) @binding(1) var prs: texture_3d<f32>;
+@group(0) @binding(2) var vel: texture_3d<f32>;
+@group(0) @binding(3) var outT: texture_storage_3d<rgba16float, write>;
+${PFN}
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(id); let pc = textureLoad(prs, c, 0).x;
+  var v = textureLoad(vel, c, 0).xyz;
+  v -= .5 * vec3f(P(c + vec3i(1, 0, 0), pc) - P(c - vec3i(1, 0, 0), pc), P(c + vec3i(0, 1, 0), pc) - P(c - vec3i(0, 1, 0), pc), P(c + vec3i(0, 0, 1), pc) - P(c - vec3i(0, 0, 1), pc));
+  let m = vec3i(u.dims.xyz) - 1;
+  if (c.y == 0) { v.y = max(v.y, 0.); }
+  if (c.x == 0) { v.x = max(v.x, 0.); }
+  if (c.x == m.x) { v.x = min(v.x, 0.); }
+  if (c.z == 0) { v.z = max(v.z, 0.); }
+  if (c.z == m.z) { v.z = min(v.z, 0.); }
+  textureStore(outT, c, vec4f(v, 0.));
+}`;
+
+const DYEV=/* wgsl */`
+@group(0) @binding(1) var vel: texture_3d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var dyeIn: texture_3d<f32>;
+@group(0) @binding(4) var nzT: texture_3d<f32>;
+@group(0) @binding(5) var nzS: sampler;
+// grid velocity plus sub-grid turbulence: wisps finer than the velocity grid, only where the air moves
+fn flow(uvw: vec3f) -> vec3f {
+  var v = textureSampleLevel(vel, samp, uvw, 0.).xyz;
+  let sp = length(v);
+  if (sp > .03) {
+    let q = uvw * u.dims.xyz * .55 + vec3f(0., -u.dims.w * .02, 0.);
+    v += (textureSampleLevel(nzT, nzS, q / 32., 0.).xyz - .5) * min(sp, 1.5) * 1.25;
+  }
+  return v / u.dims.xyz;
+}`;
+// MacCormack advection in two passes keeps the dye crisp where plain semi-Lagrangian smears it
+const DYE1=/* wgsl */`
+@group(0) @binding(6) var outT: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let uvw = (vec3f(id) + .5) / vec3f(textureDimensions(dyeIn));
+  textureStore(outT, vec3i(id), textureSampleLevel(dyeIn, samp, uvw - flow(uvw), 0.));
+}`;
+const DYE2=/* wgsl */`
+@group(0) @binding(6) var fwd: texture_3d<f32>;
+@group(0) @binding(7) var outT: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let V = u.dims.xyz; let D = vec3f(textureDimensions(dyeIn)); let c = vec3i(id);
+  let uvw = (vec3f(id) + .5) / D;
+  let v = flow(uvw);
+  let b0 = vec3i(floor((uvw - v) * D - .5)); let mx = vec3i(D) - 1;
+  var lo = vec4f(1e9); var hi = vec4f(-1e9);
+  for (var i = 0; i < 8; i++) {
+    let s = textureLoad(dyeIn, clamp(b0 + vec3i(i & 1, (i >> 1) & 1, i >> 2), vec3i(0), mx), 0);
+    lo = min(lo, s); hi = max(hi, s);
+  }
+  var d = textureLoad(fwd, c, 0);
+  d = clamp(d + .36 * (textureLoad(dyeIn, c, 0) - textureSampleLevel(fwd, samp, uvw + v, 0.)), lo, hi);
+  d = vec4f(max(d.rgb * u.par.w - .0009, vec3f(0.)), d.a * .986);
+  let p = uvw * V;
+  for (var i = 0; i < 7; i++) {
+    let e = u.em[i];
+    if (e.pos.w <= 0.) { continue; }
+    let dv = p - e.pos.xyz;
+    let k = exp(-dot(dv, dv) / (e.pos.w * e.pos.w));
+    if (k < .003) { continue; }
+    let nr = textureSampleLevel(nzT, nzS, (p * .38 + vec3f(0., -u.dims.w * .5, f32(i) * 9.)) / 32., 0.).x;
+    let n = .1 + 2.3 * nr * nr;
+    d += e.col * k * n;
+  }
+  let side = min(min(p.x, V.x - p.x), min(p.z, V.z - p.z));
+  d *= mix(.9, 1., smoothstep(0., 12., side)) * mix(.9, 1., smoothstep(0., 10., V.y - p.y));
+  textureStore(outT, c, vec4f(min(d.rgb, vec3f(2.5)), clamp(d.a, -3., 3.)));
+}`;
+
+const SIG=/* wgsl */`
+fn sgm(p: vec3f) -> vec3f {
+  let d = textureSampleLevel(dye, samp, p / u.dims.xyz, 0.).rgb;
+  let m = max3(d);
+  if (m < .002) { return vec3f(0.); }
+  let a = d / m;
+  return rho(m) * (1.1 - pow(a, vec3f(1.45)));
+}`;
+const LIGHT=/* wgsl */`
+@group(0) @binding(1) var dye: texture_3d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var prev: texture_3d<f32>;
+@group(0) @binding(4) var outT: texture_storage_3d<rgba16float, write>;
+${SIG}
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let V = u.dims.xyz; let c = vec3i(id);
+  let p = (vec3f(id) + .5) / vec3f(textureDimensions(prev)) * V;
+  let jit = h3(vec3f(id) + u.par.x * 7.31);
+  var acc = vec3f(0.);
+  for (var i = 0; i < 4; i++) {
+    let l = u.li[i];
+    let dv = l.pos.xyz - p; let d2 = dot(dv, dv);
+    let rad = l.col.rgb / (d2 + l.pos.w);
+    if (max3(rad) < .004) { continue; }
+    var tau = vec3f(0.);
+    for (var k = 0; k < 6; k++) { tau += sgm(p + dv * ((f32(k) + jit) / 6.)); }
+    acc += rad * exp(-tau * sqrt(d2) / 6. * KS);
+  }
+  var tt = vec3f(0.);
+  for (var k = 0; k < 4; k++) { tt += sgm(p + TOPD * ((f32(k) + jit) * 7.)); }
+  acc += TOPL * exp(-tt * 7. * KS);
+  // alpha: the densest smoke near this cell, so the ray march can stride over empty air
+  var occ = 0.;
+  for (var i = 0; i < 8; i++) {
+    let o = (vec3f(f32(i & 1), f32((i >> 1) & 1), f32(i >> 2)) - .5) * 2.;
+    occ = max(occ, max3(textureSampleLevel(dye, samp, (p + o) / V, 0.).rgb));
+  }
+  textureStore(outT, c, vec4f(mix(textureLoad(prev, c, 0).rgb, acc, .4), occ));
+}`;
+
+const VS=/* wgsl */`
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2. - 1.;
+  return VO(vec4f(p, 0., 1.), p * .5 + .5);
+}
+fn ray(uv: vec2f) -> vec3f {
+  let n = uv * 2. - 1.;
+  return normalize(u.fwd.xyz + u.right.xyz * (n.x * u.right.w) + u.up.xyz * (n.y * u.up.w));
+}
+fn ign(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(.06711056, .00583715)))); }
+`;
+
+const VOL=/* wgsl */`
+@group(0) @binding(1) var dye: texture_3d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var lit: texture_3d<f32>;
+@group(0) @binding(4) var hVol: texture_2d<f32>;
+@group(0) @binding(5) var hRef: texture_2d<f32>;
+@group(0) @binding(6) var nzT: texture_3d<f32>;
+@group(0) @binding(7) var nzS: sampler;
+fn box(ro: vec3f, rd: vec3f) -> vec2f {
+  let inv = 1. / rd; let a = -ro * inv; let b = (u.dims.xyz - ro) * inv;
+  return vec2f(max(max3(min(a, b)), 0.), min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)));
+}
+fn march(ro: vec3f, rd: vec3f, tr: vec2f, ds: f32, jit: f32, n: i32) -> vec4f {
+  var T = 1.; var C = vec3f(0.); var t = tr.x + ds * (.12 + .76 * jit); let V = u.dims.xyz;
+  for (var i = 0; i < n; i++) {
+    if (t >= tr.y || T < .012) { break; }
+    let q = (ro + rd * t) / V;
+    let li = textureSampleLevel(lit, samp, q, 0.);
+    if (li.a < .03) { t += ds * 1.6; continue; }
+    // baked noise curls the lookup and eats the thin edges, so silhouettes break into billows and wisps
+    let pw = ro + rd * t; let drift = vec3f(0., -u.dims.w * .012, 0.);
+    let n1 = textureSampleLevel(nzT, nzS, (pw * .23 + drift) / 32., 0.);
+    let n2 = textureSampleLevel(nzT, nzS, (pw * .9 + drift * 3.) / 32., 0.);
+    let d = textureSampleLevel(dye, samp, q + ((n1.xyz - .5) * 2.6 + (n2.xyz - .5) * .7) / V, 0.);
+    let m0 = max3(d.rgb);
+    let m = max(m0 - (.05 + .17 * n1.w + .1 * n2.w) * smoothstep(1.1, .15, m0), 0.) * 1.2;
+    if (m > .07) {
+      let a = d.rgb / m0;
+      let alb = pow(a, vec3f(1.45)) * .94 + .04;
+      let st = exp(-rho(m) * .34 * ds);
+      // thin smoke scatters forward: translucent bright rims, dark dense creases
+      C += T * (1. - st) * alb * li.rgb * (.75 + 1.1 * exp(-m * 3.5));
+      T *= st;
+    }
+    t += ds;
+  }
+  return vec4f(C, T);
+}
+struct FO { @location(0) vol: vec4f, @location(1) refl: vec4f }
+@fragment fn fs(@location(0) uv: vec2f, @builtin(position) fc: vec4f) -> FO {
+  let ro = u.eye.xyz; var rd = ray(uv);
+  rd += vec3f(1e-5) * (1. - abs(sign(rd)));
+  let jit = fract(sin(dot(fc.xy + u.par.x * 3.7, vec2f(12.9898, 78.233))) * 43758.5453);
+  var o: FO;
+  let tr = box(ro, rd);
+  o.vol = vec4f(0., 0., 0., 1.);
+  if (tr.y > tr.x) { o.vol = march(ro, rd, tr, max(1.15, (tr.y - tr.x) / 84.), jit, 84); }
+  o.refl = vec4f(0., 0., 0., 1.);
+  if (rd.y < -.002) {
+    let fp = ro - rd * (ro.y / rd.y);
+    let rr = normalize(vec3f(rd.x, -rd.y, rd.z) + (vec3f(ign(fc.yx + 11.), 0., ign(fc.xy * 1.7 + 5.)) - .5) * .05);
+    let t2 = box(fp + vec3f(0., .01, 0.), rr);
+    if (t2.y > t2.x) { o.refl = march(fp, rr, t2, max(2.6, (t2.y - t2.x) / 24.), jit, 24); }
+  }
+  // blend with the last frame: the per-frame ray jitter averages out into clean gradients
+  let tuv = vec2f(uv.x, 1. - uv.y);
+  o.vol = mix(textureSampleLevel(hVol, samp, tuv, 0.), o.vol, u.res.w);
+  o.refl = mix(textureSampleLevel(hRef, samp, tuv, 0.), o.refl, u.res.w);
+  return o;
+}`;
+
+const COMP=/* wgsl */`
+@group(0) @binding(1) var volT: texture_2d<f32>;
+@group(0) @binding(2) var refT: texture_2d<f32>;
+@group(0) @binding(3) var samp: sampler;
+@group(0) @binding(4) var lit: texture_3d<f32>;
+fn direct(p: vec3f, nl: f32) -> vec3f {
+  var a = vec3f(0.);
+  for (var i = 0; i < 4; i++) {
+    let l = u.li[i]; let dv = l.pos.xyz - p; let d2 = dot(dv, dv);
+    a += l.col.rgb / (d2 + l.pos.w) * mix(1., max(dv.y, 0.) / sqrt(d2 + 1.), nl);
+  }
+  return a;
+}
+@fragment fn fs(@location(0) uv: vec2f, @builtin(position) fc: vec4f) -> @location(0) vec4f {
+  let V = u.dims.xyz; let ro = u.eye.xyz; let rd = ray(uv);
+  let tuv = vec2f(uv.x, 1. - uv.y);
+  var vol = textureSampleLevel(volT, samp, tuv, 0.);
+  // unsharp mask brings the half-resolution volume back into focus
+  let sx = 1.4 / u.res.xy;
+  let blur = (textureSampleLevel(volT, samp, tuv + sx, 0.) + textureSampleLevel(volT, samp, tuv - sx, 0.)
+            + textureSampleLevel(volT, samp, tuv + sx * vec2f(1., -1.), 0.) + textureSampleLevel(volT, samp, tuv - sx * vec2f(1., -1.), 0.)) * .25;
+  vol = max(vol + (vol - blur) * .55, vec4f(0.));
+  vol.a = min(vol.a, 1.);
+  var glow = vec3f(0.);
+  for (var i = 0; i < 4; i++) { glow += u.li[i].col.rgb; }
+  glow = glow / (max3(glow) + 1.);
+  let hz = vec3f(.0016, .0016, .004) + glow * .0012;
+  var bg = hz * exp(-max(rd.y, 0.) * 5.) + vec3f(.0006, .0006, .0016);
+  if (rd.y < -.0005) {
+    let tf = -ro.y / rd.y; let fp = ro + rd * tf;
+    let pc = clamp(fp, vec3f(.5, 1., .5), V - .5);
+    let shade = clamp(textureSampleLevel(lit, samp, pc / V, 0.).rgb / (direct(pc, 0.) + TOPL + 1e-4), vec3f(0.), vec3f(1.4));
+    let L = (direct(fp, 1.) + TOPL * .6) * shade;
+    // polished stage: large slabs with fine joints and a mottled sheen
+    let sl = fp.xz / 20.;
+    let jd = abs(fract(sl + .5) - .5) * 20.;
+    let joint = smoothstep(0., .22, min(jd.x, jd.y));
+    let slab = h3(vec3f(floor(sl + .5), 3.));
+    let mot = vn(vec3f(fp.xz * .9, 2.)) * .5 + vn(vec3f(fp.xz * .12, 9.)) * .5;
+    let alb = vec3f(.085, .085, .1) * (.55 + .5 * slab + .5 * mot) * mix(.25, 1., joint);
+    let tx = 1.6 / u.res.xy;
+    var rf = textureSampleLevel(refT, samp, tuv + tx * vec2f(1., .4), 0.).rgb + textureSampleLevel(refT, samp, tuv - tx * vec2f(1., .4), 0.).rgb
+           + textureSampleLevel(refT, samp, tuv + tx * vec2f(-.4, 1.), 0.).rgb + textureSampleLevel(refT, samp, tuv - tx * vec2f(-.4, 1.), 0.).rgb;
+    let fres = (.07 + .8 * pow(1. + rd.y, 5.)) * (.55 + .6 * mot) * mix(.3, 1., joint);
+    var fl = alb * L * 2.2 + rf * .25 * fres * 1.7;
+    for (var i = 0; i < 2; i++) {
+      let e = u.em[i]; let l = u.li[i];
+      let r = length(fp.xz - e.pos.xz) / e.pos.w;
+      let ang = atan2(fp.z - e.pos.z, fp.x - e.pos.x);
+      let rim = smoothstep(.12, 0., abs(r - 1.55));
+      let slots = smoothstep(1.4, 1.2, r) * smoothstep(.2, .5, abs(fract(ang * 2.546) - .5) * 2. * r);
+      fl = mix(fl, vec3f(.002), smoothstep(1.62, 1.5, r) * .9);
+      fl += l.col.rgb * .004 * (rim * 1.4 + slots * exp(-r * r) * 3.);
+    }
+    bg = mix(hz, fl, exp(-tf * tf * .0000035));
+  }
+  var c = bg * vol.a + vol.rgb;
+  // wide glow: light scattering out of the bright cores into the room
+  var gl = vec3f(0.);
+  for (var i = 0; i < 8; i++) {
+    let an = f32(i) * .7854 + .4;
+    let rr = mix(.022, .06, f32(i & 1));
+    gl += textureSampleLevel(volT, samp, tuv + vec2f(cos(an) * u.up.w / u.right.w, sin(an)) * rr, 0.).rgb;
+  }
+  gl *= .125;
+  c += gl * .16 + gl * gl * .05;
+  // lamp halos in the faint haze of the room
+  for (var i = 0; i < 3; i++) {
+    let l = u.li[i]; let dl = l.pos.xyz - ro; let tc = dot(dl, rd);
+    c += l.col.rgb * (.55 / pow(dot(dl, dl) - tc * tc + 40., 1.5)) * (.12 + .88 * vol.a) * step(0., tc);
+  }
+  c *= 1.25;
+  let m = max3(c);
+  c = c / (1. + m);
+  c = mix(c, vec3f(m / (1. + m)), smoothstep(6., 60., m) * .45);
+  c = pow(c, vec3f(1.08));
+  let q = uv - .5;
+  c *= 1. - dot(q, q) * .85;
+  c = pow(max(c, vec3f(0.)), vec3f(1. / 2.2));
+  c += (ign(fc.xy + u.par.x * 3.1) - .5) * .014;
+  return vec4f(c, 1.);
+}`;
+
+const PALS=[
+ ['Neon',[1,.03,.72],[0,.85,1],[1,.74,.02]],
+ ['Holi',[1,.3,0],[.5,.08,1],[.08,1,.3]],
+ ['Ember',[1,.07,.04],[.08,.25,1],[1,.6,.05]],
+ ['Aurora',[0,1,.65],[1,.22,.6],[.15,.3,1]],
+ ['Opera',[1,.03,.12],[1,.92,.8],[.28,.18,1]],
+];
+const WINDS=[['Still',0,0,0,0],['East',1.1,.1,0,0],['West',-1.1,.1,0,0],['Cyclone',0,0,0,1.5]];
+
+async function main(){
+  if(!navigator.gpu)return msg(NOGPU);
+  const adapter=await navigator.gpu.requestAdapter({powerPreference:'high-performance'});
+  if(!adapter)return msg(NOGPU);
+  const device=await adapter.requestDevice();
+  device.lost.then(i=>{if(i.reason!=='destroyed')msg('The GPU device was lost. Reload the page to restart.')});
+  const canvas=$('c'),ctx=canvas.getContext('webgpu');
+  const format=navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({device,format,alphaMode:'opaque'});
+  const TU=GPUTextureUsage,reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const tall=innerHeight>innerWidth*1.1;
+  const V=tall?[80,128,80]:[128,80,80];
+  const D=V.map(v=>v*1.5),Lg=V.map(v=>v*.75);
+  const tex3=(d,f)=>device.createTexture({size:d,dimension:'3d',format:f,usage:TU.STORAGE_BINDING|TU.TEXTURE_BINDING}).createView();
+  const velA=tex3(V,'rgba16float'),velB=tex3(V,'rgba16float'),curl=tex3(V,'rgba16float');
+  const dvg=tex3(V,'r32float'),pA=tex3(V,'r32float'),pB=tex3(V,'r32float');
+  const dye=[tex3(D,'rgba16float'),tex3(D,'rgba16float')],lit=[tex3(Lg,'rgba16float'),tex3(Lg,'rgba16float')];
+  const samp=device.createSampler({magFilter:'linear',minFilter:'linear',addressModeU:'clamp-to-edge',addressModeV:'clamp-to-edge',addressModeW:'clamp-to-edge'});
+  const UD=new Float32Array(176);
+  const ubuf=device.createBuffer({size:UD.byteLength,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+  const UB={buffer:ubuf};
+  const mod=c=>device.createShaderModule({code:COMMON+c});
+  const cp=c=>device.createComputePipeline({layout:'auto',compute:{module:mod(c),entryPoint:'main'}});
+  const bg=(p,r)=>device.createBindGroup({layout:p.getBindGroupLayout(0),entries:r.map((x,i)=>({binding:i,resource:x}))});
+  const pCurl=cp(CURL),pAdv=cp(ADVECT),pDiv=cp(DIVG),pJac=cp(JACOBI),pPrj=cp(PROJECT),pDye1=cp(DYEV+DYE1),pDye2=cp(DYEV+DYE2),pLit=cp(LIGHT);
+  const gCurl=bg(pCurl,[UB,velA,curl]);
+  const nzTex=device.createTexture({size:[32,32,32],dimension:'3d',format:'rgba8unorm',usage:TU.TEXTURE_BINDING|TU.COPY_DST});
+  {const b=new Uint8Array(32*32*32*4);let r=2026;for(let i=0;i<b.length;i++){r=(Math.imul(r,1664525)+1013904223)|0;b[i]=r>>>24}
+   device.queue.writeTexture({texture:nzTex},b,{bytesPerRow:128,rowsPerImage:32},[32,32,32])}
+  const nz=nzTex.createView(),nzS=device.createSampler({magFilter:'linear',minFilter:'linear',addressModeU:'repeat',addressModeV:'repeat',addressModeW:'repeat'});
+  const gAdv=[0,1].map(i=>bg(pAdv,[UB,velA,samp,curl,dye[i],velB,nz,nzS]));
+  const gDiv=bg(pDiv,[UB,velB,dvg]);
+  const gJac=[bg(pJac,[UB,pA,dvg,pB]),bg(pJac,[UB,pB,dvg,pA])];
+  const gPrj=bg(pPrj,[UB,pA,velB,velA]);
+  const dyeT=tex3(D,'rgba16float');
+  const gDye1=[0,1].map(i=>bg(pDye1,[UB,velA,samp,dye[i],nz,nzS,dyeT]));
+  const gDye2=[0,1].map(i=>bg(pDye2,[UB,velA,samp,dye[i],nz,nzS,dyeT,dye[1-i]]));
+  const gLit=[0,1].map(d=>[0,1].map(l=>bg(pLit,[UB,dye[d],samp,lit[l],lit[1-l]])));
+  const volMod=mod(VS+VOL),compMod=mod(VS+COMP);
+  const pVol=device.createRenderPipeline({layout:'auto',vertex:{module:volMod,entryPoint:'vs'},fragment:{module:volMod,entryPoint:'fs',targets:[{format:'rgba16float'},{format:'rgba16float'}]}});
+  const pComp=device.createRenderPipeline({layout:'auto',vertex:{module:compMod,entryPoint:'vs'},fragment:{module:compMod,entryPoint:'fs',targets:[{format}]}});
+  let gVol,gComp,views,vw=0,vh=0,volTex=[],hist=0,fresh=true,lp=0,budget=430000,lastB=0;
+
+  function resize(){
+    const dpr=Math.min(devicePixelRatio||1,1.5);
+    const w=Math.max(2,Math.round(canvas.clientWidth*dpr)),h=Math.max(2,Math.round(canvas.clientHeight*dpr));
+    if(w===canvas.width&&h===canvas.height&&budget===lastB)return;
+    canvas.width=w;canvas.height=h;lastB=budget;
+    const s=Math.min(.7,Math.sqrt(budget/(w*h)));
+    vw=Math.max(2,Math.round(w*s));vh=Math.max(2,Math.round(h*s));
+    volTex.forEach(t=>t.destroy());
+    volTex=[0,1,2,3].map(()=>device.createTexture({size:[vw,vh],format:'rgba16float',usage:TU.RENDER_ATTACHMENT|TU.TEXTURE_BINDING}));
+    views=volTex.map(t=>t.createView());fresh=true;
+    // [sim parity][history slot]: slot h renders into views h*2, h*2+1 and reads the other pair
+    gVol=[0,1].map(d=>[0,1].map(l=>[0,1].map(h=>bg(pVol,[UB,dye[d],samp,lit[l],views[2-h*2],views[3-h*2],nz,nzS]))));
+    gComp=[0,1].map(l=>[0,1].map(h=>bg(pComp,[UB,views[h*2],views[h*2+1],samp,lit[l]])));
+  }
+  addEventListener('resize',resize);resize();
+
+  // ---- state ----
+  let pi=0,wi=0,step=0,par=0,burstN=0,lastInput=-1e9,nextAuto=500;
+  const C=[V[0]/2,V[1]/2,V[2]/2];
+  const cam={eye:[0,0,0],r:[1,0,0],u:[0,1,0],f:[0,0,-1],tx:1,ty:1};
+  const ptr={x:0,y:0,sx:0,sy:0,down:false,drag:false,inside:false,w:[C[0],C[1],C[2]],lw:null,col:0};
+  const l3={p:[C[0],C[1],C[2]],c:[1,1,1],I:0};
+  const burst={p:[0,0,0],c:[1,1,1],n:0};
+  const norm=v=>{const l=Math.hypot(v[0],v[1],v[2])||1;return[v[0]/l,v[1]/l,v[2]/l]};
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  let camT=0,px=0,py=0;
+
+  function setCam(dt){
+    if(!reduce)camT+=dt;
+    px+=(ptr.x-px)*.04;py+=(ptr.y-py)*.04;
+    const asp=canvas.width/canvas.height,th=Math.tan((tall?19:16.5)*Math.PI/180);
+    const dist=Math.max(V[1]*.44/th,V[0]*.43/(th*asp))+V[2]*.3;
+    const yaw=.42*Math.sin(camT*.11)+px*.16,pitch=.13+.05*Math.sin(camT*.07)-py*.05;
+    const tg=[C[0],V[1]*.44,C[2]];
+    cam.eye=[tg[0]+dist*Math.sin(yaw)*Math.cos(pitch),tg[1]+dist*Math.sin(pitch),tg[2]+dist*Math.cos(yaw)*Math.cos(pitch)];
+    cam.f=norm([tg[0]-cam.eye[0],tg[1]-cam.eye[1],tg[2]-cam.eye[2]]);
+    cam.r=norm(cross(cam.f,[0,1,0]));cam.u=cross(cam.r,cam.f);cam.tx=th*asp;cam.ty=th;
+    UD.set(cam.eye,12);UD.set(cam.r,16);UD[19]=cam.tx;UD.set(cam.u,20);UD[23]=cam.ty;UD.set(cam.f,24);
+  }
+  function worldAt(nx,ny){
+    const d=[0,1,2].map(i=>cam.f[i]+cam.r[i]*nx*cam.tx+cam.u[i]*ny*cam.ty);
+    const t=dot([C[0]-cam.eye[0],C[1]-cam.eye[1],C[2]-cam.eye[2]],cam.f)/dot(d,cam.f);
+    return[0,1,2].map(i=>Math.min(V[i]-4,Math.max(4,cam.eye[i]+d[i]*t)));
+  }
+  const setEm=(i,p,r,v,rad,c,h,blend,add,jig)=>{const o=32+i*16;UD.set([p[0],p[1],p[2],r,v[0],v[1],v[2],rad,c[0],c[1],c[2],h,blend,add,jig,0],o)};
+  const setLi=(i,p,r2,c,I)=>{UD.set([p[0],p[1],p[2],r2,c[0]*I,c[1]*I,c[2]*I,0],144+i*8)};
+  const tint=(c,k)=>c.map(x=>x+(1-x)*k);
+
+  function fillSim(pd){
+    const t=step,pal=PALS[pi],w=WINDS[wi];
+    UD.set([V[0],V[1],V[2],t],0);
+    UD.set([t%64,.68,.036,.996],4);
+    UD.set([w[1],w[2],w[3],w[4]],8);
+    UD[28]=vw;UD[29]=vh;UD[30]=wi?.012:0;
+    // two rising jets aimed at each other and a heavy cold one plunging from above
+    const a=t*.008,sx=tall?.24:.3;
+    const ja=[[V[0]*(sx-.05),4,V[2]*(.5+.05*Math.sin(a*1.3))],[V[0]*(1-sx),4,V[2]*(.5-.05*Math.sin(a*1.1+1))],[V[0]*(.5+.13*Math.sin(a*2.9)),V[1]-9,V[2]*(.5+.12*Math.cos(a*2.1))]];
+    const lean=tall?.14:.3,sw=tall?.25:.36;
+    const jd=[norm([lean+sw*Math.sin(a*1.7+.6),1,.28*Math.sin(a*2.3)]),norm([-lean+sw*Math.sin(a*1.4+3.3),1,.28*Math.sin(a*1.9+1)]),norm([.55*Math.sin(a*3.7+1),-1,.4*Math.cos(a*4.3)])];
+    const sp=[2.6,2.6,1.6],heat=[.2,.2,-.05];
+    for(let i=0;i<3;i++){
+      const pu=1+.22*Math.sin(t*.05+i*2.1),hk=.12+.12*Math.sin(t*.021+i*2.4),c=pal[i+1].map((x,j)=>x+(pal[1+(i+1)%3][j]-x)*hk),d=jd[i],s=sp[i]*pu;
+      setEm(i,ja[i],5,[d[0]*s,d[1]*s,d[2]*s],0,[c[0]*.5,c[1]*.5,c[2]*.5],heat[i],1,0,i==2?2.4:1.6);
+      setLi(i,[ja[i][0]+d[0]*8,ja[i][1]+d[1]*8,ja[i][2]+d[2]*8],26,tint(c,.3),640*(1+.1*Math.sin(t*.13+i)));
+    }
+    // two unlit side plumes in the in-between hues fill the wings and catch the others' light
+    for(let i=0;i<2;i++){
+      const c=pal[1+i].map((x,j)=>(x+pal[1+(i+2)%3][j])*.3),w=.4*Math.sin(a*1.9+i*3);
+      setEm(5+i,[V[0]*(i?.9:.1),4,V[2]*(i?.36:.62)],4.2,[(i?-.5:.5)+w,1.9,.3*Math.cos(a*2.6+i)],0,c,.2,1,0,1.6);
+    }
+    // pointer: stir on hover, pour smoke on drag
+    if(ptr.drag){
+      const c=pal[1+ptr.col%3];
+      setEm(3,ptr.w,5,[pd[0]*.7,pd[1]*.7+.25,pd[2]*.7],0,[c[0]*.34,c[1]*.34,c[2]*.34],.12,0,1,0);
+      l3.p=ptr.w.slice();l3.c=tint(c,.35);l3.I=Math.max(l3.I,210);
+    }else if(ptr.inside&&Math.hypot(pd[0],pd[1],pd[2])>.02){
+      setEm(3,ptr.w,6.5,[pd[0]*.45,pd[1]*.45,pd[2]*.45],0,[0,0,0],0,0,1,0);
+    }else setEm(3,C,0,[0,0,0],0,[0,0,0],0,0,0,0);
+    if(burst.n>0){
+      const k=burst.n/10,c=burst.c;
+      setEm(4,burst.p,9,[0,.5,0],4.6*k,[c[0]*.9*k,c[1]*.9*k,c[2]*.9*k],.3*k,0,k,0);burst.n--;
+    }else setEm(4,C,0,[0,0,0],0,[0,0,0],0,0,0,0);
+    setLi(3,l3.p,30,l3.c,l3.I);l3.I*=.965;if(l3.I<1)l3.I=0;
+  }
+  function doBurst(p){
+    const pl=PALS[pi],k=burstN++%3;
+    // bursts take the in-between hues, so violet, green and orange fold into the three jet colours
+    burst.p=p;burst.c=pl[1+k].map((x,j)=>(x+pl[1+(k+1)%3][j])*.6);burst.n=10;
+    l3.p=p.slice();l3.c=tint(burst.c,.4);l3.I=900;
+  }
+  function simStep(pd){
+    if(!reduce&&step-lastInput>300&&step>=nextAuto){
+      nextAuto=step+380+Math.random()*260;
+      doBurst([V[0]*(.12+.76*Math.random()),V[1]*(.3+.4*Math.random()),V[2]*(.35+.3*Math.random())]);
+    }
+    fillSim(pd);
+    device.queue.writeBuffer(ubuf,0,UD);
+    const enc=device.createCommandEncoder(),ps=enc.beginComputePass();
+    const run=(p,g,d)=>{ps.setPipeline(p);ps.setBindGroup(0,g);ps.dispatchWorkgroups(d[0]/4,d[1]/4,d[2]/4)};
+    if(!(step&1)){
+      run(pCurl,gCurl,V);run(pAdv,gAdv[par],V);run(pDiv,gDiv,V);
+      for(let i=0;i<12;i++)run(pJac,gJac[i&1],V);
+      run(pPrj,gPrj,V);
+    }
+    run(pDye1,gDye1[par],D);run(pDye2,gDye2[par],D);
+    ps.end();device.queue.submit([enc.finish()]);
+    par=1-par;step++;
+  }
+
+  // ---- input ----
+  const setPtr=e=>{const r=canvas.getBoundingClientRect();ptr.x=(e.clientX-r.left)/r.width*2-1;ptr.y=1-(e.clientY-r.top)/r.height*2;ptr.inside=true};
+  canvas.addEventListener('pointerdown',e=>{setPtr(e);ptr.down=true;ptr.drag=false;ptr.sx=e.clientX;ptr.sy=e.clientY;ptr.lw=null;canvas.setPointerCapture(e.pointerId)});
+  canvas.addEventListener('pointermove',e=>{setPtr(e);lastInput=step;
+    if(ptr.down&&!ptr.drag&&Math.hypot(e.clientX-ptr.sx,e.clientY-ptr.sy)>=5){ptr.drag=true;ptr.col++}});
+  const up=e=>{if(!ptr.down)return;ptr.down=false;lastInput=step;
+    if(!ptr.drag&&e.type==='pointerup'){setPtr(e);doBurst(worldAt(ptr.x,ptr.y))}
+    ptr.drag=false;if(e.pointerType!=='mouse')ptr.inside=false};
+  canvas.addEventListener('pointerup',up);canvas.addEventListener('pointercancel',up);
+  canvas.addEventListener('pointerleave',()=>{if(!ptr.down)ptr.inside=false});
+  const css=c=>'rgb('+c.map(x=>Math.round(255*Math.pow(x,.45))).join(',')+')';
+  const label=()=>{
+    $('pal').lastChild.innerHTML=PALS[pi][0]+' '+PALS[pi].slice(1).map(c=>'<i style="background:'+css(c)+'"></i>').join('');
+    $('wnd').lastChild.textContent=WINDS[wi][0];
+  };
+  $('pal').addEventListener('click',()=>{pi=(pi+1)%PALS.length;lastInput=step;label()});
+  $('wnd').addEventListener('click',()=>{wi=(wi+1)%WINDS.length;lastInput=step;label()});
+  label();
+
+  // ---- loop ----
+  let last=0,acc=0,t0=0,ema=.016,slow=0,fast=0,need=4;
+  function frame(now){
+    requestAnimationFrame(frame);
+    if(!t0)t0=now;
+    const dt=Math.min(.1,(now-last)/1000||0);last=now;
+    // adaptive volume resolution: drop within a second of slow frames, recover cautiously
+    ema+=(dt-ema)*.1;
+    if(step>=480&&dt<.1){
+      slow=ema>.0215?slow+dt:0;fast=ema<.0178?fast+dt:0;
+      if(slow>1&&budget>300000){budget=Math.max(300000,budget*.72);slow=0;fast=0;need=Math.min(60,need*2)}
+      else if(fast>need&&budget<430000){budget=Math.min(430000,budget*1.25);fast=0}
+    }
+    resize();setCam(dt);
+    let n=0;
+    // the opening follows the wall clock: 480 steps of fast-forward in the first 2.4 s, a few per frame
+    if(step<480)n=Math.max(0,Math.min(16,480-step,Math.floor((now-t0)*.2)+4-step));
+    else{acc+=dt*(reduce?24:60);n=Math.min(2,Math.floor(acc));acc-=n;if(acc>2)acc=0}
+    const nw=worldAt(ptr.x,ptr.y);
+    const pd=ptr.lw&&n?[0,1,2].map(i=>Math.max(-3,Math.min(3,(nw[i]-ptr.lw[i])/n))):[0,0,0];
+    if(n){ptr.w=nw;ptr.lw=nw}
+    for(let i=0;i<n;i++)simStep(pd);
+    UD[28]=vw;UD[29]=vh;UD[31]=fresh||n>2?1:dt>.05?.8:.6;UD[4]=(UD[4]+1)%64;fresh=false;hist=1-hist;
+    device.queue.writeBuffer(ubuf,0,UD);
+    const enc=device.createCommandEncoder();
+    if(n){const ps=enc.beginComputePass();ps.setPipeline(pLit);ps.setBindGroup(0,gLit[par][lp]);ps.dispatchWorkgroups(Lg[0]/4,Lg[1]/4,Lg[2]/4);ps.end();lp=1-lp}
+    let rp=enc.beginRenderPass({colorAttachments:[{view:views[hist*2],loadOp:'clear',storeOp:'store',clearValue:[0,0,0,1]},{view:views[hist*2+1],loadOp:'clear',storeOp:'store',clearValue:[0,0,0,1]}]});
+    rp.setPipeline(pVol);rp.setBindGroup(0,gVol[par][lp][hist]);rp.draw(3);rp.end();
+    rp=enc.beginRenderPass({colorAttachments:[{view:ctx.getCurrentTexture().createView(),loadOp:'clear',storeOp:'store',clearValue:[0,0,0,1]}]});
+    rp.setPipeline(pComp);rp.setBindGroup(0,gComp[lp][hist]);rp.draw(3);rp.end();
+    device.queue.submit([enc.finish()]);
+  }
+  requestAnimationFrame(frame);
+}
+main().catch(()=>msg(NOGPU));
+})();
+</script>
+</body>
+</html>

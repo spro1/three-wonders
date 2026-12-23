@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sushi Belt — Three Wonders</title>
+<meta name="demo:title" content="Sushi Belt">
+<meta name="demo:description" content="A macro ride along a conveyor-belt sushi counter: glistening fish, rice grain by grain, lacquer plates and lantern bokeh.">
+<meta name="demo:tags" content="Depth of Field, Procedural Food">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-23">
+<style>
+html,body{margin:0;height:100%;background:#0a0503;overflow:hidden}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#fff}
+canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
+canvas.drag{cursor:grabbing}
+.ui{position:fixed;pointer-events:none;text-shadow:0 1px 10px rgba(0,0,0,.9),0 0 3px rgba(0,0,0,.9)}
+#back{left:18px;top:16px;font-size:14px;letter-spacing:.06em;color:#fff;opacity:.85;text-decoration:none;pointer-events:auto}
+#back:hover{opacity:1}
+#ttl{left:24px;bottom:50px;font-weight:200;letter-spacing:.4em;text-transform:uppercase;font-size:clamp(20px,3.2vw,42px);opacity:.92;white-space:nowrap}
+#hint{left:26px;bottom:26px;font-size:12px;letter-spacing:.04em;opacity:.6;right:20px}
+#cap{left:50%;bottom:15%;transform:translateX(-50%);font-size:clamp(13px,1.5vw,17px);letter-spacing:.32em;text-transform:uppercase;white-space:nowrap;opacity:0;transition:opacity .5s;padding:8px 18px;border-top:1px solid rgba(255,214,150,.55);border-bottom:1px solid rgba(255,214,150,.55);color:#ffe9c8}
+#cap.on{opacity:.95}
+#menu{position:fixed;right:20px;bottom:22px;pointer-events:auto;cursor:pointer;background:rgba(20,8,4,.6);color:#ffe9c8;border:1px solid rgba(255,214,150,.4);border-radius:20px;padding:9px 16px;font:500 12px/1 system-ui,sans-serif;letter-spacing:.2em;text-transform:uppercase;backdrop-filter:blur(4px)}
+#menu:hover{border-color:rgba(255,214,150,.9);background:rgba(60,18,8,.7)}
+#menu b{font-weight:500;opacity:.55;margin-right:8px}
+@media(max-width:700px){#ttl{bottom:96px;left:18px}#hint{bottom:66px;left:20px;font-size:11px}#menu{right:auto;left:18px;bottom:20px}#cap{bottom:auto;top:64px}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="cap" class="ui"></div>
+<div id="ttl" class="ui">Sushi Belt</div>
+<div id="hint" class="ui">Click a plate to lift and turn it · drag to look · sweep the pointer to speed the belt</div>
+<button id="menu" aria-label="Change menu set"><b>Menu</b><span>Omakase</span></button>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { mergeVertices, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const cv=document.getElementById('c');
+const renderer=new THREE.WebGLRenderer({canvas:cv,antialias:false,powerPreference:'high-performance'});
+renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+let sd=7;const R=()=>{sd=sd*1664525+1013904223|0;return(sd>>>0)/4294967296};
+const rr=(a,b)=>a+(b-a)*R();
+const sst=(a,b,x)=>{x=Math.min(1,Math.max(0,(x-a)/(b-a)));return x*x*(3-2*x)};
+const TAU=Math.PI*2,D=new THREE.Object3D();
+const mat4=(x,y,z,ry=0,s=1,rx=0,rz=0)=>{D.position.set(x,y,z);D.rotation.set(rx,ry,rz);D.scale.setScalar(s);D.updateMatrix();return D.matrix.clone()};
+
+/* ---------- canvas textures ---------- */
+function tex(c,srgb=true,rep){const t=new THREE.CanvasTexture(c);if(srgb)t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=8;if(rep)t.wrapS=t.wrapT=THREE.RepeatWrapping;return t}
+function can(w,h,draw){const c=document.createElement('canvas');c.width=w;c.height=h;draw(c.getContext('2d'),w,h);return c}
+const cvs=(w,h,draw,srgb=true,rep)=>tex(can(w,h,draw),srgb,rep);
+function blot(g,w,h,n,cols,r0,r1,a){for(let i=0;i<n;i++){const x=R()*w,y=R()*h,r=rr(r0,r1),gr=g.createRadialGradient(x,y,0,x,y,r);
+ const c=cols[i%cols.length];gr.addColorStop(0,`rgba(${c},${a})`);gr.addColorStop(1,`rgba(${c},0)`);g.fillStyle=gr;g.fillRect(x-r,y-r,r*2,r*2)}}
+// height canvas -> tangent-space normal map
+function normalMap(c,k){const w=c.width,h=c.height,g=c.getContext('2d'),src=g.getImageData(0,0,w,h).data,o=g.createImageData(w,h),H=(x,y)=>src[(((y+h)%h)*w+(x+w)%w)*4];
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){const dx=(H(x+1,y)-H(x-1,y))*k/255,dy=(H(x,y+1)-H(x,y-1))*k/255,l=1/Math.hypot(dx,dy,1),i=(y*w+x)*4;
+  o.data[i]=(-dx*l*.5+.5)*255;o.data[i+1]=(dy*l*.5+.5)*255;o.data[i+2]=(l*.5+.5)*255;o.data[i+3]=255}
+ return tex(can(w,h,q=>q.putImageData(o,0,0)),false,true)}
+// fish: draw(g,w,h,bump) is called for the colour map and again for the bump map
+function fish(draw){sd=11;const a=cvs(512,256,(g,w,h)=>draw(g,w,h,0));sd=11;const b=cvs(512,256,(g,w,h)=>draw(g,w,h,1),false);return[a,b]}
+function chev(g,x,h,bend,lw,wob){g.lineWidth=lw;g.beginPath();g.moveTo(x-bend,-6);
+ g.bezierCurveTo(x+bend*.4+wob,h*.25,x+bend*.9,h*.42,x+bend,h*.5);g.bezierCurveTo(x+bend*.9,h*.58,x+bend*.4-wob,h*.75,x-bend,h+6);g.stroke()}
+function specks(g,w,h,n){for(let i=0;i<n;i++){g.fillStyle=R()<.5?'rgba(255,255,255,.5)':'rgba(0,0,0,.4)';g.fillRect(R()*w,R()*h,rr(1,2.5),rr(1,2.5))}}
+const T={};
+[T.salmon,T.salmonB]=fish((g,w,h,b)=>{g.fillStyle=b?'#555':'#f05a14';g.fillRect(0,0,w,h);
+ if(!b){const gr=g.createLinearGradient(0,0,0,h);gr.addColorStop(0,'rgba(226,60,10,.7)');gr.addColorStop(.45,'rgba(255,120,40,.25)');gr.addColorStop(1,'rgba(255,170,96,.75)');g.fillStyle=gr;g.fillRect(0,0,w,h);
+  blot(g,w,h,90,['255,134,60','214,58,12','255,160,90'],14,56,.3)}
+ g.lineCap='round';
+ for(let x=-40;x<w+50;){const lw=R()<.3?rr(7,11):rr(2,6),a=rr(.6,.95),bend=rr(30,54),wob=rr(-14,14);g.shadowBlur=b?2:lw*.6;
+  g.strokeStyle=g.shadowColor=b?`rgba(255,255,255,${a})`:`rgba(255,224,196,${a})`;chev(g,x,h,bend,lw,wob);
+  if(R()<.6){g.shadowBlur=0;g.strokeStyle=b?'rgba(255,255,255,.3)':'rgba(255,206,160,.45)';chev(g,x+rr(8,16),h,bend+rr(-4,4),rr(.8,1.8),wob)}
+  x+=lw*1.5+rr(16,44)}
+ g.shadowBlur=0;
+ if(b)specks(g,w,h,1500);else{const gr=g.createLinearGradient(0,0,0,h*.4);gr.addColorStop(0,'rgba(232,74,16,.8)');gr.addColorStop(1,'rgba(240,90,20,0)');g.fillStyle=gr;g.fillRect(0,0,w,h*.4)}});
+[T.tuna,T.tunaB]=fish((g,w,h,b)=>{g.fillStyle=b?'#666':'#8c0a1c';g.fillRect(0,0,w,h);
+ if(!b){blot(g,w,h,70,['196,24,50','96,2,16','170,12,38'],30,90,.35)}
+ g.lineCap='round';for(let x=-40;x<w+40;x+=rr(14,24)){g.strokeStyle=b?'rgba(255,255,255,.4)':'rgba(255,120,130,.3)';chev(g,x,h,rr(50,70),rr(2,4.5),rr(-6,6))}if(b)specks(g,w,h,900)});
+[T.otoro,T.otoroB]=fish((g,w,h,b)=>{g.fillStyle=b?'#555':'#ec7f7c';g.fillRect(0,0,w,h);
+ if(!b)blot(g,w,h,60,['255,160,150','226,90,96'],20,70,.35);
+ g.lineCap='round';g.shadowBlur=2;for(let x=-40;x<w+40;x+=rr(9,16)){g.strokeStyle=g.shadowColor=b?'#ddd':'rgba(255,238,228,.85)';chev(g,x,h,rr(26,40),rr(2,5.5),rr(-14,14))}g.shadowBlur=0;if(b)specks(g,w,h,900)});
+[T.ebi,T.ebiB]=fish((g,w,h,b)=>{g.fillStyle=b?'#666':'#fff0e2';g.fillRect(0,0,w,h);
+ for(let x=10;x<w;x+=rr(30,40)){const bw=rr(14,22);
+  if(b){g.fillStyle='rgba(0,0,0,.35)';g.fillRect(x-2,0,3,h);continue}
+  for(const s of[0,1]){const gr=g.createLinearGradient(0,s?h:0,0,h*.5);gr.addColorStop(0,'rgba(248,70,24,.95)');gr.addColorStop(.55,'rgba(255,120,60,.6)');gr.addColorStop(1,'rgba(255,170,120,0)');
+   g.fillStyle=gr;g.beginPath();g.ellipse(x+bw/2,s?h:0,bw*.62,h*.5,0,0,TAU);g.fill()}}
+ const gr=g.createLinearGradient(0,h*.4,0,h*.6);gr.addColorStop(0,'rgba(255,220,200,0)');gr.addColorStop(.5,b?'rgba(0,0,0,.8)':'rgba(238,150,120,.75)');gr.addColorStop(1,'rgba(255,220,200,0)');g.fillStyle=gr;g.fillRect(0,h*.4,w,h*.2);
+ if(!b){const e=g.createLinearGradient(w*.8,0,w,0);e.addColorStop(0,'rgba(250,70,20,0)');e.addColorStop(1,'rgba(240,60,20,.9)');g.fillStyle=e;g.fillRect(w*.8,0,w*.2,h)}});
+[T.tamago,T.tamagoB]=fish((g,w,h,b)=>{g.fillStyle=b?'#777':'#f7c62e';g.fillRect(0,0,w,h);
+ if(!b){blot(g,w,h,50,['255,226,110','250,190,40'],30,80,.4);blot(g,w,h,36,['176,104,20'],8,34,.3)}
+ for(let y=4;y<h;y+=rr(7,13)){g.strokeStyle=b?'rgba(0,0,0,.25)':'rgba(206,140,30,.3)';g.lineWidth=1.2;g.beginPath();g.moveTo(0,y);g.bezierCurveTo(w*.3,y+rr(-5,5),w*.6,y+rr(-5,5),w,y);g.stroke()}});
+[T.nori,T.noriB]=fish((g,w,h,b)=>{g.fillStyle=b?'#555':'#0d1810';g.fillRect(0,0,w,h);
+ blot(g,w,h,900,b?['255,255,255','0,0,0']:['40,78,46','4,8,5','24,52,40'],2,10,b?.35:.55);
+ g.strokeStyle=b?'rgba(0,0,0,.4)':'rgba(60,100,64,.35)';g.lineWidth=1;for(let i=0;i<60;i++){const x=R()*w,y=R()*h;g.beginPath();g.moveTo(x,y);g.lineTo(x+rr(-30,30),y+rr(-30,30));g.stroke()}});
+// baked rice for the body under the grains, and for plates too far away to need real grains
+{sd=5;const grainsAt=(g,w,h,hgt)=>{g.fillStyle=hgt?'#3a3a3a':'#f1e4c6';g.fillRect(0,0,w,h);for(let i=0;i<340;i++){const x=R()*w,y=R()*h,a=R()*TAU;for(const[ox,oy]of[[0,0],[w,0],[-w,0],[0,h],[0,-h]]){g.save();g.translate(x+ox,y+oy);g.rotate(a);
+   const gr=g.createRadialGradient(0,0,0,0,0,19);if(hgt){gr.addColorStop(0,'#fff');gr.addColorStop(.6,'#bbb');gr.addColorStop(1,'#555')}else{gr.addColorStop(0,'#fffdf7');gr.addColorStop(.7,'#fff6e6');gr.addColorStop(1,'#f0deb8')}
+   g.fillStyle=gr;g.beginPath();g.ellipse(0,0,19,7.5,0,0,TAU);g.fill();g.restore()}}};
+ T.rice=cvs(256,256,(g,w,h)=>grainsAt(g,w,h,0),true,true);sd=5;T.riceN=normalMap(can(256,256,(g,w,h)=>grainsAt(g,w,h,1)),2.2)}
+T.leaf=cvs(256,128,(g,w,h)=>{g.fillStyle='#2f8a2a';g.fillRect(0,0,w,h);blot(g,w,h,40,['110,190,60','20,90,30'],10,40,.4);g.strokeStyle='rgba(200,240,130,.75)';g.lineWidth=2;g.beginPath();g.moveTo(0,h/2);g.lineTo(w,h/2);g.stroke();
+ g.lineWidth=1;for(let x=14;x<w;x+=17)for(const s of[-1,1]){g.beginPath();g.moveTo(x,h/2);g.quadraticCurveTo(x+14,h/2+s*18,x+30,h/2+s*58);g.stroke()}},true,true);
+T.lemon=cvs(128,128,(g,w,h)=>{g.fillStyle='#f6c81a';g.fillRect(0,0,w,h);g.translate(64,64);g.fillStyle='#fff6d0';g.beginPath();g.arc(0,0,58,0,TAU);g.fill();
+ for(let i=0;i<9;i++){g.rotate(TAU/9);const gr=g.createRadialGradient(0,0,4,0,0,52);gr.addColorStop(0,'#fff3a0');gr.addColorStop(1,'#ffd21e');g.fillStyle=gr;g.beginPath();g.moveTo(3,6);g.lineTo(50*Math.cos(.06),50*Math.sin(.06)+2);g.arc(0,0,51,.06,TAU/9-.06);g.lineTo(6,3);g.fill()}});
+function wood(base,dark,light,n){return cvs(1024,512,(g,w,h)=>{g.fillStyle=base;g.fillRect(0,0,w,h);
+ for(let i=0;i<n;i++){const y=R()*h,a=rr(.05,.24);g.strokeStyle=`rgba(${R()<.55?dark:light},${a})`;g.lineWidth=rr(.6,3.5);g.beginPath();g.moveTo(0,y);
+  const k=rr(-12,12);g.bezierCurveTo(w*.3,y+k,w*.65,y-k,w,y);g.stroke()}
+ for(let j=0;j<5;j++){g.fillStyle='rgba(0,0,0,.4)';g.fillRect(0,j*h/4-1,w,2.5)}},true,true)}
+T.wood=wood('#8a4a1a','50,20,4','236,160,84',560);T.wood.repeat.set(4,2);
+T.steel=cvs(256,256,(g,w,h)=>{g.fillStyle='#7c7c7c';g.fillRect(0,0,w,h);for(let i=0;i<900;i++){const v=R()*255|0;g.strokeStyle=`rgba(${v},${v},${v},.2)`;const y=R()*h,x=R()*w;g.beginPath();g.moveTo(x,y);g.lineTo(x+rr(20,120),y);g.stroke()}},false,true);
+function plateTex(body,well,rim,line,motif){return cvs(512,512,(g,w,h)=>{g.fillStyle=body;g.fillRect(0,0,w,h);g.fillStyle=well;g.fillRect(0,0,w,46);
+ blot(g,w,44,motif==2?120:0,['226,180,84'],1,3,.9);
+ g.fillStyle=line;g.fillRect(0,37,w,2.5);
+ g.fillStyle=well;g.fillRect(0,46,w,46);
+ g.strokeStyle=line;g.lineWidth=1.6;
+ if(motif==1)for(let x=0;x<w+20;x+=16)for(const r of[6,11,16]){g.beginPath();g.arc(x,92,r,Math.PI,TAU);g.stroke()}
+ if(motif==0)for(let x=0;x<w;x+=32){g.beginPath();g.moveTo(x,50);g.lineTo(x+16,88);g.lineTo(x+32,50);g.stroke()}
+ if(motif==3)for(let x=8;x<w;x+=32){g.fillStyle=line;g.beginPath();g.arc(x,68,5,0,TAU);g.fill()}
+ g.fillStyle=rim;g.fillRect(0,92,w,62);g.fillStyle=line;g.fillRect(0,92,w,3);g.fillRect(0,140,w,3)},true,true)}
+
+/* ---------- geometry helpers ---------- */
+function rbox(sa,sb,sc,n){let g=new THREE.BoxGeometry(2,2,2,sa,sb,sc);g.deleteAttribute('normal');g.deleteAttribute('uv');g=mergeVertices(g,1e-4);
+ const p=g.attributes.position;for(let i=0;i<p.count;i++){const a=p.getX(i),b=p.getY(i),c=p.getZ(i),s=Math.pow(Math.abs(a)**n+Math.abs(b)**n+Math.abs(c)**n,1/n);p.setXYZ(i,a/s,b/s,c/s)}return g}
+function shape(g,f,ub=0){const p=g.attributes.position,uv=new Float32Array(p.count*2),o=[0,0,0];for(let i=0;i<p.count;i++){const a=p.getX(i),b=p.getY(i),c=p.getZ(i);f(a,b,c,o);p.setXYZ(i,o[0],o[1],o[2]);uv[i*2]=a*.5+.5+b*ub;uv[i*2+1]=c*.5+.5+b*ub}
+ g.setAttribute('uv',new THREE.BufferAttribute(uv,2));g.computeVertexNormals();return g}
+// a slice of fish: thin translucent edges, ends cut on the bias and tapering, draped over the rice
+function neta(o){return shape(rbox(34,3,12,o.n||5),(a,b,c,q)=>{const w=o.taper?o.taper(a):1-.2*a*a*a*a;
+ let y=b*o.T/2*(1-.62*c*c)*(1-.55*Math.abs(a*a*a));y+=-o.dl*Math.pow(Math.abs(a),2.6)-o.dw*c*c+.007*Math.sin(a*7+c*3)+.004*Math.sin(a*17-c*5);
+ if(o.groove&&b>0)y-=o.groove*Math.exp(-c*c*40);
+ q[0]=a*o.L/2+c*o.W*(o.cut||0);q[1]=y;q[2]=c*o.W/2*w+(o.skew||0)*a*a})}
+function lathe(pts,seg=40){return new THREE.LatheGeometry(pts.map(p=>new THREE.Vector2(p[0],p[1])),seg)}
+const mg=(geo,mats)=>mergeGeometries(mats.map(m=>geo.clone().applyMatrix4(m)));
+
+/* ---------- materials ---------- */
+function fishMat(t,bump,o={}){const m=new THREE.MeshPhysicalMaterial({map:t,bumpMap:bump,bumpScale:o.b??2,roughness:o.r??.3,clearcoat:o.cc??1,clearcoatRoughness:.14,
+  emissive:0xffffff,emissiveMap:t,emissiveIntensity:o.e??.2,side:o.side??THREE.FrontSide});
+ const rim=(o.rim??.55).toFixed(2);
+ // fake subsurface: thin grazing edges let the back light through
+ m.onBeforeCompile=s=>{s.fragmentShader=s.fragmentShader.replace('#include <emissivemap_fragment>',`#include <emissivemap_fragment>
+ totalEmissiveRadiance+=diffuseColor.rgb*pow(1.-clamp(dot(normal,normalize(vViewPosition)),0.,1.),2.)*${rim};`)};return m}
+const flat=c=>cvs(4,4,g=>{g.fillStyle=c;g.fillRect(0,0,4,4)});
+const M={
+ salmon:fishMat(T.salmon,T.salmonB,{e:.24,rim:1.1,b:3.5,r:.26}),tuna:fishMat(T.tuna,T.tunaB,{e:.16,rim:.6,b:2}),otoro:fishMat(T.otoro,T.otoroB,{e:.2,rim:.7,b:2.5}),
+ ebi:fishMat(T.ebi,T.ebiB,{e:.16,rim:.45,r:.34}),tamago:fishMat(T.tamago,T.tamagoB,{e:.2,rim:.3,r:.55,cc:.3,b:1}),
+ nori:new THREE.MeshPhysicalMaterial({map:T.nori,bumpMap:T.noriB,bumpScale:5,roughness:.42,clearcoat:.7,clearcoatRoughness:.3,sheen:1,sheenColor:0x3c6a48,sheenRoughness:.5,side:THREE.DoubleSide}),
+ pad:new THREE.MeshPhysicalMaterial({map:T.rice,normalMap:T.riceN,normalScale:new THREE.Vector2(1.3,1.3),roughness:.4,clearcoat:.5,clearcoatRoughness:.25,color:0xfff0dc,emissive:0xffc080,emissiveMap:T.rice,emissiveIntensity:.17}),
+ leaf:new THREE.MeshPhysicalMaterial({map:T.leaf,roughness:.45,clearcoat:.5,clearcoatRoughness:.2,side:THREE.DoubleSide,emissive:0x2c6a14,emissiveIntensity:.35}),
+ wasabi:new THREE.MeshStandardMaterial({color:0xa8d05a,roughness:.8,emissive:0x2a4a0c,emissiveIntensity:.35}),
+ gari:new THREE.MeshPhysicalMaterial({color:0xffb8a8,roughness:.28,clearcoat:1,clearcoatRoughness:.15,side:THREE.DoubleSide,emissive:0xe86a5a,emissiveIntensity:.3}),
+ tunaFill:new THREE.MeshPhysicalMaterial({color:0xa50f20,roughness:.3,clearcoat:.9,clearcoatRoughness:.15,emissive:0x8a0a18,emissiveIntensity:.3}),
+ cuke:new THREE.MeshPhysicalMaterial({color:0x9fe06a,roughness:.3,clearcoat:.8,clearcoatRoughness:.15,emissive:0x3c8a1a,emissiveIntensity:.4}),
+ lemon:fishMat(T.lemon,null,{e:.3,rim:.5,r:.25}),
+ tail:fishMat(cvs(64,64,(g,w,h)=>{const gr=g.createLinearGradient(0,0,w,0);gr.addColorStop(0,'#ffb48a');gr.addColorStop(1,'#e8300c');g.fillStyle=gr;g.fillRect(0,0,w,h);g.strokeStyle='rgba(140,20,0,.5)';for(let y=4;y<h;y+=7){g.beginPath();g.moveTo(0,h/2);g.lineTo(w,y);g.stroke()}}),null,{e:.3,rim:.8}),
+};
+M.rice=fishMat(flat('#fbf1df'),null,{r:.26,e:.11,rim:.5,cc:.85});
+M.roe=fishMat(flat('#f0380a'),null,{r:.14,e:.02,rim:0});
+// roe: light pools in the middle of each bead, the skin stays deep red, and a bright refracted spot sits opposite the key light
+M.roe.onBeforeCompile=s=>{s.fragmentShader=s.fragmentShader.replace('#include <emissivemap_fragment>',`#include <emissivemap_fragment>
+ vec3 vd=normalize(vViewPosition);float nv=clamp(dot(normal,vd),0.,1.);float cau=pow(clamp(dot(normal,normalize(vec3(.45,-.75,.5))),0.,1.),5.);
+ totalEmissiveRadiance+=mix(vec3(.55,.03,0.),vec3(1.,.44,.04),pow(nv,1.6))*.62+vec3(1.,.72,.22)*cau*.85;`)};
+const plateM=[['#a5140c','#b3170d','#b98a2c','#e8c670',0],['#0a0908','#0c0b0a','#a5140c','#d9a84a',2],['#101c4a','#13235c','#e9e4d6','#e9e4d6',1],['#35553c','#42684a','#16110c','#e8d9a6',3]]
+ .map(a=>new THREE.MeshPhysicalMaterial({map:plateTex(...a),roughness:.3,clearcoat:1,clearcoatRoughness:.13,envMapIntensity:.6}));
+
+/* ---------- shared sushi parts (merged per plate so a plate is a handful of draws) ---------- */
+const G={};
+G.pad=shape(rbox(18,8,10,3),(a,b,c,q)=>{q[0]=a*.3;q[1]=b*.122;q[2]=c*.157},.22);
+G.grain=new THREE.CapsuleGeometry(.43,1.1,2,5).rotateZ(Math.PI/2);
+G.roe=new THREE.SphereGeometry(.05,12,9);
+G.salmon=neta({L:.98,W:.44,T:.12,dl:.17,dw:.035,skew:.03,cut:.1});
+G.tuna=neta({L:1.0,W:.4,T:.11,dl:.165,dw:.045,skew:-.02,cut:-.08});
+G.otoro=neta({L:.98,W:.45,T:.12,dl:.18,dw:.04,skew:-.03,cut:.1});
+G.ebi=neta({L:.98,W:.4,T:.1,dl:.14,dw:.06,groove:.022,taper:a=>.62-.3*a-.12*a*a*a*a});
+G.tamago=shape(rbox(16,6,10,9),(a,b,c,q)=>{q[0]=a*.36;q[1]=b*.1+.004*Math.sin(a*9);q[2]=c*.2});
+G.band=shape(rbox(4,12,12,10),(a,b,c,q)=>{q[0]=a*.075;q[1]=b*.212+.012;q[2]=c*.218});
+G.tail=shape(rbox(8,2,6,3),(a,b,c,q)=>{const t=a*.5+.5;q[0]=t*.24;q[1]=b*.012+t*t*.05;q[2]=c*(.02+.07*t)});
+G.gun=new THREE.CylinderGeometry(1,1,.36,44,1,true).scale(.36,1,.25);
+G.gunTop=new THREE.CircleGeometry(1,32).rotateX(-Math.PI/2).scale(.35,1,.24);
+G.maki=new THREE.CylinderGeometry(.175,.175,.22,32,1,true);
+G.makiTop=new THREE.CircleGeometry(.172,28).rotateX(-Math.PI/2);
+G.fill=shape(rbox(6,3,6,5),(a,b,c,q)=>{q[0]=a*.074;q[1]=b*.03;q[2]=c*.074});
+G.slice=new THREE.CylinderGeometry(.21,.21,.028,28);
+G.wasabi=(()=>{let g=new THREE.IcosahedronGeometry(1,2);g.deleteAttribute('normal');g.deleteAttribute('uv');g=mergeVertices(g,1e-4);const p=g.attributes.position;for(let i=0;i<p.count;i++){const x=p.getX(i),y=p.getY(i),z=p.getZ(i),d=1+.13*Math.sin(x*7+y*3)+.1*Math.sin(z*9-y*5)+.07*Math.sin(x*15+z*13);
+  p.setXYZ(i,x*d*.1,Math.max(-.02,y*d*.075),z*d*.1)}g.computeVertexNormals();return g})();
+// pickled ginger rolled into a little rose
+G.gari=(()=>{const g=new THREE.PlaneGeometry(1,1,44,6),p=g.attributes.position;for(let i=0;i<p.count;i++){const u=p.getX(i)+.5,v=p.getY(i)+.5,th=u*8.5,r=(.012+.06*u)*(1+.55*v*v)+.006*Math.sin(u*40);
+  p.setXYZ(i,r*Math.cos(th),v*(.13-.04*u)+.004*Math.sin(u*31),r*Math.sin(th))}g.computeVertexNormals();return g.translate(-.56,.0,.14)})();
+G.leaf=(()=>{const s=new THREE.Shape(),N=40,w=t=>Math.pow(Math.sin(Math.PI*Math.min(1,t*1.02)),.75)*(.36-.12*t)*(1+.09*((t*14)%1));
+ s.moveTo(0,0);for(let i=1;i<=N;i++)s.lineTo(i/N,w(i/N));for(let i=N-1;i>=0;i--)s.lineTo(i/N,-w(i/N));
+ const g=new THREE.ShapeGeometry(s,1).rotateX(-Math.PI/2),p=g.attributes.position;for(let i=0;i<p.count;i++){const x=p.getX(i),z=p.getZ(i);p.setY(i,.05*x*x+.12*z*z+.01*Math.sin(x*20))}
+ g.translate(-.5,0,0);g.computeVertexNormals();return g})();
+G.plate=lathe([[0,.04],[.3,.04],[.33,0],[.4,0],[.43,.05],[.62,.075],[.77,.135],[.8,.155],[.785,.168],[.72,.15],[.56,.098],[0,.095]],48);G.plateLo=lathe([[.3,.04],[.33,0],[.4,0],[.43,.05],[.77,.135],[.8,.155],[.785,.168],[.56,.098],[0,.095]],24);
+T.leaf.offset.y=.5;
+
+function grains(n,place,gs=1){const a=new THREE.InstancedBufferAttribute(new Float32Array(n*16),16),m=new THREE.Matrix4(),nr=new THREE.Vector3(),t=new THREE.Vector3(),b=new THREE.Vector3(),p=new THREE.Vector3();
+ for(let i=0;i<n;i++){place(p,nr);t.set(R()-.5,R()-.5,R()-.5).cross(nr).normalize().addScaledVector(nr,rr(-.16,.16)).normalize();nr.crossVectors(b.crossVectors(t,nr),t).normalize();b.crossVectors(t,nr);m.makeBasis(t,nr,b);D.quaternion.setFromRotationMatrix(m);
+  const s=rr(.88,1.12)*gs*.047;D.scale.set(s,s,s);D.position.copy(p).addScaledVector(nr,.014);D.updateMatrix();D.matrix.toArray(a.array,i*16)}return a}
+function spread(attr,mats){const n=attr.count,out=new THREE.InstancedBufferAttribute(new Float32Array(n*mats.length*16),16),a=new THREE.Matrix4(),b=new THREE.Matrix4();
+ mats.forEach((m,k)=>{for(let i=0;i<n;i++){a.fromArray(attr.array,i*16);b.multiplyMatrices(m,a);b.toArray(out.array,(k*n+i)*16)}});return out}
+const PM=[mat4(.165,0,-.175,-.75),mat4(-.165,0,.175,-.75)],PE=[mat4(.165,0,-.175,-.75+Math.PI),mat4(-.165,0,.175,-.75+Math.PI)],
+ GM=[mat4(-.05,0,-.27,.24),mat4(.05,0,.27,.36)],KM=[0,1,2,3,4,5].map(i=>mat4(((i%3-1)*.37)*.92-(i<3?-.07:.07),0,(i<3?-.19:.19)+(i%3-1)*.14,i*1.3,1,(i%2-.5)*.07,(i%3-1)*.04)),
+ up=(ms,y)=>ms.map(m=>m.clone().multiply(mat4(0,y,0)));
+const IB={},S={};sd=3;
+{const one=grains(430,(p,n)=>{let x,y,z;do{x=R()*2-1;y=R()*2-1;z=R()*2-1}while(x*x+y*y+z*z>1||x*x+y*y+z*z<.01||y>.5*Math.hypot(x,y,z)||y<-.75*Math.hypot(x,y,z));
+  const s=Math.pow(Math.abs(x)**3+Math.abs(y)**3+Math.abs(z)**3,1/3);x/=s;y/=s;z/=s;p.set(x*.3,y*.122+.13,z*.157);n.set(x*Math.abs(x)/.3,y*Math.abs(y)/.122,z*Math.abs(z)/.157).normalize()});
+ IB.nig=spread(one,PM);IB.nigE=spread(one,PE);
+ IB.gun=spread(grains(46,(p,n)=>{const a=R()*TAU,r=Math.sqrt(R())*.9;p.set(Math.cos(a)*r*.33,.3+R()*.02,Math.sin(a)*r*.22);n.set(rr(-.3,.3),1,rr(-.3,.3)).normalize()}),GM);
+ IB.maki=spread(grains(110,(p,n)=>{const a=R()*TAU,r=Math.sqrt(rr(.0064,.0225));p.set(Math.cos(a)*r,.208+R()*.014-r*r*.6,Math.sin(a)*r);n.set(rr(-.5,.5),1,rr(-.5,.5)).normalize()},.74),KM);
+ const n=58,a=new THREE.InstancedBufferAttribute(new Float32Array(n*16),16),m=new THREE.Matrix4(),pts=[];
+ for(let i=0;i<n;i++){let x,z,y,ok,k=0;do{const an=R()*TAU,r=Math.sqrt(R())*.92;x=Math.cos(an)*r*.3;z=Math.sin(an)*r*.2;const lay=i<30?0:i<49?1:2;y=.365+lay*.068-(x*x*1.2+z*z*2.5)*(lay?1:.3);
+   const lim=1-lay*.28;ok=Math.hypot(x/.3,z/.2)<lim&&pts.every(q=>Math.hypot(q[0]-x,q[1]-y,q[2]-z)>.086);k++}while(!ok&&k<300);
+  pts.push([x,y,z]);m.makeTranslation(x,y,z);m.toArray(a.array,i*16)}IB.roe=spread(a,GM)}
+S.pad=mg(G.pad,up(PM,.13));S.padE=mg(G.pad,up(PE,.13));
+for(const k of['salmon','tuna','otoro'])S[k]=mg(G[k],up(PM,.3));S.ebi=mg(G.ebi,up(PE,.3));
+S.tamago=mg(G.tamago,up(PM,.355));S.band=mg(G.band,up(PM,.225));
+S.tail=mg(G.tail,PE.flatMap(m=>[-1,1].map(s=>m.clone().multiply(mat4(.46,.19,0,s*.38,1,0,.25)))));
+S.gun=mg(G.gun,up(GM,.18));S.gunTop=mg(G.gunTop,up(GM,.3));
+S.maki=mg(G.maki,up(KM,.11));S.makiTop=mg(G.makiTop,up(KM,.2));S.fill=mg(G.fill,up(KM,.218));
+S.cuke=mg(new THREE.CylinderGeometry(.15,.15,.02,20),[0,1,2].map(i=>mat4(.36+i*.07,.05+i*.035,-.36+i*.02,0,1,.5,.2-i*.3)));
+function inst(geo,mat,attr){const im=new THREE.InstancedMesh(geo,mat,attr.count);im.instanceMatrix=attr;im.frustumCulled=false;return im}
+function mesh(geo,mat,x=0,y=0,z=0,cast=true){const m=new THREE.Mesh(geo,mat);m.position.set(x,y,z);m.castShadow=cast;m.receiveShadow=true;return m}
+const lemonMats=[new THREE.MeshPhysicalMaterial({color:0xf6c81a,roughness:.4,clearcoat:.5,clearcoatRoughness:.2,emissive:0x6a4a00,emissiveIntensity:.3}),M.lemon,M.lemon];
+const KIND={
+ salmon:['Sake · salmon',0],tuna:['Akami · lean tuna',1],otoro:['Otoro · fatty tuna',1],ebi:['Ebi · prawn',2],ikura:['Ikura · salmon roe',1],
+ tamago:['Tamago · sweet omelette',3],tekka:['Tekka maki · tuna roll',2],kappa:['Kappa maki · cucumber roll',3]};
+function food(kind){const g=new THREE.Group(),leaf=(x,z,ry,sx,sz)=>{const l=mesh(G.leaf,M.leaf,x,.015,z,false);l.scale.set(sx,1,sz);l.rotation.y=ry;g.add(l)},
+  lemon=(x,z,rx,ry)=>{const l=mesh(G.slice,lemonMats,x,.15,z,false);l.rotation.set(rx,ry,0);g.add(l)},was=(x,z)=>{const w=mesh(G.wasabi,M.wasabi,x,.035,z,false);w.rotation.y=R()*6;g.add(w)};
+ let gr;
+ if(kind=='tekka'||kind=='kappa'){g.add(mesh(S.maki,M.nori),mesh(S.makiTop,M.pad,0,0,0,false),mesh(S.fill,kind=='tekka'?M.tunaFill:M.cuke,0,0,0,false));gr=inst(G.grain,M.rice,IB.maki);
+  leaf(-.42,.36,2.6,.6,.7);g.add(mesh(G.gari,M.gari,1.0,0,.12,false));was(-.56,-.2)}
+ else if(kind=='ikura'){g.add(mesh(S.gun,M.nori),mesh(S.gunTop,M.pad,0,0,0,false),mesh(S.cuke,M.cuke,0,0,0,false));gr=inst(G.grain,M.rice,IB.gun);
+  const r=inst(G.roe,M.roe,IB.roe);r.castShadow=true;g.add(r);leaf(-.44,-.3,2.2,.75,.75);lemon(-.44,.34,1.15,.5)}
+ else{const e=kind=='ebi';g.add(mesh(e?S.padE:S.pad,M.pad),mesh(S[kind],M[kind]));gr=inst(G.grain,M.rice,e?IB.nigE:IB.nig);
+  if(kind=='tamago')g.add(mesh(S.band,M.nori));if(e)g.add(mesh(S.tail,M.tail));
+  if(kind!='ebi')leaf(.02,0,.75,1.25,1.55);was(.5,.4);
+  if(kind=='salmon'||e){g.add(mesh(G.gari,M.gari,0,0,0,false));lemon(.5,-.36,1.2,.9)}}
+ g.add(gr);g.userData.gr=gr;g.position.y=.097;return g}
+
+/* ---------- scene ---------- */
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x0c0503);scene.fog=new THREE.FogExp2(0x241008,.02);
+const cam=new THREE.PerspectiveCamera(30,1,.3,80);
+{// reflection environment: a warm room of panels and lantern spots
+ const es=new THREE.Scene(),bx=new THREE.BoxGeometry(1,1,1),add=(c,i,x,y,z,sx,sy,sz)=>{const m=new THREE.Mesh(bx,new THREE.MeshBasicMaterial({color:new THREE.Color(c).multiplyScalar(i),side:THREE.BackSide}));m.position.set(x,y,z);m.scale.set(sx,sy,sz);es.add(m)};
+ add(0x2a1208,1,0,0,0,40,24,40);add(0xfff0d8,10,-4,11,6,3.5,.3,2.5);add(0xffc890,9,7,10,-7,2.5,.3,2);add(0xffd9b0,2.6,15,5,-10,.3,2,3);
+ for(let i=0;i<7;i++)add(i%2?0xff5020:0xffc070,8,-14+i*4.6,6+i%3,-13,.9,1.3,.3);
+ add(0xffe0b0,4,-18,4,4,.3,4,6);add(0x5a2a10,1,0,-4,0,40,.5,40);
+ const pm=new THREE.PMREMGenerator(renderer);scene.environment=pm.fromScene(es,.03).texture;pm.dispose()}
+scene.environmentIntensity=.95;
+const key=new THREE.SpotLight(0xffecd4,330,34,.62,.8,2);key.position.set(-3.6,8,6.4);key.target.position.set(1.9,0,-.5);key.castShadow=true;
+key.shadow.mapSize.set(1536,1536);key.shadow.camera.near=4;key.shadow.camera.far=18;key.shadow.bias=-.0004;key.shadow.normalBias=.01;key.shadow.radius=3;
+const rim=new THREE.DirectionalLight(0xffc27a,2.4);rim.position.set(7,3.2,-7);rim.target.position.set(1,0,0);
+const fill=new THREE.DirectionalLight(0xfff0dc,1.2);fill.position.set(-5,1.6,5);
+scene.add(fill,key,key.target,rim,rim.target,new THREE.HemisphereLight(0xffdcb4,0x3a1c0c,.6));
+
+// belt: crescent chain plates, steel rails
+const belt=new THREE.Group();scene.add(belt);
+{const hw=.96,cu=z=>-.26*(1-(z/hw)**2),s=new THREE.Shape(),N=14;
+ for(let i=0;i<=N;i++){const z=-hw+2*hw*i/N;i?s.lineTo(cu(z),z):s.moveTo(cu(z),z)}for(let i=N;i>=0;i--){const z=-hw+2*hw*i/N;s.lineTo(cu(z)+.465,z)}
+ const g=new THREE.ExtrudeGeometry(s,{depth:.03,bevelEnabled:true,bevelSize:.012,bevelThickness:.012,bevelSegments:1,curveSegments:1}).rotateX(Math.PI/2);
+ const mat=new THREE.MeshPhysicalMaterial({color:0x6a5a4c,metalness:.9,roughness:.36,roughnessMap:T.steel,clearcoat:.3,clearcoatRoughness:.3});
+ const n=70,im=new THREE.InstancedMesh(g,mat,n),m=new THREE.Matrix4();for(let i=0;i<n;i++){m.makeTranslation(-9+i*.5,0,0);im.setMatrixAt(i,m)}
+ im.receiveShadow=true;im.frustumCulled=false;belt.add(im);
+ const st=T.steel.clone();st.repeat.set(30,1);const rail=new THREE.MeshPhysicalMaterial({color:0xe8c88a,metalness:1,roughness:.24,roughnessMap:st});
+ scene.add(mesh(mg(new THREE.BoxGeometry(60,.16,.2),[mat4(12,.02,-1.09),mat4(12,.02,1.09)]),rail,0,0,0,false),mesh(new THREE.BoxGeometry(60,.1,2.2),new THREE.MeshStandardMaterial({color:0x050404,roughness:.9}),12,-.1,0,false))}
+
+// everything that rides past with the counter: one 16-unit tile, instanced four times
+const counter=new THREE.Group();scene.add(counter);
+function tile(geo,mat,items,col){const n=items.length,im=new THREE.InstancedMesh(geo,mat,n*4),t=new THREE.Matrix4(),c=new THREE.Color();
+ for(let k=0;k<4;k++)items.forEach((m,i)=>{t.makeTranslation(-16+k*16,0,0).multiply(m);im.setMatrixAt(k*n+i,t);if(col)im.setColorAt(k*n+i,c.set(col[i%col.length]))});
+ im.frustumCulled=false;counter.add(im);return im}
+const steamMat=new THREE.ShaderMaterial({transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide,uniforms:{t:{value:0}},
+ vertexShader:`varying vec2 v;varying float ph;void main(){v=uv;ph=instanceMatrix[3].x*1.7+instanceMatrix[0].x;gl_Position=projectionMatrix*modelViewMatrix*instanceMatrix*vec4(position,1.);}`,
+ fragmentShader:`precision highp float;varying vec2 v;varying float ph;uniform float t;
+ float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+ float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}
+ float fb(vec2 p){return n(p)*.5+n(p*2.1+3.)*.3+n(p*4.3+7.)*.2;}
+ void main(){vec2 p=v;float y=clamp(p.y,0.,1.);p.x+=(fb(vec2(y*2.2-t*.35+ph,ph))-.5)*.6*y;
+  float cx=(p.x-.5)/(.06+.2*y);float col=exp(-cx*cx);float d=fb(vec2(p.x*4.+ph,y*3.-t*.6))*fb(vec2(p.x*7.-ph,y*5.-t*.9+4.));
+  float a=col*smoothstep(0.,.1,y)*pow(1.-y,1.5)*d*d*9.;gl_FragColor=vec4(vec3(1.,.86,.66)*a,1.);}`});
+{const Y=.13,ledgeM=new THREE.MeshPhysicalMaterial({map:T.wood,roughness:.5,clearcoat:.4,clearcoatRoughness:.3,color:0xc89a78,envMapIntensity:.5});
+ counter.add(mesh(new THREE.BoxGeometry(64,.5,4.2),ledgeM,12,-.12,-3.3,false));
+ // back wall, painted: slats, shoji windows, noren, bottle shelf, and a backlit carved lattice along the bottom
+ const wall=(em)=>cvs(2048,512,(g,w,h)=>{sd=21;g.fillStyle=em?'#000':'#1c0d06';g.fillRect(0,0,w,h);
+  if(!em)for(let x=0;x<w;x+=34){g.fillStyle=`rgb(${rr(70,110)|0},${rr(34,52)|0},${rr(12,22)|0})`;g.fillRect(x,0,25,h)}
+  for(const[x0,x1]of[[90,640],[1130,1500]]){g.fillStyle=em?'#ffb866':'#f3d9a8';g.fillRect(x0,60,x1-x0,300);
+   const gr=g.createRadialGradient((x0+x1)/2,220,10,(x0+x1)/2,220,330);gr.addColorStop(0,em?'rgba(255,236,190,1)':'rgba(255,240,200,.6)');gr.addColorStop(1,'rgba(255,170,80,0)');g.fillStyle=gr;g.fillRect(x0,60,x1-x0,300);
+   g.fillStyle=em?'#000':'#24110a';for(let x=x0;x<=x1;x+=61)g.fillRect(x-3,60,6,300);for(let y=60;y<=360;y+=75)g.fillRect(x0,y-3,x1-x0,6)}
+  for(let i=0;i<5;i++){const x=700+i*82;g.fillStyle=em?'#03061a':'#1c2f86';g.fillRect(x,30,76,250+((i*37)%3)*8);
+   if(!em){g.strokeStyle='#e9e4d6';g.lineWidth=5;g.beginPath();g.arc(x+38,150,24,0,TAU);g.stroke();g.beginPath();g.arc(x+38,150,10,0,TAU);g.stroke()}}
+  g.fillStyle=em?'#000':'#2a140a';g.fillRect(660,22,470,12);
+  if(!em){const cs=['#2f6a3c','#e9e2d0','#7a2a12','#1c2f6a','#c8a24a','#111'];for(let x=1530;x<2040;x+=rr(34,60)){const hh=rr(50,120),ww=rr(18,30);g.fillStyle=cs[R()*cs.length|0];
+   g.beginPath();g.roundRect(x,372-hh,ww,hh,6);g.fill();g.fillRect(x+ww*.3,372-hh-16,ww*.4,18)}}
+  // lattice: hemp-leaf star pattern over glowing paper
+  const gr=g.createLinearGradient(0,380,0,512);gr.addColorStop(0,em?'#d86a10':'#f0a850');gr.addColorStop(1,em?'#f0a040':'#ffd090');g.fillStyle=gr;g.fillRect(0,380,w,132);
+  g.strokeStyle=em?'#000':'#3a1a08';g.lineWidth=7;g.beginPath();for(let x=0;x<=w;x+=64){g.moveTo(x,380);g.lineTo(x,512);g.moveTo(x,380);g.lineTo(x+64,512);g.moveTo(x+64,380);g.lineTo(x,512);g.moveTo(x,446);g.lineTo(x+64,446);
+   g.moveTo(x+32,380);g.lineTo(x,446);g.lineTo(x+32,512);g.lineTo(x+64,446);g.lineTo(x+32,380)}g.stroke();
+  g.fillStyle=em?'#000':'#2a140a';g.fillRect(0,370,w,14);
+ },!0,true);
+ const wm=new THREE.MeshStandardMaterial({map:wall(0),emissive:0xffffff,emissiveMap:wall(1),emissiveIntensity:1.05,roughness:.8});
+ wm.map.repeat.set(4,1);wm.emissiveMap.repeat.set(4,1);
+ counter.add(mesh(new THREE.PlaneGeometry(64,4.6),wm,12,2.4,-5.4,false));
+ // lanterns: red with gold bands and a drawn wave crest, gold with a red fish
+ const lt=(base,hi,band,ink,fishy)=>cvs(256,256,(g,w,h)=>{const gr=g.createLinearGradient(0,0,0,h);gr.addColorStop(0,base);gr.addColorStop(.5,hi);gr.addColorStop(1,base);g.fillStyle=gr;g.fillRect(0,0,w,h);
+  for(let y=6;y<h;y+=13){g.fillStyle='rgba(60,10,0,.25)';g.fillRect(0,y,w,2.5)}
+  g.fillStyle=band;g.fillRect(0,26,w,16);g.fillRect(0,214,w,16);
+  g.strokeStyle=g.fillStyle=ink;g.lineWidth=9;g.lineCap='round';for(const x of[64,192]){
+   if(fishy){g.beginPath();g.ellipse(x-6,128,34,17,0,0,TAU);g.fill();g.beginPath();g.moveTo(x+22,128);g.lineTo(x+48,106);g.lineTo(x+48,150);g.fill()}
+   else for(const r of[14,27,40]){g.beginPath();g.arc(x,150,r,Math.PI,TAU);g.stroke()}}});
+ const lg=lathe(Array.from({length:15},(_,i)=>{const a=i/14*Math.PI;return[.06+.4*Math.pow(Math.sin(a),.8),-.55*Math.cos(a)]}),24);
+ const lm=[lt('#c81c08','#ff6a26','#f2b23a','#ffd060',0),lt('#e89a2a','#ffe9a8','#b81a08','#b81a08',1)].map(t=>new THREE.MeshStandardMaterial({map:t,emissive:0xffffff,emissiveMap:t,emissiveIntensity:3.2,roughness:.9}));
+ const black=new THREE.MeshStandardMaterial({color:0x080504,roughness:.5}),LA=[[],[]],caps=[];
+ for(let i=0;i<5;i++){const x=i*3.2+(i%2)*.5,z=-3-(i%3)*.7,y=1.5+((i*7)%4)*.16,s=.85+(i%3)*.12;LA[i%2].push(mat4(x,y,z,i*2.1,s));caps.push(mat4(x,y,z,0,s))}
+ LA.forEach((a,i)=>tile(lg,lm[i],a));
+ tile(mg(new THREE.CylinderGeometry(.17,.17,.08,12),[mat4(0,.57,0),mat4(0,-.57,0)]),black,caps);tile(new THREE.CylinderGeometry(.012,.012,3,4).translate(0,2.1,0),black,caps);
+ tile(new THREE.CylinderGeometry(.045,.02,.34,6).translate(0,-.8,0),new THREE.MeshStandardMaterial({color:0xf2b23a,emissive:0xa86a10,roughness:.6}),caps);
+ // string of bulbs
+ tile(new THREE.SphereGeometry(.035,8,6),new THREE.MeshBasicMaterial({color:new THREE.Color(0xffb45a).multiplyScalar(4)}),Array.from({length:32},(_,i)=>mat4(i*.5,3.25-.5*Math.sin((i%8)/8*Math.PI),-4.6+.4*Math.sin(i*.4))));
+ // ice bed along the far rail: crushed ice, blocks of fish, lemons, shiso
+ sd=41;const ice=new THREE.MeshPhysicalMaterial({color:0xcfe8f8,roughness:.16,clearcoat:1,clearcoatRoughness:.14,flatShading:true,emissive:0x5a9ac8,emissiveIntensity:.35,envMapIntensity:1.6});
+ counter.add(mesh(new THREE.BoxGeometry(64,.2,.86),new THREE.MeshStandardMaterial({color:0xbfdcec,roughness:.5,emissive:0x4a7a98,emissiveIntensity:.4}),12,Y+.06,-1.68,false));
+ tile(new THREE.IcosahedronGeometry(1,0),ice,Array.from({length:900},()=>mat4(R()*16,Y+rr(.15,.21),rr(-2.07,-1.29),R()*6,rr(.025,.06),R()*6,R()*6)));
+ const saku=shape(rbox(14,4,8,6),(a,b,c,q)=>{q[0]=a*.62;q[1]=b*.11;q[2]=c*.24}),sk=(xs)=>xs.map(x=>mat4(x,Y+.36,-1.66+rr(-.08,.08),rr(-.3,.3),1,rr(-.12,.12),rr(-.1,.1)));
+ tile(saku,M.salmon,sk([1.1,9.4]));tile(saku,M.tuna,sk([4.3,12.6]));tile(saku,M.otoro,sk([6.9,14.6]));
+ const lem=lathe(Array.from({length:13},(_,i)=>{const a=i/12*Math.PI;return[.2*Math.pow(Math.sin(a),.8)+(i==1||i==11?.02:0),-.29*Math.cos(a)]}),24).rotateZ(Math.PI/2);
+ tile(lem,lemonMats[0],[2.6,3,7.9,10.9,11.3,15.5].map(x=>mat4(x,Y+.4,rr(-1.9,-1.5),R()*3,1,0,R())));
+ tile(G.slice,lemonMats,[2.2,5.6,8.4,13.6].map(x=>mat4(x,Y+.36,rr(-1.6,-1.4),R()*3,1,1.1,0)));
+ tile(G.leaf,M.leaf,[.2,1.9,3.5,5.4,6.2,8.6,10.2,12,13.8,15.2].map(x=>mat4(x,Y+.3,rr(-1.95,-1.45),R()*6,rr(.8,1.1),rr(-.5,.5),rr(-.3,.3))));
+ // patterned cups with tea and steam, plate stacks, soy bottles, jars
+ const cupT=cvs(256,128,(g,w,h)=>{g.fillStyle='#f4efe4';g.fillRect(0,0,w,h);g.strokeStyle='#1c3a8a';g.lineWidth=3;for(let r=0;r<4;r++)for(let x=(r%2)*16;x<w+32;x+=32)for(const q of[6,11,16]){g.beginPath();g.arc(x,96-r*16,q,Math.PI,TAU);g.stroke()}
+  g.fillStyle='#1c3a8a';g.fillRect(0,0,w,10);g.fillRect(0,104,w,5);g.fillStyle='#c8961e';g.fillRect(0,12,w,3)},true,true);cupT.repeat.set(4,1);
+ const cupG=lathe([[0,0],[.2,0],[.22,.03],[.27,.3],[.285,.52],[.265,.52],[.25,.3],[.2,.06],[0,.05]],28),cups=[[2.5,-2.5],[3.25,-2.95],[10.3,-2.6],[11.1,-2.4]];
+ tile(cupG,new THREE.MeshPhysicalMaterial({map:cupT,roughness:.3,clearcoat:.9,clearcoatRoughness:.15}),cups.map(c=>mat4(c[0],Y,c[1])),[0xffffff,0xbfe6c8]);
+ tile(new THREE.CircleGeometry(.255,20).rotateX(-Math.PI/2),new THREE.MeshStandardMaterial({color:0x7a8a16,roughness:.22,emissive:0x5a6a0a,emissiveIntensity:.5,envMapIntensity:.5}),cups.map(c=>mat4(c[0],Y+.45,c[1])));
+ tile(new THREE.PlaneGeometry(1.2,2.5).translate(0,1.25,0),steamMat,cups.flatMap(c=>[.5,2.1].map(a=>mat4(c[0],Y+.42,c[1],a))));
+ const st=[[],[],[],[]];for(let i=0;i<7;i++)st[(i*3)%4].push(mat4(5+((i*13)%5-2)*.012,Y+i*.062,-2.8,i));for(let i=0;i<5;i++)st[(i+1)%4].push(mat4(13.2,Y+i*.062,-3.2,i));
+ st.forEach((a,i)=>tile(G.plateLo,plateM[i],a));
+ const bots=[[7.3,-2.5],[1.3,-3.3],[14.6,-2.7]];
+ tile(lathe([[0,0],[.17,0],[.19,.05],[.19,.42],[.1,.58],[.065,.62],[.065,.78],[.085,.8],[.085,.86],[0,.87]],20),new THREE.MeshPhysicalMaterial({color:0x1a0803,roughness:.16,clearcoat:1,clearcoatRoughness:.14,metalness:.2}),bots.map(b=>mat4(b[0],Y,b[1])));
+ tile(new THREE.CylinderGeometry(.09,.09,.1,14).translate(0,.86,0),new THREE.MeshPhysicalMaterial({color:0xd21a0c,roughness:.3,clearcoat:1,clearcoatRoughness:.15}),bots.map(b=>mat4(b[0],Y,b[1])));
+ tile(lathe([[0,0],[.24,0],[.36,.12],[.38,.3],[.3,.46],[.2,.5],[.22,.54],[.06,.6],[.05,.66],[0,.67]],24),new THREE.MeshPhysicalMaterial({color:0xa5140c,roughness:.25,clearcoat:1,clearcoatRoughness:.15}),[mat4(.2,Y,-2.9),mat4(8.6,Y,-3.3)]);
+ // near counter edge with chopsticks and soy dishes
+ counter.add(mesh(new THREE.BoxGeometry(64,.4,4),new THREE.MeshPhysicalMaterial({map:T.wood,roughness:.4,clearcoat:.4,clearcoatRoughness:.3,color:0xc8a080}),12,-.5,3.3,false));
+ const lac=new THREE.MeshPhysicalMaterial({color:0x0c0808,roughness:.3,clearcoat:1,clearcoatRoughness:.14}),y=-.3,stick=new THREE.CylinderGeometry(.022,.035,2.3,8).rotateZ(Math.PI/2);
+ tile(stick,new THREE.MeshPhysicalMaterial({color:0xa5140c,roughness:.3,clearcoat:1,clearcoatRoughness:.14}),[4.2,12.2].flatMap(x=>[mat4(x,y+.075,1.75,.12,1,0,-.03),mat4(x,y+.075,1.86,-.05,1,0,-.03)]));
+ tile(shape(rbox(6,4,6,4),(a,b,c,q)=>{q[0]=a*.16;q[1]=b*.05;q[2]=c*.09}),plateM[3],[5.05,13.05].map(x=>mat4(x,y+.03,1.8)));
+ tile(G.plate,lac,[6.8,14.8].map(x=>mat4(x,y,1.95,0,.5)));
+ tile(new THREE.CircleGeometry(.27,20).rotateX(-Math.PI/2),new THREE.MeshPhysicalMaterial({color:0x1a0803,roughness:.15,clearcoat:1,clearcoatRoughness:.13}),[6.8,14.8].map(x=>mat4(x,y+.055,1.95)))}
+
+/* ---------- plates ---------- */
+const MENUS=[['Omakase',['salmon','ikura','tuna','ebi','tamago','tekka','otoro','kappa','ebi']],['Salmon & Roe',['salmon','ikura','ebi']],['Tuna Flight',['tuna','otoro','tekka']],['Garden & Egg',['tamago','kappa','ebi','tamago','kappa','salmon']]];
+let menu=0;const NP=18,SP=1.72,PER=NP*SP,plates=[];
+for(let i=0;i<NP;i++){const g=new THREE.Group(),tilt=new THREE.Group(),spin=new THREE.Group(),pm=mesh(G.plate,plateM[0]);
+ g.add(tilt);tilt.add(spin);spin.add(pm);scene.add(g);spin.rotation.y=rr(-.25,.25);
+ plates.push({g,tilt,spin,pm,i,food:null,kind:'',rot0:spin.rotation.y,lift:-1,swap:1,x:0})}
+function setFood(p){const list=MENUS[menu][1],kind=list[p.i%list.length];if(p.food)p.spin.remove(p.food);sd=p.i*97+menu*13+5;
+ p.kind=kind;p.food=food(kind);p.spin.add(p.food);p.pm.material=plateM[KIND[kind][1]]}
+plates.forEach(setFood);
+
+/* ---------- post: depth of field + grade ---------- */
+const rt=new THREE.WebGLRenderTarget(4,4,{type:THREE.HalfFloatType,samples:4,depthTexture:new THREE.DepthTexture(4,4)});
+const rtH=new THREE.WebGLRenderTarget(4,4,{type:THREE.HalfFloatType,depthBuffer:false}),rtB=rtH.clone();
+const HEAD=`precision highp float;varying vec2 v;uniform sampler2D tC,tD,tH;uniform vec2 res;uniform float foc,K,fade;
+ const float NR=.3,FR=80.,RM=15.;
+ float vz(vec2 u){float d=texture2D(tD,u).x;return NR*FR/(FR-d*(FR-NR));}
+ // signed blur radius in pixels (+ behind focus), with a generous sharp zone around the focal plane
+ float coc(vec2 u,float sc){float s=(1.-foc/vz(u))*K;return sign(s)*min(max(abs(s)-2.4,0.),RM)*sc;}`,VS=`varying vec2 v;void main(){v=uv;gl_Position=vec4(position.xy,0.,1.);}`;
+const U={tC:{value:rt.texture},tD:{value:rt.depthTexture},tH:{value:null},res:{value:new THREE.Vector2()},foc:{value:4},K:{value:20},fade:{value:0}};
+const pm=f=>new THREE.ShaderMaterial({depthTest:false,depthWrite:false,uniforms:U,vertexShader:VS,fragmentShader:HEAD+f});
+// 1: half-res prefilter with highlight clamp, blur radius in alpha
+const dsm=pm(`void main(){vec2 e=.5/res;vec3 c=min(texture2D(tC,v+e).rgb,vec3(9.))+min(texture2D(tC,v-e).rgb,vec3(9.))+min(texture2D(tC,v+vec2(e.x,-e.y)).rgb,vec3(9.))+min(texture2D(tC,v+vec2(-e.x,e.y)).rgb,vec3(9.));
+  float sc=res.y/720.;gl_FragColor=vec4(c*.25,coc(v,sc)/(RM*sc));}`);
+// 2: scatter-as-gather disc blur; alpha carries coverage so near blur spreads over sharp pixels
+const blur=pm(`const int N=22;
+ void main(){float sc=res.y/720.,Rm=RM*sc;vec4 c=texture2D(tH,v);float cs=c.a*Rm,cc=abs(cs);vec3 acc=c.rgb;float tot=1.,ca=cc;
+  for(int i=0;i<N;i++){float fi=float(i)+.5,r=sqrt(fi/float(N))*Rm,th=fi*2.39996;vec4 s=texture2D(tH,v+vec2(cos(th),sin(th))*r/res);
+   float ss=s.a*Rm,sr=abs(ss);if(ss>cs)sr=min(sr,cc*2.);
+   float m=smoothstep(r-1.5,r+1.5,sr);acc+=mix(acc/tot,s.rgb,m);ca+=mix(ca/tot,sr,m);tot+=1.;}
+  gl_FragColor=vec4(acc/tot,ca/tot/Rm);}`);
+// 3: composite, sharpen what is in focus, grade
+const post=pm(`vec3 aces(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
+ void main(){float sc=res.y/720.,Rm=RM*sc;float cc=abs(coc(v,sc));vec2 e=1.6/res,o=1./res;
+  vec4 h=texture2D(tH,v)*.36+(texture2D(tH,v+e)+texture2D(tH,v-e)+texture2D(tH,v+vec2(e.x,-e.y))+texture2D(tH,v+vec2(-e.x,e.y)))*.16;
+  float f=smoothstep(.3*sc,2.6*sc,max(cc,h.a*Rm));
+  vec3 s0=min(texture2D(tC,v).rgb,vec3(9.)),sb=(texture2D(tC,v+vec2(o.x,0.)).rgb+texture2D(tC,v-vec2(o.x,0.)).rgb+texture2D(tC,v+vec2(0.,o.y)).rgb+texture2D(tC,v-vec2(0.,o.y)).rgb)*.25;
+  s0=max(s0+clamp(s0-min(sb,vec3(9.)),-.1,.1)*.4,0.);
+  vec3 c=mix(s0,h.rgb,f)*1.0;c=aces(c);c=pow(c,vec3(1.02,1.05,1.1));
+  vec2 q=v-.5;c*=1.-dot(q,q)*.55;c+=(fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5)/255.;
+  gl_FragColor=vec4(pow(max(c,0.),vec3(1./2.2))*fade,1.);}`);
+const pScene=new THREE.Scene(),pCam=new THREE.OrthographicCamera(-1,1,1,-1,0,1);const quad=new THREE.Mesh(new THREE.PlaneGeometry(2,2),post);quad.frustumCulled=false;pScene.add(quad);
+
+/* ---------- view ---------- */
+let W=1,H=1,scale=1,maxScale=1;const FLOOR=.8;
+function fit(){W=innerWidth;H=innerHeight;maxScale=Math.min(devicePixelRatio||1,2,Math.sqrt(1.25e6/(W*H)));scale=Math.min(Math.max(scale,FLOOR),Math.max(FLOOR,maxScale));apply();cam.aspect=W/H;cam.fov=W<H?48:35;cam.updateProjectionMatrix()}
+function apply(){renderer.setPixelRatio(scale);renderer.setSize(W,H,false);const w=Math.round(W*scale),h=Math.round(H*scale);rt.setSize(w,h);rtH.setSize(w>>1,h>>1);rtB.setSize(w>>1,h>>1);U.res.value.set(w,h)}
+addEventListener('resize',fit);scale=9;fit();
+
+/* ---------- input ---------- */
+let yawT=0,pitT=0,yaw=0,pit=0,boost=0,px=0,py=0,down=null,lastIn=-99,mx=0,my=0;
+const cap=document.getElementById('cap'),ray=new THREE.Raycaster(),v2=new THREE.Vector2(),v3=new THREE.Vector3();
+cv.addEventListener('pointerdown',e=>{down={x:e.clientX,y:e.clientY,m:0};px=e.clientX;py=e.clientY;cv.setPointerCapture(e.pointerId);cv.classList.add('drag')});
+cv.addEventListener('pointermove',e=>{const dx=e.clientX-px,dy=e.clientY-py;px=e.clientX;py=e.clientY;mx=e.clientX/W-.5;my=e.clientY/H-.5;
+ if(down){down.m+=Math.hypot(dx,dy);if(down.m>=5){yawT=Math.max(-.2,Math.min(.8,yawT-dx*.004));pitT=Math.max(-.2,Math.min(.4,pitT+dy*.003))}}
+ else{boost=Math.min(4,boost+Math.hypot(dx,dy)*.012)}lastIn=now});
+const up2=e=>{cv.classList.remove('drag');if(down&&down.m<5)pick(e.clientX,e.clientY);down=null};
+cv.addEventListener('pointerup',up2);cv.addEventListener('pointercancel',()=>{down=null;cv.classList.remove('drag')});
+function pick(x,y){v2.set(x/W*2-1,-(y/H)*2+1);ray.setFromCamera(v2,cam);let best=null,bd=1e9;
+ for(const p of plates){v3.set(p.x,.25,0);const d=ray.ray.distanceToPoint(v3),t=v3.sub(ray.ray.origin).length();if(d<.9&&t<bd){bd=t;best=p}}
+ if(best)lift(best);lastIn=now}
+function lift(p){if(plates.some(q=>q.lift>=0))return;p.lift=0;cap.textContent=KIND[p.kind][0];cap.classList.add('on')}
+const mb=document.getElementById('menu');
+mb.addEventListener('click',()=>{menu=(menu+1)%MENUS.length;mb.lastElementChild.textContent=MENUS[menu][0];plates.forEach(p=>{p.swap=-Math.max(0,p.x+4)*.045});lastIn=now});
+
+/* ---------- loop ---------- */
+const TGT=new THREE.Vector3(1.9,.3,-.3),OFF=new THREE.Vector3(-3.5,1.0,2.1),focus=new THREE.Vector3(1.5,.3,0),cp=new THREE.Vector3(),ct=new THREE.Vector3(),ax=new THREE.Vector3(),UP=new THREE.Vector3(0,1,0);
+let fol=.3,now=0,last=performance.now(),t0=last,off=PER-1.75,ride=0,slow=1,acc=0,nf=0,nextAuto=9;
+const sp=reduce?.25:1;
+function frame(ts){requestAnimationFrame(frame);const dt=Math.min(30,(ts-last)/1000);last=ts;now=(ts-t0)/1000;
+ // adaptive resolution with hysteresis
+ acc+=dt;nf++;if(nf>=45){const a=acc/nf;acc=nf=0;let s=scale;if(a>.0225)s=Math.max(FLOOR,scale*.9);else if(a<.0155&&scale<maxScale)s=Math.min(maxScale,scale*1.07);if(s!=scale){scale=s;apply()}}
+ const lifted=plates.find(p=>p.lift>=0);
+ slow+=((lifted?.1:1)-slow)*Math.min(1,dt*4);boost*=Math.exp(-dt*1.6);
+ off+=(.2+.3*sst(5.5,8.5,now)+boost)*slow*sp*dt;ride+=.16*slow*sp*dt;
+ belt.position.x=-(off%.5);counter.position.x=-(ride%16);steamMat.uniforms.t.value=now*sp;
+ let hero=lifted,hd=1e9;
+ for(const p of plates){p.x=((p.i*SP-off)%PER+PER+8)%PER-8;p.g.position.x=p.x;
+  if(!lifted){const d=Math.abs(p.x-1.2);if(d<hd){hd=d;hero=p}}
+  if(p.swap<1){p.swap+=dt*2.2;if(p.swap>=.5&&p.swapDone!==menu){setFood(p);p.swapDone=menu}
+   const s=p.swap<0?1:p.swap<.5?1-sst(0,.5,p.swap):sst(.5,.8,p.swap);if(p.food)p.food.scale.setScalar(Math.max(.001,s))}
+  // real grains only where the lens can resolve them; the baked body carries the rest
+  if(p.food)p.food.userData.gr.visible=p.x>-2.3&&p.x<3.7||p.lift>=0;
+  if(p.lift>=0){p.lift+=dt/3.4;const q=p.lift,b=sst(0,.22,q)*(1-sst(.8,1,q));p.g.position.y=.62*b;p.spin.rotation.y=p.rot0+TAU*sst(.06,.94,q);
+   ax.set(cam.position.x-p.x,0,cam.position.z).normalize();ax.crossVectors(UP,ax);p.tilt.quaternion.setFromAxisAngle(ax,.42*b);
+   if(q>=1){p.lift=-1;p.g.position.y=0;p.spin.rotation.y=p.rot0;p.tilt.quaternion.identity();cap.classList.remove('on')}}}
+ if(!reduce&&now>nextAuto&&!lifted){if(now-lastIn>6&&hero&&hero.x>.6&&hero.x<1.7){lift(hero);nextAuto=now+12}}
+ // rack focus follows the hero plate
+ const fk=Math.min(1,dt*3.2);focus.x+=(hero.x-focus.x)*fk;focus.y+=(.28+hero.g.position.y-focus.y)*fk;
+ yaw+=(yawT-yaw)*Math.min(1,dt*5);pit+=(pitT-pit)*Math.min(1,dt*5);
+ const port=W<H,k=port?1.45:1;
+ fol+=((lifted?.8:.3)-fol)*Math.min(1,dt*3);ct.copy(TGT);ct.x+=(focus.x-1.5)*fol;ct.y+=(focus.y-.28)*.5+(port?.25:0);
+ cp.copy(OFF).multiplyScalar(k);cp.applyAxisAngle(UP,yaw+mx*.05+Math.sin(now*.23)*.02);
+ const hlen=Math.hypot(cp.x,cp.z),el=Math.atan2(cp.y,hlen)+pit+my*.02,len=cp.length();cp.y=Math.sin(el)*len;const hs=Math.cos(el)*len/hlen;cp.x*=hs;cp.z*=hs;
+ cam.position.copy(ct).add(cp);cam.lookAt(ct);cam.updateMatrixWorld();
+ v3.copy(focus).applyMatrix4(cam.matrixWorldInverse);U.foc.value=-v3.z;U.K.value=port?11:14;
+ U.fade.value=sst(0,.9,now);
+ renderer.setRenderTarget(rt);renderer.render(scene,cam);
+ quad.material=dsm;renderer.setRenderTarget(rtH);renderer.render(pScene,pCam);U.tH.value=rtH.texture;quad.material=blur;renderer.setRenderTarget(rtB);renderer.render(pScene,pCam);U.tH.value=rtB.texture;quad.material=post;renderer.setRenderTarget(null);renderer.render(pScene,pCam);}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

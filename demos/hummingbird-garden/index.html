@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hummingbird Garden — Three Wonders</title>
+<meta name="demo:title" content="Hummingbird Garden">
+<meta name="demo:description" content="Iridescent hummingbirds hover at trumpet flowers in slow motion, gorgets flashing as the view turns, dew and pollen in the light.">
+<meta name="demo:tags" content="Iridescence, Procedural Animation">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-22">
+<style>
+html,body{margin:0;height:100%;background:#010806;overflow:hidden}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#fff}
+canvas{display:block;position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}
+.ui{position:fixed;pointer-events:none;text-shadow:0 1px 10px rgba(0,0,0,.85),0 0 3px rgba(0,0,0,.9)}
+#back{left:18px;top:16px;font-size:14px;letter-spacing:.06em;color:#fff;opacity:.85;text-decoration:none;pointer-events:auto}
+#back:hover{opacity:1}
+#ttl{left:24px;bottom:50px;font-weight:200;letter-spacing:.4em;text-transform:uppercase;font-size:clamp(18px,3.2vw,42px);opacity:.92;white-space:nowrap}
+#hint{left:26px;bottom:26px;font-size:12px;letter-spacing:.04em;opacity:.6}
+#mode{position:fixed;right:20px;bottom:22px;pointer-events:auto;cursor:pointer;background:rgba(4,14,10,.55);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:20px;padding:9px 16px;font:500 12px/1 system-ui,sans-serif;letter-spacing:.2em;text-transform:uppercase;opacity:.88;backdrop-filter:blur(4px)}
+#mode:hover{opacity:1;border-color:rgba(255,255,255,.65)}
+#mode i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#ffd36a;margin-right:9px;box-shadow:0 0 8px #ffb030;vertical-align:1px}
+#mode.rt i{background:#ff5a7a;box-shadow:0 0 8px #ff2a5a}
+@media(max-width:600px){#ttl{bottom:106px;left:18px;letter-spacing:.3em}#hint{bottom:64px;left:19px;right:16px;font-size:11px;line-height:1.5}#mode{right:auto;left:18px;bottom:18px}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="ttl" class="ui">Hummingbird Garden</div>
+<div id="hint" class="ui">Move to call a bird · click a bud to bloom it · drag to turn the light on their throats</div>
+<button id="mode" aria-label="Toggle slow motion or real time"><i></i><span>Slow motion</span></button>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const V3=THREE.Vector3,clamp=THREE.MathUtils.clamp,lerp=THREE.MathUtils.lerp,TAU=Math.PI*2;
+let seed=7;const rnd=()=>{seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+const rr=(a,b)=>a+(b-a)*rnd();
+const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const canvas=document.getElementById('c');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:false,powerPreference:'high-performance'});
+renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=.95;
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(34,1,.1,60);
+
+/* ---------------- shared shader chunks ---------------- */
+const U={uT:{value:0},uSun:{value:new V3(-.5,.66,.5).normalize()}};
+const SWAY=`uniform float uT;
+vec3 sway(vec3 w){return vec3(sin(uT*.9+w.y*.7+w.x*.4)*.035+sin(uT*.43+w.x*.9)*.03,sin(uT*.6+w.x*.8+w.z)*.02,cos(uT*.7+w.y*.6+w.z)*.03);}`;
+const swayJS=(w,t,o)=>o.set(Math.sin(t*.9+w.y*.7+w.x*.4)*.035+Math.sin(t*.43+w.x*.9)*.03,Math.sin(t*.6+w.x*.8+w.z)*.02,Math.cos(t*.7+w.y*.6+w.z)*.03);
+const VS=SWAY+`
+attribute vec3 aRnd;
+varying vec3 vN,vW,vL,vRnd;varying vec2 vUv;
+void main(){
+#ifdef USE_INSTANCING
+ mat4 m=modelMatrix*instanceMatrix;
+#else
+ mat4 m=modelMatrix;
+#endif
+ vec4 w=m*vec4(position,1.);
+#ifdef SWAY
+ w.xyz+=sway(w.xyz);
+#endif
+ vW=w.xyz;vL=position;vUv=uv;vRnd=aRnd;vN=normalize(mat3(m)*normal);
+ gl_Position=projectionMatrix*viewMatrix*w;}`;
+const FC=`uniform vec3 uSun;uniform float uT;
+varying vec3 vN,vW,vL,vRnd;varying vec2 vUv;
+float h1(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+vec3 env(vec3 d){vec3 e=mix(vec3(.008,.04,.025),vec3(.12,.3,.22),smoothstep(-.35,.7,d.y));
+ float s=max(dot(d,uSun),0.);e+=vec3(1.,.8,.5)*(pow(s,30.)*1.2+pow(s,700.)*40.);
+ e+=vec3(.9,.25,.2)*.25*smoothstep(.6,1.,sin(d.x*5.+1.)*sin(d.y*4.+d.z*3.));return e;}
+vec3 shade(vec3 alb,vec3 N,vec3 V,float gloss,float spec,vec3 trans){
+ float nl=dot(N,uSun);vec3 sun=vec3(1.,.83,.58)*2.3;
+ vec3 amb=mix(vec3(.025,.07,.035),vec3(.15,.25,.3),N.y*.5+.5);
+ vec3 c=alb*(max(nl,0.)*sun+amb)+trans*sun*max(-nl,0.);
+ vec3 H=normalize(uSun+V);
+ c+=sun*spec*pow(max(dot(N,H),0.),gloss)*step(0.,nl);
+ float fr=pow(1.-max(dot(N,V),0.),4.);
+ c+=env(reflect(-V,N))*fr*spec*2.+vec3(1.,.75,.4)*fr*.12*(alb+.05)*8.*smoothstep(-.6,.3,N.y+N.x*-.5);
+ return c;}
+float coc(){float d=vW.z-.3;return d>0.?smoothstep(1.1,3.,d):-smoothstep(.62,2.6,-d);}
+vec3 fogit(vec3 c){return mix(c,vec3(.014,.07,.05),smoothstep(-.7,-4.6,vW.z)*.72);}
+`;
+const KEEPA={transparent:true,depthWrite:false,blending:THREE.CustomBlending,blendSrc:THREE.SrcAlphaFactor,blendDst:THREE.OneMinusSrcAlphaFactor,blendSrcAlpha:THREE.ZeroFactor,blendDstAlpha:THREE.OneFactor};
+const mat=(frag,o={})=>new THREE.ShaderMaterial({uniforms:{uT:U.uT,uSun:U.uSun,...(o.uniforms||{})},vertexShader:o.vs||VS,fragmentShader:FC+frag,defines:o.sway?{SWAY:1}:{},side:THREE.DoubleSide,...(o.transparent?KEEPA:{})});
+
+/* ---------------- background: bokeh foliage + sun ---------------- */
+const bgMat=new THREE.ShaderMaterial({uniforms:{uT:U.uT,uA:{value:1},uCam:{value:new THREE.Vector2()}},depthTest:false,depthWrite:false,
+vertexShader:`varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,1.,1.);}`,
+fragmentShader:`varying vec2 vUv;uniform float uT,uA;uniform vec2 uCam;
+float h1(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+vec2 h2(vec2 p){return fract(sin(vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3))))*43758.5453);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+1.),f.x),f.y);}
+vec3 bokeh(vec2 p,float sc,float sd,float br){p=p*sc+sd*17.3;vec2 ip=floor(p-.5);vec3 acc=vec3(0.);
+ for(int j=0;j<=1;j++)for(int i=0;i<=1;i++){vec2 c=ip+vec2(float(i),float(j));float k=h1(c*1.7+sd+3.);if(k<.42)continue;
+  vec2 r=h2(c+sd);vec2 q=p-c-.5-(r-.5)*.5;float rad=.2+.3*h1(c+9.+sd);float d=length(q)/rad;
+  float disc=smoothstep(1.,.84,d)*(.5+.5*smoothstep(.45,1.,d));
+  float hh=h1(c+5.3);vec3 col=mix(vec3(.25,.85,.22),vec3(1.,.78,.28),hh);
+  col=mix(col,vec3(.12,.7,.7),step(.78,h1(c+2.2)));col=mix(col,vec3(1.,.2,.32),step(.9,h1(c+7.7)));
+  float tw=.62+.38*sin(uT*(.4+r.x)+r.y*6.28);acc+=col*disc*tw*(k-.42)*br;}return acc;}
+void main(){vec2 p=(vUv-.5)*vec2(uA,1.)+uCam*vec2(.4,.28);
+ vec3 c=mix(vec3(.003,.022,.018),vec3(.012,.085,.075),smoothstep(-.6,.6,p.y));
+ float n=vn(p*1.5+3.)+.5*vn(p*3.9+7.);
+ c+=vec3(.012,.07,.025)*n*n;c+=vec3(.0,.035,.06)*vn(p*1.1+20.);
+ vec2 sp=p-vec2(-.4*uA,.46);float sd=length(sp);
+ c+=vec3(1.,.66,.25)*(.11*exp(-sd*2.6)+.34*exp(-sd*8.));
+ float ang=atan(sp.y,sp.x);float ray=vn(vec2(ang*8.,uT*.07))*vn(vec2(ang*21.+4.,uT*.04+1.));
+ c+=vec3(1.,.82,.42)*ray*.3*exp(-sd*1.5)*smoothstep(.02,.3,sd);
+ float sw=exp(-sd*1.25);
+ c+=bokeh(p,1.7,1.,.16+.6*sw)+bokeh(p,3.,2.,.13+.55*sw)+bokeh(p,5.2,3.,.1+.5*sw);
+ gl_FragColor=vec4(c,-9.);}`});
+const bg=new THREE.Mesh(new THREE.PlaneGeometry(2,2),bgMat);bg.frustumCulled=false;bg.renderOrder=-10;scene.add(bg);
+
+/* ---------------- plants ---------------- */
+const vines=[
+ [[-4.6,2.5,-.8],[-3.3,2.0,-.3],[-2.45,1.3,.1],[-1.95,.55,.3]],
+ [[4.8,-2.3,-.9],[3.5,-1.7,-.5],[2.7,-1.15,-.2],[2.3,-.45,-.05]],
+ [[3.8,3.0,-2.2],[2.4,2.3,-1.9],[1.4,1.8,-1.7],[.8,1.25,-1.5]],
+ [[-4.2,-2.7,-1.6],[-2.9,-2.0,-1.3],[-2.0,-1.55,-1.1],[-1.25,-1.05,-1.0]],
+ [[1.0,-3.2,.9],[.55,-2.2,1.0],[.25,-1.65,.9],[.18,-1.3,.8]],
+ [[-1.6,3.4,.1],[-1.0,2.5,.3],[-.55,1.9,.2],[-.3,1.5,.15]],
+ [[1.5,-4.2,-.6],[.3,-3.4,-.4],[-.5,-2.9,-.3],[-.9,-2.45,-.2]],
+ [[-3.0,4.4,-.9],[-1.9,3.7,-.6],[-1.1,3.2,-.5],[-.7,2.75,-.4]],
+ [[5.2,1.0,-2.7],[3.9,1.55,-2.5],[2.9,1.4,-2.35],[2.3,.95,-2.2]],
+];
+const heroDir=[[1,.05,.22],[-1,.12,.3],[-.9,-.25,.35],[.9,.2,.4],[.25,.9,.4],[.3,-.85,.45],[.8,.3,.5],[.5,-.7,.5],[-.8,-.3,.5]];
+const TINTS=[[1,.2,.05],[.95,.04,.3],[1,.34,.03],[1,.2,.05],[.95,.04,.3],[.42,.07,.9],[.95,.04,.3],[.42,.07,.9],[1,.2,.05]];
+const F=[];const leafM=[],leafR=[],dewM=[],dewR=[];
+const M4=()=>new THREE.Matrix4();
+const leafP=(s,w)=>{const wd=.25*Math.pow(Math.sin(Math.PI*Math.pow(s,.7)),.9);return new V3(s*.85,.35*Math.abs(w)*wd-.22*s*s+.02*Math.sin(s*9+w*3),w*wd)};
+const stemMat=mat(`void main(){vec3 N=normalize(vN),V=normalize(cameraPosition-vW);
+ vec3 a=mix(vec3(.07,.13,.03),vec3(.16,.06,.05),.5+.5*sin(vUv.x*40.+vUv.y*6.));
+ gl_FragColor=vec4(fogit(shade(a,N,V,20.,.15,vec3(0.))),coc());}`,{sway:1});
+vines.forEach((pts,vi)=>{
+ const cv=new THREE.CatmullRomCurve3(pts.map(p=>new V3(...p)));
+ scene.add(new THREE.Mesh(new THREE.TubeGeometry(cv,48,.03,6),stemMat));
+ for(let t=.1,k=0;t<.97;t+=rr(.055,.085),k++){
+  const P=cv.getPoint(t),T=cv.getTangent(t),side=new V3().crossVectors(T,new V3(0,0,1)).normalize().multiplyScalar(k%2?1:-1);
+  const X=side.add(T.clone().multiplyScalar(.4)).add(new V3(rr(-.3,.3),rr(-.3,.3),rr(-.1,.4))).normalize();
+  const Ya=new V3(rr(-.4,.4),.45+rr(-.3,.3),1),Z=new V3().crossVectors(X,Ya).normalize(),Y=new V3().crossVectors(Z,X);
+  const s=rr(.65,1.25),m=M4().makeBasis(X,Y,Z).scale(new V3(s,s,s)).setPosition(P);
+  leafM.push(m);leafR.push(rnd(),rnd(),rnd());
+  const nd=rnd()<.75?Math.floor(rr(1,4)):0;
+  for(let i=0;i<nd;i++){const lp=leafP(rr(.15,.85),rr(-.6,.6)),r=rr(.016,.036)/s;
+   lp.y+=r*.55;dewM.push(m.clone().multiply(M4().compose(lp,new THREE.Quaternion(),new V3(r,r*.72,r))));dewR.push(rnd(),rnd(),rnd())}
+ }
+ const P=cv.getPoint(1),T=cv.getTangent(1).normalize();
+ const e1=new V3().crossVectors(T,new V3(0,0,1)).normalize(),e2=new V3().crossVectors(T,e1);
+ const n=vi<2?5:4,ph=rnd()*TAU;
+ for(let i=0;i<n;i++){
+  let d=i?T.clone().multiplyScalar(.5).addScaledVector(e1,Math.cos(ph+i*TAU/(n-1))*.9).addScaledVector(e2,Math.sin(ph+i*TAU/(n-1))*.9).add(new V3(0,0,.35)).normalize():new V3(...heroDir[vi]).normalize();
+  if(i&&d.dot(new V3(...heroDir[vi]).normalize())>.8)d.add(new V3(0,-.8,.3)).normalize();
+  const s=rr(.78,.92),open=i<2||(i==2&&vi%2==0);
+  const f={base:P.clone().addScaledVector(d,.03),d,s,q:new THREE.Quaternion().setFromUnitVectors(new V3(0,1,0),d),b:open?1:0,bT:open?1:0,bv:0,tint:TINTS[vi],bird:null,
+   feed:Math.abs(d.y)<.5&&d.z>-.2&&P.z>-2,mouth:new V3(),m:M4(),seed:rnd()};
+  f.m.compose(f.base,f.q,new V3(s,s,s));f.mouth.copy(f.base).addScaledVector(d,.76*s);F.push(f);
+ }
+});
+/* leaves */
+{const NS=14,NW=8,pos=[],uv=[],idx=[];
+ for(let i=0;i<=NS;i++)for(let j=0;j<=NW;j++){const s=i/NS,w=j/NW*2-1,p=leafP(s,w);pos.push(p.x,p.y,p.z);uv.push(s,w)}
+ for(let i=0;i<NS;i++)for(let j=0;j<NW;j++){const a=i*(NW+1)+j,b=a+NW+1;idx.push(a,b,a+1,a+1,b,b+1)}
+ const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));g.setIndex(idx);g.computeVertexNormals();
+ g.setAttribute('aRnd',new THREE.InstancedBufferAttribute(new Float32Array(leafR),3));
+ const m=mat(`void main(){vec3 N=normalize(vN),V=normalize(cameraPosition-vW);if(dot(N,V)<0.)N=-N;
+ float s=vUv.x,w=abs(vUv.y);
+ float mid=smoothstep(.07,.0,w)*smoothstep(1.,.6,s);
+ float sv=smoothstep(.82,1.,sin((s*11.-w*2.6)*6.2832*.5+vRnd.x*3.)*.5+.5)*smoothstep(.02,.2,w)*smoothstep(1.,.75,w);
+ float cell=h1(floor(vec2(s*60.,vUv.y*24.)));
+ vec3 a=mix(vec3(.012,.085,.028),vec3(.05,.22,.04),vRnd.y)*(.85+.3*cell);
+ a=mix(a,vec3(.2,.42,.12),mid*.8+sv*.45);a*=.45+.55*smoothstep(0.,.25,s);
+ N=normalize(N+vec3(sv-.5*mid)*.12);
+ vec3 c=shade(a,N,V,110.,.3,vec3(.3,.55,.04)*(1.-mid*.5));
+ gl_FragColor=vec4(fogit(c),coc());}`,{sway:1});
+ const im=new THREE.InstancedMesh(g,m,leafM.length);leafM.forEach((x,i)=>im.setMatrixAt(i,x));im.frustumCulled=false;scene.add(im);
+}
+/* dew */
+{const g=new THREE.SphereGeometry(1,14,10);g.setAttribute('aRnd',new THREE.InstancedBufferAttribute(new Float32Array(dewR),3));
+ const m=mat(`void main(){vec3 N=normalize(vN),V=normalize(cameraPosition-vW);
+ float ndv=max(dot(N,V),0.);vec3 R=refract(-V,N,.75);
+ float ca=pow(max(dot(N,normalize(V*.9-uSun)),0.),2.5);
+ vec3 c=vec3(.025,.11,.03)+vec3(.6,1.,.25)*ca*1.5+env(-R)*vec3(.5,.9,.5)*.4;
+ float fr=.04+.96*pow(1.-ndv,5.);c=mix(c,env(reflect(-V,N)),fr);
+ c+=vec3(1.,.92,.75)*pow(max(dot(N,normalize(uSun+V)),0.),300.)*26.+vec3(.7,.85,1.)*pow(max(dot(N,normalize(vec3(.5,.6,.6)+V)),0.),500.)*5.;
+ gl_FragColor=vec4(fogit(c),coc());}`,{sway:1});
+ const im=new THREE.InstancedMesh(g,m,dewM.length);dewM.forEach((x,i)=>im.setMatrixAt(i,x));im.frustumCulled=false;scene.add(im);
+}
+/* trumpet flowers: shape is computed in the vertex shader from the bloom amount */
+const NF=F.length,aB=new THREE.InstancedBufferAttribute(new Float32Array(NF),1);aB.setUsage(THREE.DynamicDrawUsage);
+let flowerIM;
+{const NU=30,NT=60,pos=[],uv=[],idx=[];
+ for(let i=0;i<=NU;i++)for(let j=0;j<=NT;j++){pos.push(0,0,0);uv.push(j/NT,i/NU)}
+ for(let i=0;i<NU;i++)for(let j=0;j<NT;j++){const a=i*(NT+1)+j,b=a+NT+1;idx.push(a,b,a+1,a+1,b,b+1)}
+ const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));g.setIndex(idx);
+ g.setAttribute('aB',aB);
+ g.setAttribute('aTint',new THREE.InstancedBufferAttribute(new Float32Array(F.flatMap(f=>f.tint)),3));
+ g.setAttribute('aSeed',new THREE.InstancedBufferAttribute(new Float32Array(F.map(f=>f.seed)),1));
+ const m=mat(`varying float vB;varying vec3 vTint;
+ void main(){vec3 N=normalize(vN),V=normalize(cameraPosition-vW);float u=vUv.y,th=vUv.x*6.2832;
+ float inside=step(dot(N,V),0.);if(inside>.5)N=-N;
+ float t=clamp((u-.6)/.4,0.,1.);float lob=pow(abs(cos(2.5*th)),.7);
+ vec3 tint=vTint;vec3 deep=tint*vec3(.55,.25,.3);
+ vec3 a=mix(deep,tint,smoothstep(.1,.75,u));
+ a=mix(a,mix(tint,vec3(1.,.55,.2),.35),.25*sin(th*5.)*.5+.25);
+ float streak=pow(abs(sin(th*20.+sin(u*9.))),6.);
+ vec3 inA=mix(vec3(1.,.62,.08),tint*1.1,smoothstep(.05,.7,t));
+ inA=mix(inA,deep*.6,streak*(1.-t)*.75);
+ inA=mix(inA,tint*1.25+.05,smoothstep(.75,1.,t)*.35*lob);
+ inA*=smoothstep(.12,.72,u)*.92+.08;
+ a=mix(a,inA,inside);
+ a=mix(a,a*.55,(1.-inside)*smoothstep(.55,1.,t)*(1.-lob)*.6);
+ float cal=smoothstep(.13+.03*sin(th*5.),.09+.03*sin(th*5.),u)*(1.-inside);
+ a=mix(a,vec3(.06,.2,.04),cal);
+ a*=.8+.2*smoothstep(0.,.3,abs(fract(th*2.5/3.14159)-.5)+1.-t);
+ vec3 c=shade(a,N,V,14.,.1,a*mix(.5,.25,inside)*(1.-cal));
+ float ndv=max(dot(N,V),0.);c+=tint*pow(1.-ndv,3.)*.35*(1.-cal);
+ gl_FragColor=vec4(fogit(c),coc());}`,{sway:1,vs:SWAY+`
+ attribute float aB,aSeed;attribute vec3 aTint;
+ varying vec3 vN,vW,vL,vRnd;varying vec2 vUv;varying float vB;varying vec3 vTint;
+ vec3 fp(float u,float th,float b){
+  float t=clamp((u-.6)/.4,0.,1.);
+  float tube=.028+.07*smoothstep(0.,.7,u)+.02*u;
+  float lob=pow(abs(cos(2.5*th)),.7);
+  float ro=tube+.33*pow(t,1.45)*(.6+.4*lob)+.014*sin(th*10.+aSeed*6.)*t*t;
+  float yo=u*.95-.17*t*t*t+.025*sin(th*5.+aSeed*9.)*t*t;
+  float rb=tube*(1.-pow(t,1.9))*(1.+.55*sin(3.14159*t))+.012*t*(1.-t)*cos(5.*th);
+  float r=mix(rb,ro,b),y=mix(u*.88,yo,b);float a=th+(1.-b)*t*1.5;
+  return vec3(cos(a)*r,y,sin(a)*r);}
+ void main(){float u=uv.y,th=uv.x*6.2832,b=aB;
+  vec3 p=fp(u,th,b),pu=fp(u+.01,th,b)-p,pt=fp(u,th+.02,b)-p;
+  vec3 n=normalize(cross(pu,pt));
+  mat4 m=modelMatrix*instanceMatrix;vec4 w=m*vec4(p,1.);w.xyz+=sway(w.xyz);
+  vW=w.xyz;vL=p;vUv=uv;vB=b;vTint=aTint;vN=normalize(mat3(m)*n);
+  gl_Position=projectionMatrix*viewMatrix*w;}`});
+ flowerIM=new THREE.InstancedMesh(g,m,NF);F.forEach((f,i)=>flowerIM.setMatrixAt(i,f.m));flowerIM.frustumCulled=false;scene.add(flowerIM);
+}
+/* stamens */
+const NST=5;let stamenIM;
+{const fil=new THREE.CylinderGeometry(.0045,.006,1,5,1,true);fil.translate(0,.5,0);
+ const an=new THREE.SphereGeometry(.02,7,6);an.scale(.8,1.7,.8);an.translate(0,1,0);
+ const g=mergeGeometries([fil.toNonIndexed(),an.toNonIndexed()]);
+ const m=mat(`void main(){vec3 N=normalize(vN),V=normalize(cameraPosition-vW);
+ float an=smoothstep(.955,.97,vL.y);vec3 a=mix(vec3(.9,.75,.4),vec3(1.4,.75,.05),an);
+ gl_FragColor=vec4(fogit(shade(a,N,V,8.,.05,a*.3)),coc());}`,{sway:1});
+ stamenIM=new THREE.InstancedMesh(g,m,NF*NST);stamenIM.instanceMatrix.setUsage(THREE.DynamicDrawUsage);stamenIM.frustumCulled=false;scene.add(stamenIM);
+}
+const _m=M4(),_m2=M4(),_e=new THREE.Euler(),_q=new THREE.Quaternion(),_v=new V3(),_v2=new V3(),_v3=new V3();
+function syncFlowers(){
+ F.forEach((f,i)=>{const b=clamp(f.b,0,1.12);aB.array[i]=b;
+  for(let k=0;k<NST;k++){const len=(k?.42:.5)+.38*b,wd=.35+.65*b;
+   _m.makeRotationFromEuler(_e.set(0,k*TAU/NST+f.seed*6,-(k?.09:0)*b,'YZX'));
+   _m2.makeTranslation(k?.022:0,.2,0);_m.multiply(_m2);_m2.makeScale(wd,len,wd);_m.multiply(_m2);
+   _m.premultiply(f.m);stamenIM.setMatrixAt(i*NST+k,_m)}});
+ aB.needsUpdate=true;stamenIM.instanceMatrix.needsUpdate=true;
+}
+
+/* ---------------- pollen ---------------- */
+const NP=760,pp=new Float32Array(NP*3),pv=new Float32Array(NP*3),pl=new Float32Array(NP),pm=new Float32Array(NP),pa=new Float32Array(NP),ps=new Float32Array(NP);
+const pGeo=new THREE.BufferGeometry();pGeo.setAttribute('position',new THREE.BufferAttribute(pp,3));pGeo.setAttribute('aA',new THREE.BufferAttribute(pa,1));pGeo.setAttribute('aS',new THREE.BufferAttribute(ps,1));
+const pMat=new THREE.ShaderMaterial({uniforms:{uPx:{value:1}},...KEEPA,blendSrc:THREE.OneFactor,blendDst:THREE.OneFactor,
+ vertexShader:`attribute float aA,aS;uniform float uPx;varying float vA,vSz;void main(){vec4 mv=modelViewMatrix*vec4(position,1.);
+ float sz=aS*uPx/-mv.z;vSz=sz;vA=aA*min(1.,30./(sz*sz));gl_PointSize=max(sz,1.5);gl_Position=projectionMatrix*mv;}`,
+ fragmentShader:`varying float vA,vSz;void main(){float d=length(gl_PointCoord-.5)*2.;
+ float soft=mix(exp(-d*d*4.),smoothstep(1.,.8,d)*(.6+.4*d),smoothstep(6.,16.,vSz));
+ gl_FragColor=vec4(vec3(1.,.74,.3)*soft*vA*step(d,1.),1.);}`});
+const pollen=new THREE.Points(pGeo,pMat);pollen.frustumCulled=false;scene.add(pollen);
+function pAmbient(i,fresh){pp[i*3]=rr(-3.6,3.6);pp[i*3+1]=rr(-3.2,3.2);pp[i*3+2]=rr(-3,3.2);pv[i*3]=rr(-.03,.03);pv[i*3+1]=rr(-.02,.04);pv[i*3+2]=rr(-.03,.03);
+ pm[i]=rr(7,16);pl[i]=fresh?0:rnd()*pm[i];ps[i]=rr(.012,.035);}
+for(let i=0;i<NP;i++)pAmbient(i,false);
+let pNext=0;
+function burst(p,d,n,sp){for(let k=0;k<n;k++){const i=pNext=(pNext+1)%NP;
+ pp[i*3]=p.x+rr(-.06,.06);pp[i*3+1]=p.y+rr(-.06,.06);pp[i*3+2]=p.z+rr(-.06,.06);
+ const s=rr(.2,1)*sp;pv[i*3]=d.x*s+rr(-.5,.5)*sp;pv[i*3+1]=d.y*s+rr(-.4,.6)*sp;pv[i*3+2]=d.z*s+rr(-.5,.5)*sp;
+ pm[i]=rr(2.5,6);pl[i]=0;ps[i]=rr(.014,.04);}}
+function stepPollen(dt,t){for(let i=0;i<NP;i++){const j=i*3;pl[i]+=dt;if(pl[i]>pm[i])pAmbient(i,true);
+ const x=pp[j],y=pp[j+1],z=pp[j+2];
+ const fx=Math.sin(y*1.3+t*.4+i)*.05,fy=.03+Math.sin(x*1.1+t*.3)*.03,fz=Math.cos(x*.9+y+t*.35)*.05;
+ const k=Math.min(1,dt*1.6);pv[j]+=(fx-pv[j])*k;pv[j+1]+=(fy-pv[j+1])*k;pv[j+2]+=(fz-pv[j+2])*k;
+ pp[j]=x+pv[j]*dt;pp[j+1]=y+pv[j+1]*dt;pp[j+2]=z+pv[j+2]*dt;
+ const lit=.35+.65*Math.max(0,Math.min(1,.6-(x+1.5)*.18+y*.22));
+ pa[i]=Math.sin(Math.PI*pl[i]/pm[i])*lit*(.55+.45*Math.sin(t*3+i*1.7));}
+ pGeo.attributes.position.needsUpdate=true;pGeo.attributes.aA.needsUpdate=true;pGeo.attributes.aS.needsUpdate=true;}
+
+/* ---------------- hummingbirds ---------------- */
+const TIP=new V3(.66,.16,0);
+const bodyG=(()=>{const P=[[-.40,-.33,.012],[-.33,-.27,.06],[-.2,-.16,.112],[-.05,-.03,.135],[.07,.08,.11],[.16,.155,.088],[.235,.185,.082],[.295,.185,.05],[.335,.18,.02],[.48,.172,.012],[.66,.16,.004]];
+ const cv=new THREE.CatmullRomCurve3(P.map(p=>new V3(...p)),false,'catmullrom',.5);
+ const R=80,S=30,pos=[],uv=[],idx=[];
+ for(let i=0;i<=R;i++){const t=i/R,p=cv.getPoint(t),a=cv.getPoint(Math.max(0,t-.004)),b=cv.getPoint(Math.min(1,t+.004));
+  let tx=b.x-a.x,ty=b.y-a.y;const l=Math.hypot(tx,ty);tx/=l;ty/=l;const r=Math.max(.003,p.z),rz=r*(1+.1*Math.sin(Math.PI*clamp(t/.55,0,1)));
+  for(let j=0;j<=S;j++){const an=j/S*TAU,c=Math.cos(an),s=Math.sin(an);pos.push(p.x-ty*c*r,p.y+tx*c*r,s*rz);uv.push(t,j/S)}}
+ for(let i=0;i<R;i++)for(let j=0;j<S;j++){const a=i*(S+1)+j,b=a+S+1;idx.push(a,a+1,b,a+1,b+1,b)}
+ const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));g.setIndex(idx);g.computeVertexNormals();
+ const n=g.attributes.normal;for(let i=0;i<=R;i++){const a=i*(S+1),b=a+S;_v.fromBufferAttribute(n,a).add(_v2.fromBufferAttribute(n,b)).normalize();n.setXYZ(a,_v.x,_v.y,_v.z);n.setXYZ(b,_v.x,_v.y,_v.z)}
+ return g})();
+const grid=(NS,NC,fn)=>{const pos=[],uv=[],idx=[];for(let i=0;i<=NS;i++)for(let j=0;j<=NC;j++){const s=i/NS,c=j/NC;pos.push(...fn(s,c));uv.push(s,c)}
+ for(let i=0;i<NS;i++)for(let j=0;j<NC;j++){const a=i*(NC+1)+j,b=a+NC+1;idx.push(a,b,a+1,a+1,b,b+1)}
+ const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));g.setIndex(idx);g.computeVertexNormals();return g};
+const wingG=grid(26,10,(s,c)=>{const ch=.215*Math.pow(1-Math.pow(s,2.4),.7)*(.5+.5*Math.min(1,s/.12));return[.045-.14*s*s-c*ch,.016*Math.sin(Math.PI*c)*(1-s),.012+s*.66]});
+const tailG=grid(10,6,(s,c)=>{const w=c*2-1,wd=.05*(.3+.7*Math.min(1,s/.5))*Math.sqrt(1-Math.pow(s,6));return[s*.33,-.012*w*w,w*wd]});
+const eyeG=new THREE.SphereGeometry(1,14,10);
+const BODYF=`uniform vec3 uG0,uG1,uG2,uK0,uK1,uK2,uBel;uniform float uCr;
+vec3 ramp(vec3 a,vec3 b,vec3 c,float x){return x<.5?mix(a,b,x*2.):mix(b,c,x*2.-1.);}
+void main(){vec3 N=normalize(vN),V=normalize(cameraPosition-vW);
+ float t=vUv.x,a=vUv.y*6.2832,down=-cos(a);
+ float dn=mix(1.,1.5,smoothstep(.42,.62,t));
+ vec2 sp=vec2(vUv.y*42.*dn,t*96.);vec2 id=vec2(0.);float bd=1.,by=-1e5,dvy=0.;
+ for(int k=0;k<4;k++){vec2 o=k<2?vec2(0.):vec2(.5);vec2 cc=floor(sp-o)+o+.5;if(k==1||k==3)cc.y+=1.;
+  vec2 dv=sp-cc;float d=length(dv*vec2(1.,.82));if(d<.76&&cc.y>by){by=cc.y;id=cc;bd=d;dvy=dv.y;}}
+ float hs=h1(id);float rim=smoothstep(.48,.76,bd);float tipf=smoothstep(.35,-.3,dvy);
+ float edge=1.-(.3+.7*tipf)*(1.-rim*.85);
+ vec3 Np=normalize(N+(vec3(h1(id+3.),h1(id+7.),h1(id+11.))-.5)*.42);
+ float ndv=max(dot(Np,V),0.);vec3 H=normalize(uSun+V);float ndh=max(dot(Np,H),0.);
+ float wrap=clamp(dot(N,uSun)*.6+.55,0.,1.);
+ float beak=smoothstep(.776,.79,t);
+ float gor=smoothstep(.405+.012*sin(a*9.),.44+.012*sin(a*9.),t)*smoothstep(-.3,0.,down)*(1.-beak);
+ float crown=smoothstep(.56,.6,t)*smoothstep(.12,.42,-down)*(1.-beak);
+ float belly=smoothstep(-.05,.5,down+.15*sin(t*60.)*.3)*smoothstep(.5,.4,t);
+ float x=clamp(1.-ndv*ndv+(hs-.5)*.3,0.,1.);
+ vec3 lightC=vec3(1.,.9,.72);
+ vec3 back=ramp(uK0,uK1,uK2,x)*(.1+.34*ndv+2.*pow(ndh,12.))*(1.-edge)*wrap*lightC*1.5;
+ vec3 gcol=ramp(uG0,uG1,uG2,x)*(.04+.75*pow(ndv,2.5)+3.6*pow(ndh,9.))*(1.-edge)*wrap*lightC*3.;
+ vec3 base=shade(vec3(.02,.025,.02),N,V,20.,.08,vec3(0.));
+ vec3 bel=shade(uBel*(.62+.38*(1.-rim))*(.85+.15*hs),N,V,6.,.03,vec3(0.));
+ vec3 c=base+back;
+ c=mix(c,bel,belly);
+ c=mix(c,base*.5+mix(back*1.2,gcol,uCr),crown);
+ c=mix(c,base*.4+gcol,gor);
+ float band=smoothstep(.3,.38,t)*smoothstep(.46,.41,t)*smoothstep(-.3,.2,down);
+ c=mix(c,shade(vec3(.85,.84,.8)*(.65+.35*(1.-rim)),N,V,6.,.03,vec3(0.)),band*(1.-gor));
+ vec3 bk=shade(vec3(.012,.011,.012),N,V,70.,.9,vec3(0.));
+ c=mix(c,bk,beak);
+ float eyeRing=smoothstep(.05,.02,length(vec2((t-.627)*1.15,(vUv.y>.5?1.-vUv.y:vUv.y)-.205)));
+ c=mix(c,base*.3,eyeRing*.8);
+ gl_FragColor=vec4(fogit(c),coc());}`;
+const WINGF=`uniform float uOp,uKind;uniform vec3 uK0;
+void main(){float s=vUv.x,c=vUv.y;vec3 N=normalize(vN),V=normalize(cameraPosition-vW);if(dot(N,V)<0.)N=-N;
+ float ndv=max(dot(N,V),0.);vec3 alb,tr;
+ if(uKind<.5){float fi=s*11.+c*1.8,fr=fract(fi);
+  float notch=.085*pow(abs(sin(3.14159*fi)),.5)*step(.08,s);
+  if(c>1.-notch)discard;
+  float shaft=smoothstep(.07,0.,abs(fr-.5)),gap=smoothstep(.14,0.,min(fr,1.-fr));
+  float barb=.85+.15*sin((c*90.+abs(fr-.5)*60.));
+  alb=vec3(.075,.062,.07)*(1.-.55*gap)*barb+vec3(.16,.13,.11)*shaft*smoothstep(.2,.5,c);
+  float cov=smoothstep(.36,.2,c+.04*sin(s*46.));
+  float sc=.6+.4*sin(s*150.)*sin(c*80.+s*40.);
+  alb=mix(alb,uK0*.5*sc,cov);tr=vec3(.3,.17,.1)*.22*(1.-cov)*(1.-shaft);alb*=mix(1.,.6,s);
+  alb+=mix(vec3(.25,.08,.45),vec3(.5,.3,.08),ndv)*pow(1.-ndv,2.)*.25*(1.-cov);
+ }else{float w=abs(c*2.-1.);float shaft=smoothstep(.1,0.,w);
+  alb=mix(vec3(.02,.05,.06),uK0*.35,smoothstep(.9,.2,s)*.8)*(.8+.2*sin(w*40.+s*30.))+vec3(.1)*shaft;
+  alb=mix(alb,vec3(.8,.78,.72),smoothstep(.86,.95,s)*uOp*.0+smoothstep(.88,.97,s)*.85);tr=vec3(.05);
+ }
+ vec3 col=shade(alb,N,V,26.,.3,tr);
+ gl_FragColor=vec4(fogit(col),uOp>.995?coc():uOp);}`;
+const PALS=[
+ {G:[[1,.0,.36],[1,.03,.04],[1,.5,0]],K:[[0,.5,.16],[.12,.62,.03],[0,.35,.6]],bel:[.74,.72,.66],cr:0},
+ {G:[[.3,.04,1],[0,.32,1],[0,.9,.65]],K:[[0,.5,.5],[0,.62,.2],[.4,.6,0]],bel:[.6,.66,.66],cr:1},
+ {G:[[1,.1,0],[1,.42,0],[.7,.85,.1]],K:[[.5,.13,.02],[.68,.3,.03],[.35,.5,.08]],bel:[.8,.5,.28],cr:0},
+ {G:[[1,0,.55],[.85,0,1],[.2,.2,1]],K:[[.04,.52,.26],[.4,.66,.1],[.1,.5,.62]],bel:[.68,.7,.66],cr:1},
+];
+const GH=5,opU=[...Array(GH)].map(()=>({value:1}));
+const eyeMat=mat(`void main(){vec3 N=normalize(vN),V=normalize(cameraPosition-vW);
+ vec3 c=shade(vec3(.004),N,V,300.,2.2,vec3(0.))+env(reflect(-V,N))*.25;gl_FragColor=vec4(fogit(c),coc());}`);
+const v3u=a=>({value:new V3(...a)});
+const birds=PALS.map((pal,bi)=>{
+ const g=new THREE.Group();g.rotation.order='YZX';
+ const bu={uG0:v3u(pal.G[0]),uG1:v3u(pal.G[1]),uG2:v3u(pal.G[2]),uK0:v3u(pal.K[0]),uK1:v3u(pal.K[1]),uK2:v3u(pal.K[2]),uBel:v3u(pal.bel),uCr:{value:pal.cr}};
+ g.add(new THREE.Mesh(bodyG,mat(BODYF,{uniforms:bu})));
+ for(const s of[-1,1]){const e=new THREE.Mesh(eyeG,eyeMat);e.position.set(.262,.203,s*.064);e.scale.set(.021,.021,.014);g.add(e)}
+ const wings=[];
+ const wo=mat(WINGF,{uniforms:{uOp:{value:1},uKind:{value:0},uK0:bu.uK0}});
+ for(const s of[-1,1]){const root=new THREE.Group();root.position.set(-.015,.095,s*.095);root.scale.z=s;g.add(root);
+  for(let k=0;k<GH;k++){const w=new THREE.Mesh(wingG,mat(WINGF,{transparent:true,uniforms:{uOp:opU[k],uKind:{value:0},uK0:bu.uK0}}));w.rotation.order='YXZ';w.renderOrder=5;w.userData.t=w.material;if(!k)w.userData.o=wo;root.add(w);wings.push(w)}}
+ const tail=new THREE.Group();tail.position.set(-.345,-.275,0);tail.rotation.z=Math.atan2(-.72,-.6);g.add(tail);
+ const tm=mat(WINGF,{uniforms:{uOp:{value:1},uKind:{value:1},uK0:bu.uK0}});
+ const tf=[];for(let k=-3;k<=3;k++){const m=new THREE.Mesh(tailG,tm);m.position.y=-Math.abs(k)*.004;tail.add(m);tf.push(m)}
+ const sc=[1.22,1.2,1.12,1.16][bi];g.scale.setScalar(sc);scene.add(g);
+ return{g,wings,tf,sc,pos:new V3(),vel:new V3(),yaw:0,pitch:0,roll:0,ph:rnd()*6,f:null,st:0,tm:0,dur:4,n:rnd()*100,idle:new V3(),yawT:0};
+});
+const HZ=46;let mode=0,modeT=0; // 0 = slow motion, 1 = real time
+const ndc=new V3(),ray=new THREE.Raycaster(),plane=new THREE.Plane(new V3(0,0,1),-.45);
+const pointer={x:0,y:0,sx:0,sy:0,last:-99,world:new V3(),has:false};
+let attracted=null;
+const mouthW=(f,o)=>{swayJS(f.mouth,U.uT.value,_v3);return o.copy(f.mouth).add(_v3)};
+const visible=p=>{ndc.copy(p).project(camera);return Math.abs(ndc.x)<.8&&Math.abs(ndc.y)<.78};
+function pickFlower(b){const c=F.filter(f=>f.feed&&!f.bird&&f.b>.85&&f.bT>.5&&f!==b.last&&visible(f.mouth));
+ if(!c.length){b.f=null;b.idle.set(rr(-1.2,1.2)+camT.x,rr(-.8,.9),rr(-.3,.6));b.st=0;b.tm=0;b.dur=rr(1.5,3);return}
+ const f=c[Math.floor(rnd()*c.length)];f.bird=b;b.f=f;b.st=0;b.tm=0;b.dur=rr(3,6)}
+function release(b){if(b.f){b.f.bird=null;b.last=b.f;b.f=null}}
+const tipW=new V3(),tgt=new V3(),off=new V3();
+function stepBird(b,dt,rdt,now){
+ let yawT=b.yawT,pitchT=0;b.tm+=dt;
+ const isAtt=b===attracted;
+ if(isAtt){release(b);const dx=pointer.world.x-b.pos.x,dz=pointer.world.z-b.pos.z;
+  if(Math.hypot(dx,dz)>.45)b.yawT=yawT=Math.atan2(-dz*.3,dx);
+  tipW.copy(pointer.world).x-=Math.cos(yawT)*.12;b.st=3;
+ }else{
+  if(b.st===3){b.st=0;b.f=null;b.tm=9}
+  if(!b.f){tipW.copy(b.idle);if(b.tm>b.dur)pickFlower(b)}
+  if(b.f){const f=b.f,d=f.d;mouthW(f,tipW);
+   yawT=b.yawT=Math.atan2(d.z,-d.x);pitchT=clamp(Math.asin(d.y)*-.75,-.45,.45);
+   const o=b.st===0?.4:b.st===1?.07-.2*(.5-.5*Math.cos(b.tm*4.2)):.7;tipW.addScaledVector(d,o*f.s);
+   if(f.bT<.5||f.b<.55){release(b);pickFlower(b)}
+  }
+ }
+ _e.set(0,yawT,pitchT,'YZX');off.copy(TIP).multiplyScalar(b.sc).applyEuler(_e);
+ tgt.copy(tipW).sub(off);
+ const hov=b.st===1?.006:.03;
+ tgt.x+=Math.sin(now*1.7+b.n)*hov;tgt.y+=Math.sin(now*2.3+b.n*2)*hov*1.2;tgt.z+=Math.cos(now*1.3+b.n)*hov;
+ const k=b.st===1?40:isAtt?34:15;
+ _v.copy(tgt).sub(b.pos);const dist=_v.length();
+ b.vel.addScaledVector(_v,k*dt).multiplyScalar(Math.max(0,1-2*Math.sqrt(k)*.92*dt));
+ b.pos.addScaledVector(b.vel,dt);
+ if(!isAtt&&b.f){
+  if(b.st===0&&dist<.07){b.st=1;b.tm=0}
+  else if(b.st===1){if(rnd()<dt*5){mouthW(b.f,_v2);burst(_v2,b.f.d,1,.25)}if(b.tm>b.dur){b.st=2;b.tm=0}}
+  else if(b.st===2&&b.tm>.7){release(b);pickFlower(b)}
+ }
+ const sp=b.vel.length();
+ let yawG=yawT;if(dist>.9&&sp>.5)yawG=Math.atan2(-b.vel.z,b.vel.x);
+ let dy=yawG-b.yaw;dy=Math.atan2(Math.sin(dy),Math.cos(dy));b.yaw+=dy*Math.min(1,dt*5);
+ const fwd=b.vel.x*Math.cos(b.yaw)-b.vel.z*Math.sin(b.yaw),sd=b.vel.x*Math.sin(b.yaw)+b.vel.z*Math.cos(b.yaw);
+ b.pitch+=(pitchT-clamp(fwd*.16,-.3,.55)+clamp(b.vel.y*.1,-.2,.2)-b.pitch)*Math.min(1,dt*6);
+ b.roll+=(clamp(sd*.3,-.5,.5)-b.roll)*Math.min(1,dt*6);
+ b.g.position.copy(b.pos);b.g.rotation.set(b.roll,b.yaw,b.pitch);
+ /* wings: figure-eight stroke; ghost copies trail the phase to draw motion blur */
+ const hz=lerp(3.4,HZ,modeT)*(1+.12*Math.min(sp,2)),dph=TAU*hz*rdt;b.ph+=dph;
+ const dn=TAU*hz/60,blur=clamp((dn-.45)/2.2,0,1),span=Math.min(dn,TAU*.96);
+ for(let i=0;i<b.wings.length;i++){const kq=i%GH,w=b.wings[i];
+  if(kq&&blur<.02){w.visible=false;continue}w.visible=true;if(!kq){w.material=blur<.02?w.userData.o:w.userData.t;w.renderOrder=blur<.02?0:5}
+  const p=b.ph-kq/GH*span,c=Math.cos(p),cc=c/Math.sqrt(c*c+.07);
+  w.rotation.set(-(.1+.16*Math.sin(2*p+.4)),-.47+.8*Math.sin(p),Math.PI/2-1.0*cc);}
+ opU[0].value=lerp(1,.36,blur);for(let kq=1;kq<GH;kq++)opU[kq].value=.36*blur;
+ const fan=.13+.05*Math.sin(now*3+b.n)+clamp(sp*.06,0,.14);
+ b.tf.forEach((m,i)=>m.rotation.y=(i-3)*fan);
+}
+
+/* ---------------- foreground out-of-focus foliage ---------------- */
+const blobs=[[-1.18,-1.12,3.2,1.1,.5,0],[1.22,1.18,3.0,1.3,-.6,0],[-1.2,1.2,2.6,1.0,2.4,0],[1.22,-1.28,3.3,1.0,2.0,0]].map(([nx,ny,z,sz,rot,pink])=>{
+ const m=new THREE.Mesh(new THREE.PlaneGeometry(1,1),new THREE.ShaderMaterial({...KEEPA,depthTest:false,uniforms:{uP:{value:pink}},
+ vertexShader:`varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+ fragmentShader:`varying vec2 vUv;uniform float uP;void main(){vec2 p=(vUv-.5)*2.;p.y*=2.1;float r=length(p);
+ float a=smoothstep(1.,.3,r)*.93;vec3 g=mix(vec3(.004,.03,.012),vec3(.05,.2,.03),smoothstep(-.6,.9,p.y+p.x*.4)*smoothstep(.2,1.,r));
+ vec3 k=mix(vec3(.25,.01,.04),vec3(.8,.08,.16),smoothstep(.1,.9,r))*.3;gl_FragColor=vec4(mix(g,k,uP),a);}`}));
+ m.renderOrder=40;m.scale.set(sz*2.1,sz*2.1,1);m.rotation.z=rot;m.userData={nx,ny,z};scene.add(m);return m});
+
+/* ---------------- post ---------------- */
+const rt=new THREE.WebGLRenderTarget(4,4,{type:THREE.HalfFloatType});
+const composer=new EffectComposer(renderer,rt);
+composer.addPass(new RenderPass(scene,camera));
+const dof=new ShaderPass({uniforms:{tDiffuse:{value:null},uR:{value:new THREE.Vector2()}},
+ vertexShader:`varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+ fragmentShader:`uniform sampler2D tDiffuse;uniform vec2 uR;varying vec2 vUv;
+ void main(){vec4 c=texture2D(tDiffuse,vUv);vec3 acc=vec3(0.);
+ float j=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))))*6.2832;
+ for(int i=0;i<18;i++){float fi=float(i)+.5;float r=sqrt(fi/18.),a=fi*2.39996+j;vec2 o=vec2(cos(a),sin(a))*r;
+  vec4 s=texture2D(tDiffuse,vUv+o*uR);float rs=s.a<-2.?0.:abs(s.a);
+  float cov=smoothstep(r-.08,r+.08,rs)*step(c.a-.2,s.a);acc+=mix(c.rgb,s.rgb,cov);}
+ gl_FragColor=vec4(acc/18.,1.);}`});composer.addPass(dof);
+const bloom=new UnrealBloomPass(new THREE.Vector2(256,256),.36,.7,.9);composer.addPass(bloom);
+const grade=new ShaderPass({uniforms:{tDiffuse:{value:null},uT:{value:0}},
+ vertexShader:`varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+ fragmentShader:`uniform sampler2D tDiffuse;uniform float uT;varying vec2 vUv;
+ void main(){vec2 d=vUv-.5;float r2=dot(d,d);vec3 c;
+ c.r=texture2D(tDiffuse,vUv-d*r2*.005).r;c.g=texture2D(tDiffuse,vUv).g;c.b=texture2D(tDiffuse,vUv+d*r2*.005).b;
+ float l=dot(c,vec3(.2126,.7152,.0722));c=mix(vec3(l),c,1.22);
+ c*=mix(vec3(.9,1.,1.08),vec3(1.06,1.,.92),smoothstep(0.,.7,l));
+ c*=1.-r2*1.25;
+ c+=(fract(sin(dot(vUv*vec2(913.,517.)+uT,vec2(12.9898,78.233)))*43758.5453)-.5)*.012*(c+.2);
+ gl_FragColor=vec4(max(c,0.),1.);}`});
+composer.addPass(grade);composer.addPass(new OutputPass());
+const fxaa=new ShaderPass(FXAAShader);composer.addPass(fxaa);
+
+/* ---------------- camera, input ---------------- */
+const camT=new V3(0,.08,0);let camD=5,dragYaw=0,dragPitch=0,lastDrag=-99;
+let prCap=1.5,slow=0,fcount=0;
+function resize(){const w=innerWidth,h=innerHeight,pr=Math.min(devicePixelRatio||1,prCap);
+ renderer.setPixelRatio(pr);renderer.setSize(w,h,false);composer.setPixelRatio(pr);composer.setSize(w,h);
+ camera.aspect=w/h;const th=Math.tan(camera.fov*Math.PI/360);
+ const port=camera.aspect<.8;camT.x=port?-.62:0;camD=Math.max(5,(port?3.05:4.6)/(2*th*camera.aspect));
+ camera.updateProjectionMatrix();bgMat.uniforms.uA.value=camera.aspect;pMat.uniforms.uPx.value=h*pr/(2*th);dof.uniforms.uR.value.set(.02*h/w,.02);fxaa.uniforms.resolution.value.set(1/(w*pr),1/(h*pr));
+ blobs.forEach(m=>{const d=camD-m.userData.z;m.position.set(camT.x+m.userData.nx*d*th*camera.aspect,camT.y+m.userData.ny*d*th,m.userData.z)});}
+addEventListener('resize',resize);resize();
+let down=null;
+canvas.addEventListener('pointerdown',e=>{down={x:e.clientX,y:e.clientY,lx:e.clientX,ly:e.clientY,moved:0};canvas.setPointerCapture(e.pointerId)});
+canvas.addEventListener('pointermove',e=>{pointer.x=e.clientX/innerWidth*2-1;pointer.y=-(e.clientY/innerHeight*2-1);pointer.last=performance.now()/1e3;pointer.has=true;
+ if(down){down.moved=Math.max(down.moved,Math.hypot(e.clientX-down.x,e.clientY-down.y));
+  if(down.moved>=5){dragYaw=clamp(dragYaw-(e.clientX-down.lx)*.0045,-.75,.75);dragPitch=clamp(dragPitch+(e.clientY-down.ly)*.003,-.3,.35);lastDrag=pointer.last}
+  down.lx=e.clientX;down.ly=e.clientY}});
+const up=e=>{if(down&&down.moved<5&&e.type==='pointerup')click(e.clientX,e.clientY);down=null};
+canvas.addEventListener('pointerup',up);canvas.addEventListener('pointercancel',up);
+canvas.addEventListener('pointerleave',()=>{pointer.has=false});
+function bloomFlower(f){if(f.b>.5){f.b=.25;f.bv=0}f.bT=1;f.pop=true}
+function click(x,y){let best=null,bd=1e9;
+ F.forEach(f=>{mouthW(f,_v);ndc.copy(_v).project(camera);if(ndc.z>1)return;const d=Math.hypot((ndc.x*.5+.5)*innerWidth-x,(-ndc.y*.5+.5)*innerHeight-y)-(f.b<.5?60:0);if(d<bd){bd=d;best=f}});
+ if(best){if(best.bird&&best.b>.5)release(best.bird);bloomFlower(best)}}
+const btn=document.getElementById('mode');
+btn.addEventListener('click',()=>{mode=1-mode;btn.classList.toggle('rt',!!mode);btn.lastChild.textContent=mode?'Real time':'Slow motion'});
+
+/* ---------------- loop ---------------- */
+birds.forEach((b,i)=>{const starts=[0,5,-1,14];const f=F[starts[i]];if(f&&f.feed){f.bird=b;b.f=f;b.st=1;b.dur=rr(4,7)+i;
+  b.yaw=b.yawT=Math.atan2(f.d.z,-f.d.x);_e.set(0,b.yaw,0,'YZX');b.pos.copy(f.mouth).addScaledVector(f.d,.07).sub(off.copy(TIP).multiplyScalar(b.sc).applyEuler(_e))}
+ else{b.idle.set(1.15,.5,.35);b.yaw=b.yawT=Math.PI;b.pos.copy(b.idle).sub(off.copy(TIP).multiplyScalar(b.sc).applyEuler(_e.set(0,b.yaw,0,'YZX')));b.tm=0;b.dur=2.3}});
+let last=performance.now()/1e3,simT=0,autoT=4;
+function frame(){requestAnimationFrame(frame);
+ const now=performance.now()/1e3,rdt=Math.min(.05,now-last);last=now;
+ modeT+=(mode-modeT)*Math.min(1,rdt*3.5);
+ if(++fcount>30&&prCap>1){slow=rdt>.024?slow+1:Math.max(0,slow-1);if(slow>50){prCap=1;resize()}}
+ const dt=rdt*lerp(.3,1,modeT);simT+=dt;U.uT.value+=rdt*lerp(.4,1,modeT);
+ /* camera */
+ if(now-lastDrag>3.5&&!down){const k=Math.exp(-rdt*.35);dragYaw*=k;dragPitch*=k}
+ pointer.sx+=((pointer.has?pointer.x:0)-pointer.sx)*Math.min(1,rdt*2);pointer.sy+=((pointer.has?pointer.y:0)-pointer.sy)*Math.min(1,rdt*2);
+ const au=reduce?0:1,yaw=au*Math.sin(now*.11)*.12+pointer.sx*.06+dragYaw,pit=au*Math.sin(now*.083+1)*.035-pointer.sy*.035+dragPitch;
+ camera.position.set(camT.x+camD*Math.sin(yaw)*Math.cos(pit),camT.y+camD*Math.sin(pit),camD*Math.cos(yaw)*Math.cos(pit));camera.lookAt(camT);camera.updateMatrixWorld();
+ bgMat.uniforms.uCam.value.set(yaw,pit);
+ /* pointer attracts the nearest bird while it keeps moving */
+ const active=pointer.has&&now-pointer.last<2.6;
+ if(active){ray.setFromCamera(new THREE.Vector2(pointer.x,pointer.y),camera);if(ray.ray.intersectPlane(plane,_v))pointer.world.copy(_v);
+  if(!attracted){let bd=1e9;birds.forEach(b=>{const d=b.pos.distanceTo(pointer.world);if(d<bd){bd=d;attracted=b}})}}
+ else attracted=null;
+ /* flowers */
+ autoT-=dt;if(autoT<0){autoT=rr(5,9);const buds=F.filter(f=>f.bT<.5&&visible(f.mouth));
+  if(buds.length>2||(buds.length&&rnd()<.6))bloomFlower(buds[Math.floor(rnd()*buds.length)]);
+  else{const op=F.filter(f=>f.bT>.5&&!f.bird&&f.b>.9);if(op.length)op[Math.floor(rnd()*op.length)].bT=0}}
+ for(const f of F){const k=f.bT>.5?26:7,c=f.bT>.5?4.2:5;f.bv+=(k*(f.bT-f.b)-c*f.bv)*dt;f.b+=f.bv*dt;
+  if(f.pop&&f.b>.7){f.pop=false;mouthW(f,_v);burst(_v,f.d,46,1.1)}}
+ syncFlowers();
+ for(const b of birds)stepBird(b,dt,rdt,simT);
+ stepPollen(dt,simT);
+ grade.uniforms.uT.value=reduce?0:now%10;
+ composer.render();}
+syncFlowers();frame();
+</script>
+</body>
+</html>

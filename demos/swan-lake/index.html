@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swan Lake — Three Wonders</title>
+<meta name="demo:title" content="Swan Lake">
+<meta name="demo:description" content="White swans and one black swan dance in patterns on a moonlit, misty lake beneath a ruined arch, wings rising in waves.">
+<meta name="demo:tags" content="Procedural Animation, Planar Reflection">
+<meta name="demo:engine" content="three">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-23">
+<style>
+  html, body { margin: 0; height: 100%; background: #030718; overflow: hidden; }
+  canvas { display: block; touch-action: none; cursor: grab; }
+  canvas.drag { cursor: grabbing; }
+  .ui { position: fixed; z-index: 2; color: #eef5ff; font-family: Didot, "Bodoni 72", "Bodoni MT", "Hoefler Text", Garamond, Georgia, serif; text-shadow: 0 1px 3px rgba(0,4,20,.7), 0 2px 18px rgba(0,4,20,.8); }
+  .back { top: 22px; left: 26px; font-size: 15px; letter-spacing: .06em; text-decoration: none; opacity: .88; }
+  .back:hover, .back:focus-visible { opacity: 1; text-decoration: underline; text-underline-offset: 5px; }
+  .title { left: 34px; bottom: 30px; pointer-events: none; }
+  .title h1 { margin: 0; font-weight: 400; font-style: italic; font-size: clamp(46px, 6.6vw, 88px); line-height: .86; letter-spacing: -.02em; }
+  .title p { margin: 16px 0 0 4px; font-size: 14px; letter-spacing: .03em; opacity: .82; }
+  .acts { right: 30px; bottom: 28px; display: flex; gap: 4px; }
+  .acts button { appearance: none; background: none; border: 0; color: inherit; font: inherit; text-shadow: inherit; cursor: pointer; padding: 8px 12px; min-width: 60px; min-height: 44px; text-align: center; opacity: .82; transition: opacity .4s; position: relative; }
+  .acts b { display: block; font-weight: 400; font-size: 24px; line-height: 1; }
+  .acts span { display: block; font-size: 13px; font-style: italic; margin-top: 6px; white-space: nowrap; }
+  .acts button::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 1px; background: currentColor; transform: scaleX(0); transition: transform .8s cubic-bezier(.2,.7,.2,1); }
+  .acts button[aria-pressed=true], .acts button:hover { opacity: 1; }
+  .acts button[aria-pressed=true]::after { transform: scaleX(1); }
+  .acts button:focus-visible { outline: 1px solid #eef5ff; }
+  @media (max-width: 760px) {
+    .title { left: 22px; bottom: 104px; }
+    .title p { font-size: 13px; margin-top: 10px; }
+    .acts { left: 10px; right: 10px; bottom: 18px; justify-content: space-between; }
+    .back { left: 20px; top: 18px; }
+  }
+</style>
+</head>
+<body>
+<a class="ui back" href="../../">← Gallery</a>
+<div class="ui title"><h1>Swan Lake</h1><p>Click or tap to raise the wings, drag to circle the lake</p></div>
+<div class="ui acts" role="group" aria-label="Acts">
+  <button aria-pressed="true"><b>I</b><span>Moonrise</span></button>
+  <button aria-pressed="false"><b>II</b><span>The Black Swan</span></button>
+  <button aria-pressed="false"><b>III</b><span>First Light</span></button>
+</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const { sin, cos, PI, min, max, abs, sqrt, exp, atan2, floor, hypot, pow } = Math;
+const TAU = PI * 2, V3 = (x, y, z) => new THREE.Vector3(x, y, z);
+const clamp = (x, a = 0, b = 1) => min(b, max(a, x)), mix = (a, b, t) => a + (b - a) * t;
+const sstep = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+let seed = 7; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+const rr = (a, b) => a + (b - a) * rnd();
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const coarse = matchMedia('(pointer: coarse)').matches;
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+renderer.autoClear = false;
+document.body.prepend(renderer.domElement);
+const canvas = renderer.domElement;
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(34, 1, .1, 400);
+
+// ------------------------------------------------------------ baked textures
+function noiseTex() {                       // tileable value-noise fbm, four different bands
+  const S = 256, d = new Uint8Array(S * S * 4);
+  const band = (f0, oct, ch) => {
+    const lat = []; for (let o = 0; o < oct; o++) { const f = f0 << o; lat.push(Float32Array.from({ length: f * f }, rnd)); }
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+      let v = 0, a = .5, tot = 0;
+      for (let o = 0; o < oct; o++) {
+        const f = f0 << o, fx = x / S * f, fy = y / S * f, ix = floor(fx), iy = floor(fy);
+        let u = fx - ix, w = fy - iy; u = u * u * (3 - 2 * u); w = w * w * (3 - 2 * w);
+        const L = lat[o], x1 = (ix + 1) % f, y1 = (iy + 1) % f;
+        v += a * mix(mix(L[iy * f + ix], L[iy * f + x1], u), mix(L[y1 * f + ix], L[y1 * f + x1], u), w); tot += a; a *= .5;
+      }
+      d[(y * S + x) * 4 + ch] = clamp((v / tot - .5) * 1.7 + .5) * 255;
+    }
+  };
+  band(4, 5, 0); band(4, 5, 1); band(16, 4, 2); band(64, 2, 3);
+  const t = new THREE.DataTexture(d, S, S); t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true; return t;
+}
+function waveTex() {                        // tileable sum of directional waves, slope in rg
+  const S = 256, d = new Uint8Array(S * S * 4), gx = new Float32Array(S * S), gz = new Float32Array(S * S);
+  const tab = Float32Array.from({ length: S }, (_, i) => cos(i / S * TAU));
+  for (let k = 0; k < 46; k++) {
+    const f = rr(3, 26), a = rr(-1.1, 1.1) + (k % 5 ? 0 : PI / 2), kx = Math.round(f * sin(a)), kz = Math.round(f * cos(a)), ph = floor(rr(0, S)), am = pow(max(1, hypot(kx, kz)), -1.05);
+    for (let y = 0, i = 0; y < S; y++) for (let x = 0; x < S; x++, i++) { const c = tab[((kx * x + kz * y + ph) % S + S) % S] * am; gx[i] += c * kx; gz[i] += c * kz; }
+  }
+  for (let i = 0; i < S * S; i++) { d[i * 4] = clamp(gx[i] * .06 + .5) * 255; d[i * 4 + 1] = clamp(gz[i] * .06 + .5) * 255; d[i * 4 + 3] = 255; }
+  const t = new THREE.DataTexture(d, S, S); t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.anisotropy = 8; t.needsUpdate = true; return t;
+}
+function canvasTex(w, h, draw) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c); t.anisotropy = 4; return t;
+}
+const moonTex = canvasTex(768, 768, (g, S) => {
+  g.fillStyle = '#e9e9e9'; g.fillRect(0, 0, S, S);
+  const blot = (x, y, r, a, c) => { const q = g.createRadialGradient(x, y, 0, x, y, r); q.addColorStop(0, `rgba(${c},${a})`); q.addColorStop(.55, `rgba(${c},${a * .75})`); q.addColorStop(1, `rgba(${c},0)`); g.fillStyle = q; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); };
+  const maria = [[.33, .3, .13], [.5, .27, .1], [.63, .33, .11], [.72, .45, .09], [.25, .45, .16], [.3, .6, .12], [.44, .42, .07], [.62, .56, .06], [.8, .32, .05], [.42, .66, .07]];
+  for (const [x, y, r] of maria) for (let i = 0; i < 26; i++) { const a = rr(0, TAU), q = r * sqrt(rnd()); blot((x + cos(a) * q) * S, (y + sin(a) * q) * S, r * S * rr(.2, .55), .13, '70,78,96'); }
+  for (let i = 0; i < 520; i++) blot(rnd() * S, rnd() * S, rr(3, 26), .10, rnd() < .5 ? '255,255,255' : '120,126,140');
+  for (let i = 0; i < 260; i++) { const x = rnd() * S, y = rnd() * S, r = 1.5 + pow(rnd(), 5) * 17; g.lineWidth = max(1, r * .22); g.strokeStyle = 'rgba(255,255,255,.20)'; g.beginPath(); g.arc(x, y, r, 2.2, 5.4); g.stroke(); g.strokeStyle = 'rgba(70,76,92,.13)'; g.beginPath(); g.arc(x, y, r * .85, 5.4, 8.5); g.stroke(); }
+  for (const [x, y, n, l] of [[.47, .84, 46, .34], [.29, .5, 26, .15], [.7, .7, 20, .12]]) { for (let i = 0; i < n; i++) { const a = rr(0, TAU), L = l * S * rr(.3, 1); g.strokeStyle = `rgba(255,255,255,${rr(.05, .2)})`; g.lineWidth = rr(1, 4); g.beginPath(); g.moveTo(x * S, y * S); g.lineTo(x * S + cos(a) * L, y * S + sin(a) * L); g.stroke(); } blot(x * S, y * S, S * .035, .9, '255,255,255'); }
+});
+const treeTex = canvasTex(4096, 512, (g, W, H) => {   // broadleaf and pine silhouettes, R = foliage light, A = cover
+  const wrapDraw = (x, r, f) => { f(x); if (x < r) f(x + W); if (x > W - r) f(x - W); };
+  const broad = (x, h, w) => {
+    g.strokeStyle = 'rgba(20,20,20,1)'; g.lineCap = 'round';
+    const br = (px, py, a, l, wd, n) => { const qx = px + cos(a) * l, qy = py - sin(a) * l; g.lineWidth = wd; g.beginPath(); g.moveTo(px, py); g.lineTo(qx, qy); g.stroke(); if (n > 0) for (let i = 0; i < 3; i++) br(qx, qy, a + rr(-.75, .75), l * rr(.6, .85), wd * .62, n - 1); else for (let i = 0; i < 26; i++) { const s = rnd() * .5, ry = rr(-.7, 1.5); g.fillStyle = `rgba(${20 + s * (ry < .3 ? 110 : 40)},20,20,${rr(.75, 1)})`; g.beginPath(); g.ellipse(qx + rr(-1, 1) * w * .17, qy + ry * w * .17, rr(2.5, 6.5), rr(1.8, 4), rr(0, 3), 0, TAU); g.fill(); } };
+    br(x, H, PI / 2, h * .3, h * .035, 4);
+  };
+  const pine = (x, h) => {
+    g.strokeStyle = 'rgba(16,20,20,1)'; g.lineWidth = h * .014; g.beginPath(); g.moveTo(x, H); g.lineTo(x, H - h); g.stroke();
+    for (let y = h * .1; y < h * .985; y += h * .022) { const l = (h - y) * .23 * rr(.65, 1.15) + 2; for (const s of [-1, 1]) for (let q = 0; q < 7; q++) { const u = (q + rnd()) / 7, bx = x + s * l * u, by = H - y + l * .32 * u * u; g.lineWidth = rr(1, 2.4); g.strokeStyle = `rgba(${16 + rnd() * 40},20,20,.95)`; g.beginPath(); g.moveTo(bx - s * l * .2, by - l * .05); g.quadraticCurveTo(bx, by, bx + s * rr(1, 4), by + rr(4, 11)); g.stroke(); } }
+  };
+  for (let i = 0; i < 88; i++) { const x = (i + rr(-.4, .4)) / 88 * W, e = .62 + .3 * sin(i * .71) * sin(i * .19 + 1), X = (x + W) % W; wrapDraw(X, 140, q => { const s = seed; seed = i * 977 + 13; if ((i * 7) % 5 < 2) pine(q, H * e * rr(.8, 1.02)); else broad(q, H * e * rr(.62, .8), 150); seed = s; }); }
+});
+treeTex.wrapS = THREE.RepeatWrapping;
+
+// ------------------------------------------------------------ shared uniforms and light
+const HERO_EL = .157, moonDir = V3(0, sin(HERO_EL), -cos(HERO_EL));
+const C = h => new THREE.Color(h);          // hex is converted to linear by three
+const ACTS = [
+  { top: C('#02051c'), mid: C('#0b2464'), hor: C('#2b86b4'), moon: C('#eaf4ff'), fogA: C('#0c3a68'), fogB: C('#7cc4e8'), key: C('#cfe2ff'), amb: C('#33599c'), deep: C('#021024'), cloud: C('#7fb2e0'), glow: 1 },
+  { top: C('#0b0220'), mid: C('#3d0a55'), hor: C('#c4204e'), moon: C('#ffbfa0'), fogA: C('#3b0c46'), fogB: C('#ff6f68'), key: C('#ffd3de'), amb: C('#643a94'), deep: C('#12031e'), cloud: C('#ff7f8a'), glow: 1 },
+  { top: C('#141a5c'), mid: C('#70489c'), hor: C('#ffa070'), moon: C('#fff2d2'), fogA: C('#63427e'), fogB: C('#ffbe8a'), key: C('#ffe9d4'), amb: C('#6e6cb8'), deep: C('#0b1238'), cloud: C('#ffb79a'), glow: 1 },
+];
+const U = {
+  uTime: { value: 0 }, uClip: { value: 0 }, uMoon: { value: moonDir }, uNoise: { value: noiseTex() }, uGlow: { value: 1 },
+  uTop: { value: C(0) }, uMid: { value: C(0) }, uHor: { value: C(0) }, uMoonC: { value: C(0) }, uFogA: { value: C(0) }, uFogB: { value: C(0) }, uKey: { value: C(0) }, uAmb: { value: C(0) }, uDeep: { value: C(0) }, uCloud: { value: C(0) },
+};
+const PALKEYS = { uTop: 'top', uMid: 'mid', uHor: 'hor', uMoonC: 'moon', uFogA: 'fogA', uFogB: 'fogB', uKey: 'key', uAmb: 'amb', uDeep: 'deep', uCloud: 'cloud' };
+for (const k in PALKEYS) U[k].value.copy(ACTS[0][PALKEYS[k]]);
+
+const COMMON = `
+uniform float uTime, uClip, uGlow; uniform vec3 uMoon, uTop, uMid, uHor, uMoonC, uFogA, uFogB, uKey, uAmb, uDeep, uCloud; uniform sampler2D uNoise;
+vec3 fogColor(vec3 rd){ float m=max(dot(rd,uMoon),0.0); float m2=m*m; m2*=m2; return uFogA*.42 + uFogB*(m2*.07 + pow(m,30.0)*.20); }
+float fogAmt(vec3 wp, vec3 cam){
+  vec3 d=wp-cam; float L=length(d); float h=1.1;
+  float dy=d.y/h; float a=exp(-max(cam.y,0.0)/h); float b=exp(-max(wp.y,0.0)/h);
+  float integ=abs(dy)>.01? abs(a-b)/abs(dy) : a;
+  float n=texture2D(uNoise, wp.xz*.021+vec2(uTime*.006,uTime*.003)).r;
+  float tau=L*(.0070 + .050*integ*smoothstep(.28,.85,n));
+  tau*=smoothstep(7.0,22.0,L);
+  return 1.0-exp(-tau);
+}
+vec3 fog(vec3 c, vec3 wp){ vec3 rd=normalize(wp-cameraPosition); return mix(c, fogColor(rd), fogAmt(wp,cameraPosition)); }
+const vec3 KEY=vec3(-.46,.66,.59);
+`;
+const mats = [];
+function mat(vs, fs, o = {}) {
+  const m = new THREE.ShaderMaterial({ vertexShader: COMMON + vs, fragmentShader: COMMON + fs, uniforms: { ...U, ...(o.uniforms || {}) }, side: THREE.DoubleSide, ...o.p });
+  mats.push(m); return m;
+}
+
+// ------------------------------------------------------------ sky
+const skyMat = mat(`varying vec3 vD; void main(){ vD=position; vec4 p=projectionMatrix*mat4(mat3(viewMatrix))*vec4(position,1.0); gl_Position=p.xyww; }`, `
+varying vec3 vD; uniform sampler2D uMoonT;
+float h21(vec2 p){ p=fract(p*vec2(234.34,435.345)); p+=dot(p,p+34.23); return fract(p.x*p.y); }
+void main(){
+  vec3 d=normalize(vD); float y=max(d.y,0.0);
+  float az=atan(d.x,-d.z);
+  vec3 c=mix(uHor*.62, uMid*.8, smoothstep(0.0,.20,y)); c=mix(c,uTop,smoothstep(.14,.62,y));
+  float m=dot(d,uMoon), away=smoothstep(-.4,.95,m); c*=mix(.38,1.0,away);
+  float ang=acos(clamp(m,-1.0,1.0)); const float R=.122;
+  // stars with varied size and colour
+  vec2 q=vec2(az*34.0,d.y*38.0); vec2 id=floor(q), f=fract(q)-.5; float h=h21(id);
+  vec2 o=(vec2(h21(id+7.1),h21(id+3.7))-.5)*.7; float s=max(0.0,1.0-length(f-o)*mix(22.0,9.0,pow(h21(id+1.3),8.0)));
+  float tw=.7+.3*sin(uTime*(1.0+h*3.0)+h*60.0);
+  c+=step(.62,h)*s*s*tw*mix(vec3(.6,.8,1.4),vec3(1.4,1.1,.8),h21(id+9.0))*smoothstep(.06,.3,y)*smoothstep(R*1.4,R*4.0,ang)*1.3;
+  // moon disc
+  vec3 rt=normalize(cross(vec3(0.0,1.0,0.0),uMoon)), up=cross(uMoon,rt);
+  vec2 muv=vec2(-dot(d,rt),dot(d,up))/sin(R);
+  float r=length(muv); float disc=m>0.0? 1.0-smoothstep(.985,1.0,r):0.0;
+  vec3 mt=vec3(texture2D(uMoonT,muv*.5+.5).r); mt=pow(mt,vec3(2.3));
+  c=mix(c, uMoonC*mt*(1.12-.34*r*r*r*r), disc);
+  // halo and corona
+  float e=max(ang-R,0.0);
+  c+=uMoonC*uFogB*(exp(-e*20.0)*.34+exp(-e*6.0)*.12)*(1.0-disc)*step(0.0,m);
+  c+=uFogB*.05*exp(-pow((ang-.30)*36.0,2.0));
+  // clouds in long torn banks, silver near the moon
+  vec2 cu=d.xz/(y+.13); 
+  float n1=texture2D(uNoise,cu*vec2(.022,.055)+vec2(uTime*.0011,0.0)).r, n2=texture2D(uNoise,cu*vec2(.09,.19)+vec2(uTime*.002,.3)).g;
+  float dens=smoothstep(.50,.86,n1*.72+n2*.36)*smoothstep(.015,.10,y);
+  float edge=dens*(1.0-dens)*4.0;
+  float lit=exp(-ang*2.6);
+  vec3 cc=uCloud*(.045+lit*.75*edge+lit*.16)+uMid*.18;
+  c=mix(c, cc, dens*mix(.78,.36,disc));
+  // far hills
+  float ridge=.030+.034*texture2D(uNoise,vec2(az/6.28318*2.0,.17)).r+.014*texture2D(uNoise,vec2(az/6.28318*7.0,.6)).g;
+  float hill=1.0-smoothstep(ridge-.0014,ridge+.0014,d.y);
+  c=mix(c, fogColor(d)*mix(1.05,.45,smoothstep(0.0,ridge,d.y)), hill*.94);
+  gl_FragColor=vec4(c,1.0);
+}`, { uniforms: { uMoonT: { value: moonTex } }, p: { depthWrite: false, side: THREE.BackSide } });
+const sky = new THREE.Mesh(new THREE.IcosahedronGeometry(50, 3), skyMat); sky.frustumCulled = false; sky.renderOrder = -10; scene.add(sky);
+skyMat.side = THREE.DoubleSide;
+
+// tree banks
+for (const [r, h, o, k] of [[120, 19, .13, 4], [74, 11.5, .4, 3]]) {
+  const m = mat(`varying vec2 vU; varying vec3 vW; void main(){ vU=uv; vW=position; gl_Position=projectionMatrix*viewMatrix*vec4(position,1.0); }`, `
+  varying vec2 vU; varying vec3 vW; uniform sampler2D uT;
+  void main(){ if(uClip>.5&&vW.y<0.0) discard; vec4 t=texture2D(uT,vec2(vU.x*${k}.0+${o},vU.y)); float a=t.a; if(a<.02) discard;
+    vec3 rd=normalize(vW-cameraPosition); vec3 fc=fogColor(rd);
+    float mist=mix(1.0,${r > 100 ? '.50' : '.20'},smoothstep(0.0,.62,vU.y));
+    vec3 c=mix(vec3(.002,.006,.012)+uAmb*t.r*.10, fc, mist); gl_FragColor=vec4(c,a); }`, { uniforms: { uT: { value: treeTex } }, p: { transparent: true, depthWrite: false } });
+  const g = new THREE.CylinderGeometry(r, r, h, 96, 1, true); g.translate(0, h / 2 - .1, 0);
+  const t = new THREE.Mesh(g, m); t.renderOrder = -9 + (r < 100); t.frustumCulled = false; scene.add(t);
+}
+
+// ------------------------------------------------------------ swan geometry (forward +z, waterline y = 0)
+const keyed = (K, x) => { let i = 1; while (i < K.length - 1 && x > K[i][0]) i++; const a = K[i - 1], b = K[i], p = K[max(0, i - 2)], n = K[min(K.length - 1, i + 1)], t = clamp((x - a[0]) / (b[0] - a[0])), h = b[0] - a[0];
+  return a.map((_, j) => { if (!j) return x; const ma = p === a ? (b[j] - a[j]) / h : (b[j] - p[j]) / (b[0] - p[0]), mb = n === b ? (b[j] - a[j]) / h : (n[j] - a[j]) / (n[0] - a[0]); const t2 = t * t, t3 = t2 * t; return (2 * t3 - 3 * t2 + 1) * a[j] + (t3 - 2 * t2 + t) * h * ma + (-2 * t3 + 3 * t2) * b[j] + (t3 - t2) * h * mb; }); };
+//             -z     top   bottom  half width
+const BODY = [[-.53, .160, .159, .0004], [-.515, .215, .075, .062], [-.47, .262, .005, .115], [-.38, .305, -.07, .172], [-.22, .335, -.115, .225], [-.03, .345, -.125, .248], [.16, .330, -.11, .236], [.32, .296, -.05, .188], [.46, .256, .03, .125], [.58, .228, .115, .070], [.70, .212, .170, .022]];
+function surf(z, al, inflate = 1) {
+  const [, t, b, w] = keyed(BODY, clamp(-z, -.53, .70)), cy = mix(b, t, .52), s = sin(al), c = cos(al);
+  return V3(w * inflate * Math.sign(s) * pow(abs(s), .92), cy + (c > 0 ? (t - cy) * (1 + (inflate - 1) * .8) : (cy - b)) * c, z);
+}
+const surfN = (z, al, f) => { const e = .02, a = surf(z, al + e, f).sub(surf(z, al - e, f)), b = surf(z + e, al, f).sub(surf(z - e, al, f)); return a.cross(b).multiplyScalar(-1).normalize(); };
+function grid(nu, nv, fn) {                 // fn(u,v) -> {p,n,a}
+  const P = [], N = [], A = [], I = [];
+  for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) { const o = fn(i / nu, j / nv); P.push(...o.p); N.push(...o.n); A.push(...o.a); }
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) { const a = j * (nu + 1) + i, b = a + nu + 1; I.push(a, b, a + 1, a + 1, b, b + 1); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3)); g.setAttribute('aA', new THREE.Float32BufferAttribute(A, 4)); g.setIndex(I); return g;
+}
+const NECK = .80;
+//             along   top    bottom  half width
+const HEAD = [[0, .150, .150, .150], [.07, .118, .122, .112], [.16, .086, .088, .078], [.28, .061, .061, .056], [.44, .047, .047, .044], [.62, .040, .040, .038], [.74, .040, .039, .036], [.80, .046, .038, .038], [.845, .056, .038, .043], [.885, .058, .038, .0435], [.925, .049, .036, .038], [.955, .041, .032, .031], [.985, .031, .026, .0245], [1.02, .0205, .021, .0215], [1.055, .0135, .0165, .0225], [1.085, .009, .0125, .0215], [1.102, .005, .009, .014], [1.110, .0005, .001, .001]];
+const bodyGeo = (() => {
+  const body = grid(36, 44, (u, v) => { const al = u * TAU, z = .53 - pow(v, 1.12) * 1.23, p = surf(z, al), n = surfN(clamp(z, -.68, .515), al, 1); if (v < .02) n.set(0, 0, 1); return { p: [p.x, p.y, p.z], n: [n.x, n.y, n.z], a: [0, al, z, 0] }; });
+  const neck = grid(20, 74, (u, v) => {
+    const d = v < .5 ? v * 2 * .78 : .78 + (v - .5) * 2 * .33, al = u * TAU, [, t, b, w] = keyed(HEAD, d), e = .006, k = keyed(HEAD, min(1.11, d + e)), q = keyed(HEAD, max(0, d - e)), s = sin(al), c = cos(al), R = c > 0 ? t : b;
+    const slope = -((c > 0 ? k[1] - q[1] : k[2] - q[2]) * c * c + (k[3] - q[3]) * s * s) / (2 * e), n = V3(s / w, c / R, 0).normalize(); n.z = clamp(slope, -3, 3); n.normalize();
+    return { p: [w * s, R * c, d], n: [n.x, n.y, n.z], a: [1, al, d, 0] };
+  });
+  const eye = s => grid(10, 6, (u, v) => { const a = u * TAU, b = v * PI, n = [sin(b) * cos(a), cos(b), sin(b) * sin(a)]; return { p: [s * .0375 + n[0] * .0085, .021 + n[1] * .0085, .898 + n[2] * .0085], n, a: [3, 0, .898, 0] }; });
+  const arm = s => grid(10, 26, (u, v) => { const a = u * TAU; return { p: [cos(a), sin(a), v * 3], n: [cos(a), sin(a), 0], a: [2, a, v, s] }; });
+  return mergeGeometries([body, neck, eye(1), eye(-1), arm(1), arm(-1)]);
+})();
+
+const featherGeo = (() => {
+  const P = [], AF = [], AL = [], FR = [], FD = [], FN = [], I = []; const NV = 9, NU = 2; let base = 0;
+  const TW = [.42, .72, .9, .98, 1, 1, .97, .88, .66, .16];
+  function feather(side, a, len, wid, fan, layer, set, type, z, al, infl, curlK = 1) {
+    const r = surf(z, al, infl), q = surf(z - .22, al * .80, infl), d = q.sub(r).normalize(), n = surfN(z - .05, al, infl);
+    n.addScaledVector(d, -n.dot(d)).normalize(); r.addScaledVector(n, layer * .28);
+    for (let j = 0; j <= NV; j++) for (let i = 0; i <= NU; i++) {
+      const v = j / NV; P.push((i / NU * 2 - 1), v, TW[j]); AF.push(a, len, wid, fan); AL.push(layer, set, type + curlK * .01, side); FR.push(r.x, r.y, r.z); FD.push(d.x, d.y, d.z); FN.push(n.x, n.y, n.z);
+      if (i < NU && j < NV) { const b = base + j * (NU + 1) + i; I.push(b, b + NU + 1, b + 1, b + 1, b + NU + 1, b + NU + 2); }
+    } base += (NV + 1) * (NU + 1);
+  }
+  const alf = a => mix(.16, 1.72, clamp(a / 2.2));
+  for (const s of [1, -1]) {
+    for (let i = 0; i < 10; i++) { const t = i / 9; feather(s, mix(2.06, 3, t), [.385, .41, .435, .455, .47, .475, .47, .45, .415, .36][i], .037 - .007 * t, mix(.34, 1.32, pow(t, .9)), .001 + t * .003, 0, 1, mix(.02, -.10, t), mix(1.6, 1.15, t), 1.02); }
+    for (let i = 0; i < 17; i++) { const t = i / 16, a = mix(.98, 2.0, t); feather(s, a, mix(.35, .375, t), .034, mix(.02, .30, t), .006 + (1 - t) * .004, 0, 2, mix(-.10, .06, t), alf(a) + rr(-.02, .02), 1.10); }
+    for (let i = 0; i < 9; i++) { const t = i / 8, a = mix(.05, .95, t); feather(s, a, mix(.25, .37, t), .042, mix(-.45, .0, t), .012 + (1 - t) * .004, 0, 3, mix(-.10, -.13, t), alf(a), 1.13, 1 + rr(0, 4)); }
+    for (let i = 0; i < 25; i++) { const t = (i + rr(-.2, .2)) / 24, a = mix(.05, 2.9, t); feather(s, a, .185 + rr(-.01, .01), .030, a > 2 ? (a - 2) * 1.05 + .3 : mix(-.2, .3, a / 2), .018 + (1 - t) * .003, .012, 4, .085 + rr(-.012, .012), alf(a * .74), 1.15); }
+    for (let i = 0; i < 25; i++) { const t = (i + .5 + rr(-.2, .2)) / 25, a = mix(.03, 2.92, t); feather(s, a, .125 + rr(-.01, .01), .027, a > 2 ? (a - 2) * .95 + .3 : mix(-.15, .3, a / 2), .025 + (1 - t) * .003, .004, 5, .165 + rr(-.012, .012), alf(a * .75), 1.17); }
+    for (let k = 0; k < 2; k++) for (let i = 0; i < 25; i++) { const t = (i + k * .5 + rr(-.2, .2)) / 25, a = mix(.03, 2.94, t); feather(s, a, .095 - k * .02 + rr(-.008, .008), .024, a > 2 ? (a - 2) * .9 + .3 : mix(-.1, .3, a / 2), .028 + k * .003, -.018 - k * .026, 6, .235 + k * .065 + rr(-.012, .012), alf(a * .76), 1.17 - k * .05); }
+    for (let k = 0; k < 3; k++) for (let i = 0; i < 22; i++) { const t = (i + k * .33 + rr(-.2, .2)) / 22, a = mix(.05, 2.9, t); feather(s, a, [.20, .13, .085][k] + rr(-.01, .01), .031, a > 2 ? (a - 2) * 1.0 + .3 : mix(-.1, .3, a / 2), -.010 - k * .008, [.01, 0, -.014][k], 7, .02, 1.2, 1.0); }
+  }
+  for (let i = 0; i < 13; i++) { const t = i / 12 * 2 - 1; const b = base; feather(1, 0, .27 - abs(t) * .07, .034, t * .42, .002 + (1 - abs(t)) * .010, 0, 9, -.5, 0, 1); for (let q = b; q < base; q++) { FR[q * 3] = t * .055; FR[q * 3 + 1] = .212 - abs(t) * .022; FR[q * 3 + 2] = -.52; FD[q * 3] = sin(t * .42); FD[q * 3 + 1] = .10; FD[q * 3 + 2] = -cos(t * .42); FN[q * 3] = t * .35; FN[q * 3 + 1] = 1; FN[q * 3 + 2] = .08; } }
+  const g = new THREE.BufferGeometry(); const S = (n, a, k) => g.setAttribute(n, new THREE.Float32BufferAttribute(a, k));
+  S('position', P, 3); S('aF', AF, 4); S('aL', AL, 4); S('aFR', FR, 3); S('aFD', FD, 3); S('aFN', FN, 3); g.setIndex(I); return g;
+})();
+
+const NW = 17, NF = 9, NS = NW + NF;        // 16 white + 1 black on the water, 9 in flight
+const inst = {}; for (const [n, k] of [['iPos', 4], ['iPose', 4], ['iN1', 3], ['iN2', 3], ['iMisc', 4], ['iM2', 4]]) { inst[n] = new THREE.InstancedBufferAttribute(new Float32Array(NS * k), k); inst[n].setUsage(THREE.DynamicDrawUsage); }
+const SWANVS = `
+attribute vec4 iPos, iPose, iMisc, iM2; attribute vec3 iN1, iN2;
+varying vec3 vW, vN; varying float vBlack;
+vec3 toW(vec3 p){ vec3 pv=vec3(0.0,.04,-.28); p-=pv; float c=cos(iMisc.x), s=sin(iMisc.x); p=vec3(p.x, p.y*c+p.z*s, p.z*c-p.y*s); c=cos(iMisc.y); s=sin(iMisc.y); p=vec3(p.x*c-p.y*s, p.x*s+p.y*c, p.z)+pv; p*=iMisc.w; c=cos(iPos.w); s=sin(iPos.w); return vec3(p.x*c+p.z*s, p.y, p.z*c-p.x*s)+iPos.xyz; }
+vec3 dirW(vec3 p){ float c=cos(iMisc.x), s=sin(iMisc.x); p=vec3(p.x, p.y*c+p.z*s, p.z*c-p.y*s); c=cos(iMisc.y); s=sin(iMisc.y); p=vec3(p.x*c-p.y*s, p.x*s+p.y*c, p.z); c=cos(iPos.w); s=sin(iPos.w); return vec3(p.x*c+p.z*s, p.y, p.z*c-p.x*s); }
+vec3 bS,bE,bWr,bT,dU,dF,dH;
+void bones(){
+  float o=iPose.x, t=smoothstep(.05,1.0,o), e=iPose.y, b=iM2.y;
+  dU=normalize(mix(vec3(.30,.10,-1.0), vec3(cos(e-b*.3),sin(e-b*.3),-.20), t));
+  dF=normalize(mix(vec3(.22,.06,1.0), vec3(cos(e+.10+b*.5),sin(e+.10+b*.5),.26), t));
+  dH=normalize(mix(vec3(.04,.0,-1.0), vec3(cos(e+.02+b*1.3),sin(e+.02+b*1.3),-.10), smoothstep(.2,1.0,o)));
+  bS=vec3(.095,.262,.19); bE=bS+dU*.26; bWr=bE+dF*.30; bT=bWr+dH*.21;
+}
+vec3 armP(float a){ return a<1.0? mix(bS,bE,a) : a<2.0? mix(bE,bWr,a-1.0) : mix(bWr,bT,a-2.0); }
+vec3 armD(float a){ vec3 d=mix(dU,dF,smoothstep(.55,1.45,a)); return normalize(mix(d,dH,smoothstep(1.6,2.4,a))); }
+`;
+const SWANLIT = `
+varying vec3 vW, vN; varying float vBlack;
+vec3 lit(vec3 N, vec3 V, vec3 alb, float ao, float trans, float gloss){
+  float k=dot(N,KEY), kd=max((k+.25)/1.25,0.0), m=dot(N,uMoon), md=max((m+.12)/1.12,0.0), bk=max(-m,0.0);
+  vec3 up=mix(uDeep*1.4+uFogA*.35, uAmb*.95+uMid*.35, N.y*.5+.5);
+  vec3 c=alb*(uKey*kd*.80*mix(.55,1.0,ao) + uMoonC*md*1.15*ao + up*ao*.85 + uMoonC*uFogB*bk*trans*1.9);
+  float fr=pow(1.0-max(dot(N,V),0.0),3.0); vec3 H=normalize(uMoon+V);
+  c+=uMoonC*fr*(.16+.65*max(dot(-V,uMoon),0.0))*ao*mix(.16,1.0,min(1.0,alb.g*2.0));
+  c+=uKey*gloss*(pow(max(dot(N,normalize(KEY+V)),0.0),34.0)*.55 + pow(max(dot(N,H),0.0),20.0)*.4);
+  float wl=smoothstep(.0,.13,vW.y); c*=mix(.42,1.0,wl);
+  return c;
+}`;
+const bodyMat = mat(SWANVS + `
+attribute vec4 aA; varying vec4 vA; varying vec3 vP;
+float nk(float s){ s*=5.0; vec3 a=iN1, b=iN2; if(s<1.0) return mix(a.x,a.y,smoothstep(0.0,1.0,s)); if(s<2.0) return mix(a.y,a.z,smoothstep(0.0,1.0,s-1.0)); if(s<3.0) return mix(a.z,b.x,smoothstep(0.0,1.0,s-2.0)); if(s<4.0) return mix(b.x,b.y,smoothstep(0.0,1.0,s-3.0)); return mix(b.y,b.z,smoothstep(0.0,1.0,s-4.0)); }
+void main(){
+  vec3 p=position, n=normal; vA=aA; vP=position; vBlack=iPose.w;
+  if(aA.x>.5 && (aA.x<1.5 || aA.x>2.5)){
+    float d=position.z, L=min(d,${NECK.toFixed(2)}), ds=L/18.0; vec3 q=vec3(0.0,.205,.335); vec3 T=vec3(0.0,0.0,1.0); float a=0.0, y=0.0;
+    for(int i=0;i<18;i++){ float s=(float(i)+.5)*ds/${NECK.toFixed(2)}; a=nk(s); y=iMisc.z*s*s; T=vec3(sin(y)*cos(a),sin(a),cos(y)*cos(a)); q+=T*ds; }
+    if(d>0.0){ a=nk(L/${NECK.toFixed(2)}); float s=L/${NECK.toFixed(2)}; y=iMisc.z*s*s; } T=vec3(sin(y)*cos(a),sin(a),cos(y)*cos(a)); vec3 R=vec3(cos(y),0.0,-sin(y)), B=cross(T,R);
+    q+=T*max(0.0,d-${NECK.toFixed(2)});
+    float kn=(1.0-iPose.w)*.016*exp(-pow((d-.962)*52.0,2.0))*max(0.0,normal.y);
+    p=q+R*position.x+B*(position.y+kn); n=normalize(R*normal.x+B*normal.y+T*normal.z);
+  } else if(aA.x>1.5){
+    bones(); float a=position.z; vec3 D=armD(a), X=normalize(cross(D,vec3(0.0,0.0,1.0))), Y=cross(X,D); float r=mix(.034,.011,a/3.0)*smoothstep(.1,.5,iPose.x);
+    n=X*position.x*.8+Y*position.y; p=armP(a)+(X*position.x*.62+Y*position.y)*r; p.x*=aA.w; n.x*=aA.w; n=normalize(n);
+  }
+  if(aA.x>.5&&aA.x<1.5&&position.z<.45){ vec3 e=p-vec3(0.0,.105,.03), rr=vec3(.245,.235,.505); float f=length(e/rr); n=normalize(mix(normalize(e/(rr*rr)),n,smoothstep(1.02,1.62,f))); }
+  vW=toW(p); vN=dirW(n); gl_Position=projectionMatrix*viewMatrix*vec4(vW,1.0);
+}`, SWANLIT + `
+varying vec4 vA; varying vec3 vP;
+void main(){
+  if(uClip>.5&&vW.y<0.0) discard;
+  vec3 V=normalize(cameraPosition-vW), N=normalize(vN);
+  vec3 white=vec3(.93,.95,.97), black=vec3(.020,.021,.028), alb=mix(white,black,vBlack); float ao=1.0, gl=vBlack*.10;
+  float dist=length(cameraPosition-vW);
+  if(vA.x<.5){ // small overlapping contour feathers
+    vec2 q=vec2(vA.y*5.1, -vA.z*19.0+40.0); q+=(texture2D(uNoise,vec2(vA.y*.16,vA.z*.8)).bg-.5)*1.1; float ro=floor(q.y), fy=q.y-ro;
+    float x0=fract(q.x+.5*mod(ro-1.0,2.0))-.5, x1=fract(q.x+.5*mod(ro,2.0))-.5, b0=.66*sqrt(max(0.0,1.0-4.0*x0*x0)), d0=fy-b0, on=step(d0,0.0);
+    float lx=mix(x1,x0,on), tipd=mix(1.0+.66*sqrt(max(0.0,1.0-4.0*x1*x1))-fy,-d0,on);
+    float k=smoothstep(.50,.10,vA.z)*exp(-dist*.06)*mix(.85,.42,vBlack); float sh=mix(smoothstep(0.0,.42,d0),1.0,on);
+    alb*=mix(1.0,mix(.70,1.0,sh)*(1.0+.10*smoothstep(.25,.0,tipd))*(1.0-.05*smoothstep(.06,.0,abs(lx))),k);
+    vec3 tz=normalize(cross(N,vec3(0.0,1.0,.01))); N=normalize(N+(tz*lx*.55+vec3(0.0,.16-.3*(1.0-min(tipd,1.0)),0.0))*k*(.5+.5*vBlack)); ao=mix(.78,1.0,smoothstep(-.10,.20,vW.y));
+  } else if(vA.x<1.5){
+    float d=vP.z; float al=vA.y; float n=texture2D(uNoise,vec2(al*.55,d*3.0)).a; alb*=.94+.10*n;
+    float sd=abs(sin(al)), up=cos(al);
+    if(vBlack<.5){
+      float lore=smoothstep(.900,.912,d-(1.0-smoothstep(.0,.55,abs(up-.32)))*-.022+ (abs(up-.32))*-.030);
+      float bill=smoothstep(.950,.956,d+up*.006);
+      vec3 org=mix(vec3(.92,.22,.03),vec3(1.0,.36,.07),smoothstep(-.2,.8,up));
+      vec3 col=mix(vec3(.012),org,bill); col=mix(col,vec3(.015),smoothstep(1.086,1.093,d)); 
+      col=mix(col,vec3(.012),smoothstep(.10,.0,abs(up+.22))*bill*.85); 
+      col=mix(col,vec3(.01),smoothstep(.013,.004,length(vec2((d-1.005),(up-.62)*.03)))*step(.0,up)*.9);
+      col=mix(col,vec3(.014),smoothstep(.55,.85,up)*(1.0-smoothstep(.968,.978,d)));
+      alb=mix(alb,col,lore); gl=max(gl,lore*.9);
+    } else {
+      float bill=smoothstep(.922,.930,d+up*.012-(1.0-sd)*.0); vec3 col=vec3(.78,.022,.03);
+      col=mix(col,vec3(.95,.86,.84),smoothstep(1.044,1.049,d)*(1.0-smoothstep(1.066,1.071,d)));
+      col=mix(col,vec3(.05,0.0,0.0),smoothstep(.10,.0,abs(up+.22))*.8);
+      alb=mix(alb,col,bill); gl=mix(.28,1.0,bill);
+    }
+
+  } else if(vA.x>2.5){ alb=mix(vec3(.01),vec3(.45,.01,.01),vBlack); gl=2.6; }
+  if(vA.x<1.5){ // fine down, lying along the body
+    float cs=vA.x<.5? vA.z:-vP.z; vec4 dn=texture2D(uNoise,vec2(vA.y*.95,cs*1.1)), d2=texture2D(uNoise,vec2(vA.y*2.1+.4,cs*2.3)); float q=exp(-dist*.07)*(1.0-min(1.0,gl-vBlack*.10)); if(vA.x<.5){ float fw=smoothstep(.12,.36,vA.z); dn=mix(dn,texture2D(uNoise,vec2(vP.x*3.4,vP.y*1.5)),fw); d2=mix(d2,texture2D(uNoise,vec2(vP.x*7.5+.4,vP.y*3.2)),fw); }
+    N=normalize(N+(vec3(dn.a,d2.b,dn.b)-.5)*q*mix(.20,.34,vBlack)); alb*=1.0+(d2.a+dn.b-1.0)*q*mix(.08,.6,vBlack); }
+  vec3 c=lit(N,V,alb,ao,.12,gl); gl_FragColor=vec4(fog(c,vW),1.0);
+}`);
+const featherMat = mat(SWANVS + `
+attribute vec4 aF, aL; attribute vec3 aFR, aFD, aFN; varying vec3 vF; varying float vType, vOpen, vRnd, vArm;
+void main(){ vArm=aF.x;
+  float u=position.x, v=position.y, type=floor(aL.z+.001), ck=fract(aL.z+.001)*100.0; vBlack=iPose.w; vOpen=iPose.x; vType=type; vRnd=fract(aF.x*7.31+aF.y*91.7+aL.y*13.0);
+  bones();
+  vec3 fr=aFR, fd=normalize(aFD), fn=normalize(aFN);
+  float ar=iPose.z*(type>8.5?0.0:1.0), k=type>8.5?0.0:smoothstep(.02,.42,iPose.x);
+  if(type<8.5){ // arched, sail-like folded wing
+    float w=.27*ar; float c=cos(w), s=sin(w); vec3 h=vec3(.08,.27,.24); vec3 q=fr-h; fr=h+vec3(q.x, q.y*c-q.z*s, q.z*c+q.y*s); fd=vec3(fd.x, fd.y*c-fd.z*s, fd.z*c+fd.y*s); fn=vec3(fn.x, fn.y*c-fn.z*s, fn.z*c+fn.y*s);
+    fr.x+=ar*.018; fd=normalize(fd+vec3(.05*ar,0.0,0.0));
+  }
+  vec3 sp=armD(aF.x); float tw=iM2.x; vec3 c0=vec3(0.0,-sin(tw),-cos(tw)); vec3 ch=normalize(c0-sp*dot(c0,sp)); vec3 nn=normalize(cross(sp,ch));
+  float fan=aF.w; vec3 od=normalize(ch*cos(fan)+sp*sin(fan)); vec3 orr=armP(aF.x)+od*aL.y+nn*aL.x;
+  vec3 r=mix(fr,orr,k), d=normalize(mix(fd,od,k)), n=mix(fn,nn,k); n=normalize(n-d*dot(n,d)); vec3 sd=cross(n,d);
+  if(type>6.5&&type<8.5) r=mix(vec3(.06,.2,0.0),r,step(.3,k));
+  float len=aF.y*((type>6.5&&type<8.5)?smoothstep(.25,.5,k):1.0);
+  float wd=aF.z*position.z*(type<1.5? mix(1.0,.72,v):1.0);
+  float asym=type<1.5? .30*(1.0-v*.4):0.0;
+  float air=iM2.y*k*(type<2.5?1.0:.3);
+  float curl=(type<1.5? -.05:type<3.5? -.035:-.012)*mix(.6,1.0,k) - air*.10 + (vBlack>.5&&type>2.5&&type<3.5? .016*ck*(1.0-k):0.0);
+  float rip=type<3.5? sin(uTime*7.0+aF.x*5.0+v*3.0)*.006*k*v*v : 0.0;
+  vec3 p=r+d*len*v+sd*wd*(u-asym)+n*((1.0-u*u)*wd*.24+curl*v*v+rip+u*.0035);
+  vec3 N=normalize(n-sd*(-u)*.42-d*(2.0*curl*v/max(len,.05)));
+  if(type<8.5){ p.x*=aL.w; N.x*=aL.w; }
+  vF=vec3(u,v,len); vW=toW(p); vN=dirW(N); gl_Position=projectionMatrix*viewMatrix*vec4(vW,1.0);
+}`, SWANLIT + `
+varying vec3 vF; varying float vType, vOpen, vRnd, vArm;
+void main(){
+  if(uClip>.5&&vW.y<0.0) discard;
+  vec3 V=normalize(cameraPosition-vW), N=normalize(vN); if(dot(N,V)<0.0) N=-N;
+  float u=vF.x, v=vF.y, dist=length(cameraPosition-vW), det=exp(-dist*.055);
+  bool fl=vType<3.5;
+  vec3 white=vec3(.94,.96,.98)*(.94+.08*vRnd), black=mix(vec3(.022,.023,.032),vec3(.045,.045,.062),v*vRnd);
+  float wp=vType<1.5?1.0: vType<2.5? step(1.62,vArm)*smoothstep(.1,.45,vOpen):0.0; // the black swan's primaries and outer secondaries are white
+  vec3 bk=mix(black,white*.95,wp);
+  vec3 alb=mix(white,bk,vBlack);
+  float br=sin((v*vF.z*520.0-abs(u)*9.0)); alb*=1.0+br*.07*det*smoothstep(.05,.2,abs(u));
+  float ra=smoothstep(.10,.02,abs(u))*(1.0-v*.7); alb=mix(alb,alb*(vBlack>.5?1.6:.80)+.0,ra*.65*det*2.0);
+  float edge=smoothstep(.72,1.0,abs(u)); float tip=smoothstep(.86,1.0,v);
+  float cov=fl? smoothstep(.02,.42,v) : smoothstep(.05,.62,v);
+  float ao=mix(.50,1.0,cov)*(1.0-edge*.20*(1.0-v*.5));
+  float tr=(fl? smoothstep(.25,.7,v)*.85:.26)*vOpen; if(vBlack>.5&&wp<.5) tr*=.6;
+  vec3 c=lit(N,V,alb,ao,tr,vBlack*(vType<1.5?.1:.45)); c*=1.0+tip*.10;
+  if(vBlack>.5&&vType>1.5) c+=uMoonC*pow(1.0-abs(dot(N,V)),2.0)*.05*(tip+edge*.5+.3);
+  gl_FragColor=vec4(fog(c,vW),1.0);
+}`);
+for (const [g, m] of [[bodyGeo, bodyMat], [featherGeo, featherMat]]) {
+  const ig = new THREE.InstancedBufferGeometry(); ig.index = g.index; for (const k in g.attributes) ig.setAttribute(k, g.attributes[k]); for (const k in inst) ig.setAttribute(k, inst[k]); ig.instanceCount = NS;
+  const o = new THREE.Mesh(ig, m); o.frustumCulled = false; scene.add(o);
+}
+
+// ------------------------------------------------------------ ruined arch
+const stoneMat = mat(`varying vec3 vW,vN,vL; varying float vR; attribute float aR; void main(){ vec4 p=vec4(position,1.0); vec3 n=normal; vR=0.0;
+  #ifdef USE_INSTANCING
+  vR=aR; float w=aR*50.0; vec3 q=position*4.0+w; p.xyz+=normal*.0; p=instanceMatrix*p; mat3 im=mat3(instanceMatrix); n=im*(normal/vec3(dot(im[0],im[0]),dot(im[1],im[1]),dot(im[2],im[2])));
+  p.xyz+=normalize(n)*(sin(q.x*1.7)*sin(q.y*2.1+w)*sin(q.z*1.3+w))*.035;
+  #endif
+  vL=position; vW=(modelMatrix*p).xyz; vN=normalize(mat3(modelMatrix)*n); gl_Position=projectionMatrix*viewMatrix*vec4(vW,1.0); }`, `
+varying vec3 vW,vN,vL; varying float vR;
+void main(){
+  if(uClip>.5&&vW.y<0.0) discard;
+  vec3 N=normalize(vN), V=normalize(cameraPosition-vW), a=abs(N); a/=a.x+a.y+a.z;
+  #define TX(k) (texture2D(uNoise,vW.zy*k)*a.x+texture2D(uNoise,vW.xz*k)*a.y+texture2D(uNoise,vW.xy*k)*a.z)
+  vec4 n=TX(.23), n2=TX(.9);
+  float h=n.r*.5+n2.b*.35+n2.a*.15; N=normalize(N+(n.bgr-.5)*.55+(n2.rbg-.5)*.75);
+  vec3 alb=mix(vec3(.16,.18,.21),vec3(.42,.43,.44),h)*(.72+.5*vR);
+  float moss=smoothstep(.42,.72,n.g+N.y*.30-.05); alb=mix(alb,vec3(.045,.10,.055)*(1.0+n2.b),moss*.8);
+  float wet=smoothstep(.9,.0,vW.y); alb*=mix(1.0,.35,wet);
+  float k=max(dot(N,KEY),0.0), m=max(dot(N,uMoon),0.0);
+  vec3 c=alb*(uKey*k*.42+uMoonC*m*1.6+mix(uDeep,uAmb,N.y*.5+.5)*.62);
+  float fr=pow(1.0-max(dot(N,V),0.0),3.0); c+=uMoonC*uFogB*fr*max(dot(-V,uMoon),0.0)*.16*h;
+  c+=wet*uKey*pow(max(dot(N,normalize(KEY+V)),0.0),24.0)*.12;
+  gl_FragColor=vec4(fog(c,vW),1.0);
+}`);
+const AZ = -17, HW = 4.25, SPR = 5.2, RAD = HW * 2;
+const lancet = (x, y) => { const lx = abs(x) - 8.3, w = .95; if (abs(lx) > w) return false; const t = 4.4 + sqrt(max(0, 3.61 - (abs(lx) + w) ** 2)) ; return y > 1.3 && y < t; };
+const SKY = [[-14, 2.2], [-12.7, 2.9], [-12.1, 6.2], [-10.9, 6.9], [-9.9, 7.4], [-9.3, 9.6], [-7.6, 10.1], [-6.9, 12.6], [-4, 13.7], [-1, 13.6], [1, 13.2], [3, 12.7], [5, 10.4], [5.9, 9.9], [6.6, 7.4], [8.2, 6.9], [9.0, 4.6], [9.8, 5.9], [11.2, 5.3], [11.7, 2.4], [13, 1.4]];
+const sky1 = x => { let i = 1; while (i < SKY.length - 1 && x > SKY[i][0]) i++; const a = SKY[i - 1], b = SKY[i]; return mix(a[1], b[1], clamp((x - a[0]) / (b[0] - a[0]))) + sin(x * 5.3) * .22 + sin(x * 11.7) * .14; };
+const inArch = (x, y) => { if (abs(x) < HW + 1.35 && y < SPR) return true; const R = RAD + 1.32; return y >= SPR && hypot(abs(x) + HW, y - SPR) < R; };
+const solid = (x, y) => !inArch(x, y) && !lancet(x, y) && y < sky1(x);
+{
+  const block = new THREE.BoxGeometry(1, 1, 1, 3, 3, 3); { const p = block.attributes.position, n = block.attributes.normal, v = V3(), c = V3(); for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i); for (const k of ['x', 'y', 'z']) if (abs(v[k]) < .4) v[k] = Math.sign(v[k]) * .40; c.set(clamp(v.x, -.41, .41), clamp(v.y, -.41, .41), clamp(v.z, -.41, .41)); v.sub(c).normalize(); n.setXYZ(i, v.x, v.y, v.z); v.multiplyScalar(.09).add(c); p.setXYZ(i, v.x, v.y, v.z); } }
+  const B = [], o = new THREE.Object3D(); o.rotation.order = 'ZYX';
+  const put = (x, y, z, sx, sy, sz, rz = 0, ry = 0, rx = 0) => { o.position.set(x, y, z); o.scale.set(sx, sy, sz); o.rotation.set(rx, ry, rz); o.updateMatrix(); B.push(o.matrix.clone()); };
+  // voussoirs: three stepped orders, each arc struck from the opposite springing point
+  const TH = Math.acos(HW / RAD);
+  for (let ord = 0; ord < 3; ord++) for (const s of [-1, 1]) { const R = RAD + .22 + ord * .46, n = 15 + ord, dep = .7 + ord * .55, top = Math.acos(HW / R); for (let i = 0; i < n; i++) { const a = (i + .5) / n * top, x = -s * HW + s * R * cos(a), y = SPR + R * sin(a); if (ord === 2 && s > 0 && i > 6 && i < 11) continue; put(x, y, AZ, .46, R * top / n * .985, dep + rr(-.05, .05), s * a, 0); } }
+  put(0, SPR + RAD * sin(TH) + .45, AZ, .62, 1.15, 1.95);
+  // masonry around it, broken to a ragged skyline, with two side lancets
+  for (let r = 0; r < 26; r++) { const y = .1 + r * .55; for (let x = -13.6 + (r % 2) * .5; x < 12.8;) { const w = rr(.75, 1.5), cx = x + w / 2; x += w; const near = y > sky1(cx) - .7;
+    for (let q = 0; q < (near ? 2 : 1); q++) { const ww = near ? w / 2 : w, qx = near ? cx + (q - .5) * ww : cx; if (!solid(qx + (qx < 0 ? ww * .35 : -ww * .35), y) || (near && rnd() < .10)) continue; put(qx, y, AZ + rr(-.04, .04), ww * 1.005, .56, 1.15 + rr(-.07, .07), near ? rr(-.05, .05) : rr(-.006, .006)); } } }
+  for (const s of [-1, 1]) for (let i = 0; i < 11; i++) for (const e of [-1, 1]) { const a = i / 10 * 1.047, qx = e * (-.95 + 1.9 * cos(a)), x = s * (8.3 + qx), y = 4.4 + 1.9 * sin(a); if (y < sky1(x) + .3) put(x, y, AZ, .26, .26, 1.4, e * a); if (i && i < 9 && y < 7) put(s * (8.3 + e * .98), 1.2 + i * .36, AZ, .22, .37, 1.35); }
+  for (let x = -10.6; x < 6.2; x += .74) if (abs(x) > 5.6 && solid(x, 7.4)) put(x, 7.0, AZ + .58, .75, .22, .36);   // string course
+  // buttresses
+  for (const [x, h] of [[-10.9, 6.6], [10.4, 5.2], [-6.1, 9.5], [6.1, 8.2]]) for (let y = .1; y < h; y += .43) put(x, y, AZ + .95 - y * .05, 1.0 + rr(-.04, .04), .42, 1.3 - y * .06);
+  // fallen stones and steps
+  for (let i = 0; i < 46; i++) { const s = rnd() < .5 ? -1 : 1, x = s * rr(4.4, 14), z = AZ + 1.2 + pow(rnd(), 1.7) * 6; put(x, rr(-.1, .22), z, rr(.5, 1.1), rr(.35, .6), rr(.5, 1), rr(-.4, .4), rr(0, 3), rr(-.4, .4)); }
+  for (let k = 0; k < 3; k++) for (let x = -5.6; x < 5.6; x += 1.12) put(x + .5 + rr(-.03, .03), .27 - k * .15, AZ + 1.1 + k * .5, 1.1, .3, 1.0, rr(-.01, .01));
+  // freestanding pier stumps: drums
+  const inMesh = (g, L) => { const m = new THREE.InstancedMesh(g, stoneMat, L.length); L.forEach((q, i) => m.setMatrixAt(i, q)); g.setAttribute('aR', new THREE.InstancedBufferAttribute(Float32Array.from(L, rnd), 1)); m.frustumCulled = false; scene.add(m); };
+  inMesh(block, B);
+  const lathe = p => new THREE.LatheGeometry(p.map(q => new THREE.Vector2(...q)), 20), D = [], K = [], add = (L, x, y, z, r, h, rz = 0) => { o.position.set(x, y, z); o.scale.set(r, h, r); o.rotation.set(0, rnd() * 6, rz); o.updateMatrix(); L.push(o.matrix.clone()); };
+  const shaft = (x, z, r, h) => { for (let y = 0; y < h - .2; y += 1.05) add(D, x + rr(-.01, .01), y, z, r, 1.04); };
+  for (const s of [-1, 1]) for (const [dx, dz, r] of [[.24, .42, .2], [.66, .78, .22], [1.12, 1.05, .2], [.24, -.42, .2]]) { shaft(s * (HW + dx), AZ + dz, r, SPR); add(K, s * (HW + dx), SPR - .52, AZ + dz, r * 1.12, .62); add(K, s * (HW + dx), .55, AZ + dz, r * 1.15, -.5); }
+  for (const [x, z, h] of [[-9.6, -10.4, 4.4], [-12.6, -8.2, 2.3], [9.4, -11, 3.3], [12.8, -9, 5.4]]) { shaft(x, z, .5, h); add(K, x, .75, z, .56, -.7); if (h > 4) add(K, x, floor(h / 1.05 + .8) * 1.05, z, .56, .8); }
+  inMesh(lathe([[.0, 0], [.94, 0], [1, .03], [1, .5], [.985, .97], [.94, 1], [0, 1]]), D);
+  inMesh(lathe([[0, 0], [1.02, 0], [1.16, .06], [1.02, .14], [1.0, .3], [1.12, .55], [1.42, .78], [1.5, .82], [1.5, .98], [0, 1]]), K);
+  // broken window tracery against the moon
+  const tubes = [], tube = (pts, r) => tubes.push(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), max(8, pts.length * 4), r, 7));
+  const arc = (cx, cy, R, a0, a1, n = 16) => Array.from({ length: n + 1 }, (_, i) => { const a = mix(a0, a1, i / n); return V3(cx + R * cos(a), cy + R * sin(a), AZ); });
+  const OY = SPR + 4.55, OR = 1.93; tube(arc(0, OY, OR, -1.25, 4.05, 40), .135);
+  for (let i = 0; i < 6; i++) { const a = PI / 2 + i * PI / 3; if (i === 3) continue; const cx = cos(a) * 1.12, cy = OY + sin(a) * 1.12, open = i === 2 || i === 4 ? .9 : 0; tube(arc(cx, cy, .74, a - 2.0 + open * (i === 4), a + 2.0 - open * (i === 2), 14), .07); }
+  tube(arc(-HW + 3.95, SPR, 3.95, PI, PI - 1.02, 14), .12); tube(arc(HW - 3.95, SPR, 3.95, 0, .72, 12), .12);
+  tube(arc(-HW + 2.0, SPR - .2, 1.9, PI, 1.75, 12), .075); tube(arc(HW - 2.0, SPR - .2, 1.9, 0, .7, 10), .075);
+  const tr = mergeGeometries(tubes); tr.setAttribute('aR', new THREE.Float32BufferAttribute(new Float32Array(tr.attributes.position.count).fill(.5), 1)); const tm = new THREE.Mesh(tr, stoneMat); tm.frustumCulled = false; scene.add(tm);
+}
+
+// ------------------------------------------------------------ foliage: ivy, reeds, cattails, lilies (one shader, instanced)
+const leafMat = mat(`
+attribute vec4 iA, iB; attribute vec3 iC; varying vec3 vW,vN,vC; varying float vT;  // iA pos+yaw, iB scale xyz + lean, iC colour
+void main(){
+  vec3 p=position*iB.xyz, n=normal; float t=uv.y; float w=iB.w; vT=t;
+  float b=(w+ .06*sin(uTime*1.1+iA.x*.7+iA.z*.5)+.03*sin(uTime*2.7+iA.x*3.0))*t*t*step(.2,iB.y); 
+  p.z+=b*iB.y*.8; p.y-=b*b*iB.y*.28;
+  float c=cos(iA.w), s=sin(iA.w); p=vec3(p.x*c+p.z*s,p.y,p.z*c-p.x*s); n=vec3(n.x*c+n.z*s,n.y,n.z*c-n.x*s);
+  vW=p+iA.xyz; vN=n; vC=iC; gl_Position=projectionMatrix*viewMatrix*vec4(vW,1.0); }`, `
+varying vec3 vW,vN,vC; varying float vT;
+void main(){ if(uClip>.5&&vW.y<0.0) discard; vec3 N=normalize(vN), V=normalize(cameraPosition-vW); if(dot(N,V)<0.0) N=-N;
+  float bk=max(-dot(N,uMoon),0.0), k=max(dot(N,KEY),0.0);
+  vec3 c=vC*(uKey*k*.55+uAmb*.55*(.5+.5*N.y)+uMoonC*max(dot(N,uMoon),0.0)*.9+uMoonC*bk*.9)*mix(.35,1.0,vT);
+  c+=uMoonC*uFogB*pow(1.0-abs(dot(N,V)),4.0)*max(dot(-V,uMoon),0.0)*.35*vT;
+  gl_FragColor=vec4(fog(c,vW),1.0); }`);
+function scatter(g, L) {
+  const ig = new THREE.InstancedBufferGeometry(); ig.index = g.index; for (const k of ['position', 'normal', 'uv']) ig.setAttribute(k, g.attributes[k]);
+  const f = (n, o, k) => ig.setAttribute(n, new THREE.InstancedBufferAttribute(Float32Array.from(L.flatMap(q => q.slice(o, o + k))), k)); f('iA', 0, 4); f('iB', 4, 4); f('iC', 8, 3); ig.instanceCount = L.length;
+  const m = new THREE.Mesh(ig, leafMat); m.frustumCulled = false; scene.add(m); return m;
+}
+{
+  const blade = new THREE.PlaneGeometry(1, 1, 2, 9); { const p = blade.attributes.position, u = blade.attributes.uv, n = blade.attributes.normal; for (let i = 0; i < p.count; i++) { const t = u.getY(i), x = (u.getX(i) - .5) * 2, w = (1 - pow(t, 2.2)) * mix(.75, 1, sin(t * PI)); p.setXYZ(i, x * .5 * w, t, -abs(x) * .0); n.setXYZ(i, x * .55, .1, .83); } }
+  const reeds = [], cat = [], stem = [];
+  const clump = (x, z, n, r, h, hd = 1) => { for (let i = 0; i < n; i++) { const a = rnd() * TAU, q = r * sqrt(rnd()), g = rr(.7, 1.25), f = rnd(); reeds.push(x + cos(a) * q, -.05, z + sin(a) * q * .7, rnd() * TAU, rr(.022, .042), h * g, 1, rr(.05, .75), mix(.03, .085, f), mix(.10, .13, f), mix(.085, .06, f)); }
+    for (let i = 0; i < n / 13 * hd; i++) { const a = rnd() * TAU, q = r * rnd(), y = h * rr(.95, 1.4), X = x + cos(a) * q, Z = z + sin(a) * q * .7, yaw = rnd() * TAU, ln = rr(.02, .16); stem.push(X, -.05, Z, yaw, .012, y, .012, ln, .10, .13, .06); cat.push(X, -.05, Z, yaw, 1, y, 1, ln, .16, .065, .03); } };
+  clump(-5.0, 4.9, 80, .75, 1.35); clump(-4.1, 5.9, 36, .5, .8, .4); clump(5.2, 5.2, 80, .8, 1.5); clump(6.3, 3.6, 60, .8, 1.3); clump(-6.6, 3.0, 60, .8, 1.2);
+  for (let i = 0; i < 46; i++) { const a = rr(.5, TAU - .5), q = rr(13.5, 21); clump(sin(a) * q, cos(a) * q, 36, 1.5, rr(1.1, 1.9), .7); }
+  for (let i = 0; i < 14; i++) { const x = (i % 2 ? 1 : -1) * rr(5, 15); clump(x, AZ + rr(1.4, 4.5), 40, 1.1, rr(.9, 1.6), .8); }
+  const chunk = (a, k) => Array.from({ length: a.length / k }, (_, i) => a.slice(i * k, i * k + k));
+  scatter(blade, chunk(reeds, 11));
+  const cyl = new THREE.CylinderGeometry(.6, 1, 1, 5, 8, true); cyl.translate(0, .5, 0); scatter(cyl, chunk(stem, 11));
+  const ch = new THREE.LatheGeometry([[0, 0], [.02, .006], [.027, .02], [.028, .13], [.022, .152], [.006, .158], [.004, .19], [0, .2]].map(q => new THREE.Vector2(q[0], .80 + q[1])), 9); { const u = ch.attributes.uv, p = ch.attributes.position; for (let i = 0; i < u.count; i++) u.setXY(i, 0, p.getY(i)); } scatter(ch, chunk(cat, 11));
+  // ivy
+  const ivy = new THREE.BufferGeometry(); const O = [[0, 0], [.32, .1], [.5, .42], [.24, .5], [0, 1], [-.24, .5], [-.5, .42], [-.32, .1]]; ivy.setAttribute('position', new THREE.Float32BufferAttribute([0, .38, .12, ...O.flatMap(q => [q[0], q[1], 0])], 3)); ivy.setAttribute('uv', new THREE.Float32BufferAttribute([0, .9, ...O.flatMap(() => [0, 1])], 2)); ivy.setIndex(O.flatMap((_, i) => [0, 1 + i, 1 + (i + 1) % 8])); ivy.computeVertexNormals();
+  const iv = [], leaf = (x, y, z) => { const s = rr(.13, .27), f = rnd(); iv.push([x, y, z, rr(-.9, .9), s, -s, s, 0, mix(.018, .055, f), mix(.065, .14, f), mix(.055, .06, f)]); };
+  for (let k = 0; k < 74; k++) { const s = rnd() < .62 ? -1 : 1, t = pow(rnd(), .8), R = RAD + rr(.9, 1.6), a = mix(.02, 1.0, t); let x = s * (-HW + R * cos(a)), y = SPR + R * sin(a) + .1, L = rr(.6, 3.8); if (k % 4 === 0) { x = s * rr(5.7, 12); y = sky1(x) - .1; L = min(L, y); if (lancet(x, y - 1)) continue; } if (x > 4.2 && x < 5.4 && y > 11) continue; for (let q = 0; q < L; q += .085) { leaf(x + rr(-.17, .17), y - q, AZ + 1.0 + rr(0, .22)); x += rr(-.045, .045); } }
+  scatter(ivy, iv);
+  // lily pads and flowers
+  const pad = new THREE.RingGeometry(.02, 1, 40, 5, .13, TAU - .26); pad.rotateX(-PI / 2); { const p = pad.attributes.position, u = pad.attributes.uv; for (let i = 0; i < p.count; i++) { const x = p.getX(i), z = p.getZ(i), r = hypot(x, z), a = atan2(z, x); p.setY(i, pow(r, 5) * (.16 + .10 * sin(a * 3 + 1) + .05 * sin(a * 8)) + .04 * abs(sin(a * 7)) * r); u.setXY(i, 0, mix(.55, 1, r)); } }
+  pad.computeVertexNormals();
+  const pads = [], pet = [];
+  const lily = (x, z, s) => { for (let l = 0; l < 5; l++) { const n = [11, 10, 9, 7, 9][l], c = l === 4; for (let i = 0; i < n; i++) pet.push([x, .03 + l * .012, z, (i + l * .5 + rr(-.08, .08)) / n * TAU, s * [.40, .38, .34, .27, .07][l], s * [.56, .56, .52, .44, .24][l], s * .9, [1.15, .82, .52, .26, .35][l], c ? 1.0 : .95, c ? .60 : .74 + l * .04, c ? .12 : .90]); } };
+  const raft = (x, z, n, r) => { for (let i = 0; i < n; i++) { const a = rnd() * TAU, q = r * sqrt(rnd()), s = rr(.13, .30); pads.push([x + cos(a) * q, .012 + rnd() * .012, z + sin(a) * q, rnd() * TAU, s, .19, s, 0, .04, .20, .13]); } for (let i = 0; i < max(1, n / 7); i++) lily(x + rr(-r, r) * .6, z + rr(-r, r) * .6, rr(.36, .5)); };
+  raft(-3.5, 6.1, 13, .85); raft(4.9, 4.0, 15, .9); raft(-7.6, 1, 14, 1.3); raft(8, .5, 14, 1.4); raft(-8, -6.5, 18, 1.8); raft(7.2, -7.5, 20, 1.9); raft(0, -12.5, 16, 2.4); raft(-9, 9, 16, 1.6); raft(9.5, 9.5, 14, 1.6);
+  scatter(pad, pads);
+  const petal = new THREE.PlaneGeometry(1, 1, 2, 6); { const p = petal.attributes.position, u = petal.attributes.uv; for (let i = 0; i < p.count; i++) { const t = u.getY(i), x = (u.getX(i) - .5); const w = sin(pow(t, .75) * PI * .93 + .15); p.setXYZ(i, x * w, t, -.25 * (1 - 4 * x * x) * w * .4); } petal.computeVertexNormals(); }
+  scatter(petal, pet);
+}
+
+// ------------------------------------------------------------ ripples: height field on the GPU
+const DOM = 26, SN = 512, rtO = { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false, wrapS: THREE.ClampToEdgeWrapping, wrapT: THREE.ClampToEdgeWrapping };
+let simA = new THREE.WebGLRenderTarget(SN, SN, rtO), simB = simA.clone();
+const quadGeo = new THREE.BufferGeometry(); quadGeo.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+const quad = new THREE.Mesh(quadGeo), quadScene = new THREE.Scene(), quadCam = new THREE.Camera(); quad.frustumCulled = false; quadScene.add(quad);
+const FSV = `varying vec2 vU; void main(){ vU=position.xy*.5+.5; gl_Position=vec4(position.xy,0.0,1.0); }`;
+const fsm = (fs, u) => new THREE.ShaderMaterial({ vertexShader: FSV, fragmentShader: `varying vec2 vU;` + fs, uniforms: u, depthTest: false, depthWrite: false });
+const pass = (m, t) => { quad.material = m; renderer.setRenderTarget(t); renderer.render(quadScene, quadCam); };
+const NSRC = NW + 2, src = Array.from({ length: NSRC }, () => new THREE.Vector4()), srcA = new Float32Array(NSRC);
+const simMat = fsm(`uniform sampler2D uT; uniform vec4 uS[${NSRC}]; uniform float uA[${NSRC}];
+void main(){ const float e=1.0/${SN}.0; vec4 c=texture2D(uT,vU); float l=texture2D(uT,vU-vec2(e,0.0)).r,r=texture2D(uT,vU+vec2(e,0.0)).r,d=texture2D(uT,vU-vec2(0.0,e)).r,u=texture2D(uT,vU+vec2(0.0,e)).r;
+ float h=c.r+(c.r-c.g)*.9945+(l+r+d+u-4.0*c.r)*.062; h*=.9965;
+ vec2 p=(vU-.5)*${DOM}.0;
+ for(int i=0;i<${NSRC};i++){ vec2 q=p-uS[i].xy; float d2=dot(q,q); if(d2<1.2){ vec2 f=uS[i].zw; float w=dot(q,f), s=q.x*f.y-q.y*f.x; if(dot(f,f)<.1){ h+=uA[i]*exp(-d2*60.0); } else { h+=uA[i]*(exp(-((w-.40)*(w-.40)*36.0+s*s*34.0))-exp(-((w+.36)*(w+.36)*36.0+s*s*40.0))); } } }
+ vec2 b=smoothstep(vec2(0.0),vec2(.05),vU)*smoothstep(vec2(0.0),vec2(.05),1.0-vU); h*=mix(.9,1.0,b.x*b.y);
+ gl_FragColor=vec4(clamp(h,-1.0,1.0),c.r,0.0,1.0); }`, { uT: { value: null }, uS: { value: src }, uA: { value: srcA } });
+
+// ------------------------------------------------------------ water
+const reflRT = new THREE.WebGLRenderTarget(8, 8, { type: THREE.HalfFloatType, generateMipmaps: false });
+const waterU = { uRefl: { value: reflRT.texture }, uRes: { value: new THREE.Vector2() }, uSim: { value: null }, uWave: { value: waveTex() } };
+const water = new THREE.Mesh(new THREE.CircleGeometry(150, 64).rotateX(-PI / 2), mat(`varying vec3 vW; void main(){ vW=position; gl_Position=projectionMatrix*viewMatrix*vec4(position,1.0); }`, `
+varying vec3 vW; uniform sampler2D uRefl,uSim,uWave; uniform vec2 uRes;
+void main(){
+  vec3 Vv=cameraPosition-vW; float L=length(Vv); vec3 V=Vv/L;
+  vec2 w1=texture2D(uWave,vW.xz*.075+vec2(.004,-.011)*uTime).rg-.5, w2=texture2D(uWave,vW.zx*.19+vec2(-.012,.017)*uTime).rg-.5, w3=texture2D(uWave,vW.xz*.017+vec2(.003,.002)*uTime).rg-.5;
+  float gust=smoothstep(.3,.75,texture2D(uNoise,vW.xz*.03+uTime*.005).g);
+  vec2 sl=(w1*.12+w2.yx*.07*exp(-L*.05)+w3*.05)*mix(.30,1.0,gust);
+  vec2 su=vW.xz/${DOM}.0+.5; float e=1.5/${SN}.0, hh=0.0;
+  if(su.x>0.0&&su.y>0.0&&su.x<1.0&&su.y<1.0){ vec2 g=vec2(texture2D(uSim,su+vec2(e,0.0)).r-texture2D(uSim,su-vec2(e,0.0)).r, texture2D(uSim,su+vec2(0.0,e)).r-texture2D(uSim,su-vec2(0.0,e)).r); hh=texture2D(uSim,su).r; sl+=clamp(g*2.3,-.42,.42); }
+  vec3 N=normalize(vec3(-sl.x,1.0,-sl.y));
+  float fr=.035+.965*pow(1.0-max(dot(N,V),0.0),5.0); fr=mix(fr,1.0,.14);
+  vec2 uv=gl_FragCoord.xy/uRes; vec3 vn=(viewMatrix*vec4(N.x,0.0,N.z,0.0)).xyz;
+  vec2 off=vec2(vn.x*.40, (dot(N.xz,normalize(V.xz)))*-.62)*min(1.0,6.5/L+.28); 
+  vec3 r=vec3(0.0); float spr=.012+.016*gust;
+  for(int i=0;i<4;i++){ float k=(float(i)-1.5); r+=texture2D(uRefl,clamp(uv+off+vec2(0.0,k*spr*.5),vec2(.002),vec2(.998))).rgb; } r*=.25; r/=1.0+.38*max(r.r,max(r.g,r.b));
+  vec3 deep=uDeep*1.1+uFogA*.10*max(0.0,V.y);
+  vec3 c=mix(deep,r,clamp(fr*1.05+.07,0.0,.86));
+  // moon road and sparkle
+  vec3 R=reflect(-V,N); float sp=max(dot(R,uMoon),0.0);
+  c+=uMoonC*(pow(sp,420.0)*1.5+pow(sp,60.0)*.05);
+  c+=uKey*max(0.0,hh)*.5+uFogB*clamp(length(sl)-.10,0.0,.5)*.18;
+  float fa=fogAmt(vW,cameraPosition);
+  gl_FragColor=vec4(mix(c,fogColor(-V),fa),1.0);
+}`, { uniforms: waterU }));
+water.frustumCulled = false; scene.add(water);
+
+// ------------------------------------------------------------ mist, falling feathers, fireflies
+const mistN = 34, mistGeo = new THREE.InstancedBufferGeometry(); { const p = new THREE.PlaneGeometry(1, 1); mistGeo.index = p.index; mistGeo.setAttribute('position', p.attributes.position); mistGeo.setAttribute('uv', p.attributes.uv); const a = []; for (let i = 0; i < mistN; i++) { const an = i / mistN * TAU * 3.0 + rr(-.3, .3), q = rr(5.5, 18); a.push(sin(an) * q, cos(an) * q * .9 - 3, rr(7, 13), rnd()); } mistGeo.setAttribute('iM', new THREE.InstancedBufferAttribute(Float32Array.from(a), 4)); mistGeo.instanceCount = mistN; }
+const mist = new THREE.Mesh(mistGeo, mat(`attribute vec4 iM; varying vec2 vU; varying vec3 vW; varying float vR;
+void main(){ vec3 c=vec3(iM.x+sin(uTime*.05+iM.w*20.0)*2.5,0.0,iM.y); vec3 t=normalize(vec3(cameraPosition.x-c.x,0.0,cameraPosition.z-c.z)); vec3 r=vec3(t.z,0.0,-t.x); float h=iM.z*.17; vW=c+r*position.x*iM.z+vec3(0.0,(position.y+.42)*h,0.0); vU=uv; vR=iM.w; gl_Position=projectionMatrix*viewMatrix*vec4(vW,1.0); }`, `
+varying vec2 vU; varying vec3 vW; varying float vR;
+void main(){ vec2 q=vU*2.0-1.0; float m=max(0.0,1.0-dot(q,q)); vec2 t=vec2(vU.x*.55+vR*5.0+uTime*.006,vU.y*.17+vR*3.0-uTime*.004);
+ float n=texture2D(uNoise,t).r*.65+texture2D(uNoise,t*2.6+.3).g*.35; float a=m*m*smoothstep(.36,.82,n)*.52*smoothstep(3.5,9.0,length(vW-cameraPosition));
+ gl_FragColor=vec4(fogColor(normalize(vW-cameraPosition))*1.5,a); }`, { p: { transparent: true, depthWrite: false } })); mist.frustumCulled = false; mist.renderOrder = 5; scene.add(mist);
+
+const FN = 90, plume = new THREE.InstancedBufferGeometry(); {
+  const g = new THREE.PlaneGeometry(1, 1, 4, 8); plume.index = g.index; plume.setAttribute('position', g.attributes.position); plume.setAttribute('uv', g.attributes.uv);
+  plume.setAttribute('iF', new THREE.InstancedBufferAttribute(Float32Array.from({ length: FN * 4 }, (_, i) => i % 4 === 3 ? rnd() : -99), 4)); plume.setAttribute('iT', new THREE.InstancedBufferAttribute(new Float32Array(FN * 2), 2)); plume.instanceCount = FN; }
+const plumes = new THREE.Mesh(plume, mat(`attribute vec4 iF; attribute vec2 iT; varying vec2 vU; varying vec3 vW,vN; varying float vA,vB;
+void main(){ float r=iF.w, t=uTime-iT.x, y0=iF.y; float a=t*(1.4+r)+r*30.0; float sw=sin(a); vec3 c=vec3(iF.x+sw*.32+sin(t*.4+r*9.0)*.3, max(y0+.5*(1.0-exp(-t*1.4))-t*(.20+.07*r)+.05*cos(a*2.0), .012), iF.z+cos(a*.8)*.25);
+ vA=smoothstep(0.0,.3,t)*(1.0-smoothstep(10.0,12.0,t)); vB=iT.y; float s=(.12+.10*r); vec3 p=vec3(position.x*.42, 0.0, position.y); p.y+=.35*position.y*position.y-.5*position.x*position.x; float on=step(.02,c.y); float ro=sw*.8*on, yw=r*40.0+t*.5*on;
+ float cc=cos(ro), ss=sin(ro); p=vec3(p.x*cc-p.y*ss,p.x*ss+p.y*cc,p.z); vec3 n=vec3(-ss,cc,0.0); cc=cos(yw); ss=sin(yw); p=vec3(p.x*cc+p.z*ss,p.y,p.z*cc-p.x*ss); n=vec3(n.x*cc,n.y,-n.x*ss); vU=uv; vN=n; vW=c+p*s; gl_Position=vA>0.0? projectionMatrix*viewMatrix*vec4(vW,1.0):vec4(2.0,2.0,2.0,1.0); }`, `
+varying vec2 vU; varying vec3 vW,vN; varying float vA,vB;
+void main(){ if(uClip>.5&&vW.y<0.0) discard; float x=(vU.x-.5)*2.0, v=vU.y; float w=sin(pow(v,.8)*2.9+.12)*.92; w-=.13*abs(sin(v*36.0+abs(x)*8.0))*(1.3-v); float quill=step(abs(x),.045)*step(v,.5); if(abs(x)>w*step(.10,v)&&quill<.5) discard;
+ vec3 N=normalize(vN); vec3 a=mix(vec3(.95),vec3(.03),vB)*(.86+.14*sin(v*70.0-abs(x)*18.0)); vec3 c=a*(uKey*(.35+.4*abs(N.y))+uAmb*.6+uMoonC*.35); gl_FragColor=vec4(fog(c,vW),vA); }`, { p: { transparent: true } })); plumes.frustumCulled = false; plumes.renderOrder = 6; scene.add(plumes);
+let plumeI = 0; const dropPlume = (x, y, z, t, b) => { const k = plumeI++ % FN; plume.attributes.iF.setXYZ(k, x, y, z); plume.attributes.iT.setXY(k, t, b); plume.attributes.iF.needsUpdate = plume.attributes.iT.needsUpdate = true; };
+
+const FLY = 70, fg = new THREE.InstancedBufferGeometry(); { const p = new THREE.PlaneGeometry(1, 1); fg.index = p.index; fg.setAttribute('position', p.attributes.position); const a = []; for (let i = 0; i < FLY; i++) { const an = rnd() * TAU, q = rr(4.6, 15); a.push(sin(an) * q, rr(.25, 2), cos(an) * q, rnd()); } fg.setAttribute('iM', new THREE.InstancedBufferAttribute(Float32Array.from(a), 4)); fg.instanceCount = FLY; }
+const flies = new THREE.Mesh(fg, mat(`attribute vec4 iM; varying vec2 vQ; varying float vB; void main(){ float r=iM.w*50.0, t=uTime*.4; vec3 c=iM.xyz+vec3(sin(t+r)*.7,sin(t*1.7+r*2.0)*.25,cos(t*.8+r)*.7); vB=pow(.5+.5*sin(uTime*1.3+r*7.0),3.0); vec4 p=viewMatrix*vec4(c,1.0); p.xy+=position.xy*.17; vQ=position.xy*2.0; gl_Position=projectionMatrix*p; }`, `
+varying vec2 vQ; varying float vB; void main(){ float d=length(vQ); float a=exp(-d*d*90.0)*3.0+exp(-d*7.0)*.35*max(0.0,1.0-d); gl_FragColor=vec4(vec3(1.0,.66,.20)*a*vB,1.0); }`, { p: { transparent: true, depthWrite: false, blending: THREE.AdditiveBlending } })); flies.frustumCulled = false; flies.renderOrder = 7; scene.add(flies);
+
+// ------------------------------------------------------------ choreography
+const D2R = PI / 180, NK = { S: [32, 98, 120, 101, 62, -20], BUSK: [24, 92, 152, 128, 58, -48], ALERT: [54, 92, 95, 92, 74, -4], FLY: [14, 7, 3, 1, 0, -3], BOW: [30, 66, 60, 10, -48, -66] };
+for (const k in NK) NK[k] = NK[k].map(a => a * D2R);
+const swans = Array.from({ length: NS }, (_, i) => ({ i, black: i === 0, fly: i >= NW, x: 0, z: 0, vx: 0, vz: 0, h: 0, sp: 0, open: 0, wv: 0, wave: -99, seed: rnd(), yaw: 0, neck: [...NK.S], arch: .5, shed: 0 }));
+let act = 0, actT = 0, prevAct = 0, autoAct = true, now = 0;
+const HERO = { x: .1, z: 4.15 };
+function target(a, i, t, o) {               // formation position for swan i in act a
+  const k = i - 1; o.h = null;
+  if (a === 0) {
+    if (!i) { o.x = HERO.x + sin(t * .16) * .25; o.z = HERO.z + sin(t * .11) * .2; o.h = .52 + sin(t * .13 - .7) * .30; return o; }
+    const s = k % 2 ? 1 : -1, n = k >> 1, p = n / 8 * TAU + t * .105 + .30; o.x = s * (4.55 - 2.75 * cos(p)); o.z = -2.7 - 4.2 * sin(p); return o;
+  }
+  if (a === 1) {
+    if (!i) { const q = t * .22; o.x = sin(q) * .5; o.z = 3.9 + sin(q * 2) * .25; o.h = .1 + sin(t * .21) * .75; return o; }
+    if (k < 6) { const p = k / 6 * TAU + t * .20; o.x = sin(p) * 3.5; o.z = cos(p) * 2.7 - 2.3; } else { const p = (k - 6) / 10 * TAU - t * .13; o.x = sin(p) * 6.5; o.z = cos(p) * 4.9 - 2.9; } return o;
+  }
+  const p = i / NW * TAU + t * .125; o.x = sin(p) * 6.3; o.z = sin(p * 2) * 3.7 - 1.3; return o;
+}
+const env = (t, up, hold, down) => t < 0 ? 0 : sstep(0, up, t) * (1 - sstep(up + hold, up + hold + down, t));
+function wingScore(a, s, t) {               // choreographed wing opening 0..1
+  if (a === 0) { if (s.black) return env((max(0, t - .9)) % 16, 1.5, 7.2, 1.7); const k = s.i - 1, n = k >> 1; if (n % 3 === (floor(max(0, t - 1.5) / 16) + 2) % 3) return .0; return env((max(0, t - 1.5) - n * .16) % 16, 1.4, 5.6, 1.8); }
+  if (a === 1) { if (s.black) return env(t % 13 - .8, 1.3, 8.8, 1.6); const an = atan2(s.x, s.z); return sstep(.0, .6, sin(an * 2 + t * .7)) * (s.i > 6 ? 1 : .0) + (s.i <= 6 ? env(t % 13 - 5, 1.2, 3, 1.6) : 0); }
+  return sstep(-.1, .5, sin(s.i / NW * TAU * 2 + t * .55));
+}
+const tA = {}, tB = {}, look = V3(0, -9, 0); let lookOn = 0;
+function step(dt) {
+  const blend = sstep(0, 5, actT);
+  for (const s of swans) {
+    if (s.fly) continue;
+    target(act, s.i, now, tA); let tx = tA.x, tz = tA.z; if (blend < 1) { target(prevAct, s.i, now, tB); tx = mix(tB.x, tx, blend); tz = mix(tB.z, tz, blend); }
+    let ax = (tx - s.x) * 3.2 - s.vx * 2.6, az = (tz - s.z) * 3.2 - s.vz * 2.6;
+    for (const q of swans) if (q !== s && !q.fly) { const dx = s.x - q.x, dz = s.z - q.z, d = hypot(dx, dz) + .001; if (d < 1.5) { const f = (1.5 - d) * 5; ax += dx / d * f; az += dz / d * f; } }
+    s.vx += ax * dt; s.vz += az * dt; const v = hypot(s.vx, s.vz), mx = 2.4; if (v > mx) { s.vx *= mx / v; s.vz *= mx / v; }
+    s.x += s.vx * dt; s.z += s.vz * dt; s.sp = v;
+    const want = tA.h !== null && blend > .6 ? tA.h : v > .08 ? atan2(s.vx, s.vz) : s.h; let dh = want - s.h; dh -= TAU * Math.round(dh / TAU); s.turn = clamp(dh, -1, 1); s.h += dh * (1 - exp(-dt * 2.6));
+  }
+  for (const s of swans) {
+    if (s.fly) continue;
+    const w = now - s.wave, tgt = max(mix(wingScore(prevAct, s, now), wingScore(act, s, act ? actT : now), blend), env(w, .9, 1.7, 1.5));
+    const a = (tgt - s.open) * 42 - s.wv * 10; s.wv += a * dt; s.open = clamp(s.open + s.wv * dt, 0, 1.06);
+    if (s.wv > 1.0 && now > s.shed) { s.shed = now + rr(.5, 1.4); dropPlume(s.x + rr(-.7, .7), rr(.7, 1.3), s.z + rr(-.5, .5), now, +s.black); }
+  }
+}
+const P6 = [0, 0, 0, 0, 0, 0];
+function pose(s, dt) {
+  const i = s.i, t = now + s.seed * 40; let x = s.x, y = 0, z = s.z, h = s.h, elev, tw, bend, pitch, roll, sc = s.black ? 1.24 : 1 + s.seed * .08, open = s.open, arch, N;
+  if (s.fly) {
+    const n = i - NW, side = n % 2 ? 1 : -1, r = (n + 1) >> 1, T = act === 2 ? 17 : 27, ph = ((now + 2.6) % T) * 1.75;
+    x = 24 - ph + r * 1.7; z = -15 + side * r * 1.5; y = 6.2 + ph * .13 + r * .34 * side * .5 + sin(t * 2.1) * .06 + (r % 2) * .15; h = -PI / 2 + .25; const f = now * 5.4 - r * .8 - (side > 0 ? .5 : 0); elev = .16 + sin(f) * .62; bend = cos(f) * -.30; tw = .12 + cos(f) * .16; open = 1; arch = 0; pitch = .05; roll = 0; y -= sin(f) * .07; N = NK.FLY; sc = 1.12;
+    for (let k = 0; k < 6; k++) s.neck[k] = N[k];
+  } else {
+    const o = clamp(open), beat = sin(t * 2.3) * .5 + sin(t * 1.27) * .3;
+    elev = mix(.35, .86 + s.seed * .10, o) + beat * .085 * o + s.wv * .05; bend = -s.wv * .10 + cos(t * 2.3) * .06 * o; tw = mix(.35, .98, o);
+    const bob = sin(t * 1.25) * .012; y = bob; pitch = o * .24 + sin(t * .9) * .012; roll = -(s.turn || 0) * .07 * (1 - o);
+    const pose = o > .3 ? (s.black ? 'S' : 'ALERT') : (sin(t * .21 + s.seed * 9) > .86 && act !== 1 ? 'BOW' : s.seed > .45 ? 'BUSK' : 'S'); N = NK[pose];
+    const kk = 1 - exp(-dt * 1.7); for (let k = 0; k < 6; k++) s.neck[k] += (N[k] + sin(t * .7 + k) * .025 - s.neck[k] - (k < 3 ? o * .06 : 0)) * kk;
+    arch = s.arch += ((s.black ? .55 : s.seed > .45 ? 1 : .32) - s.arch) * kk;
+    let yaw = clamp((s.turn || 0) * .9 + sin(t * .33) * .28, -1, 1); if (lookOn > .02 && !s.black) { let a = atan2(look.x - x, look.z - z) - h; a -= TAU * Math.round(a / TAU); if (abs(a) < 2.2) yaw = mix(yaw, clamp(a, -1.0, 1.0), lookOn * .8); }
+    s.yaw += (yaw - s.yaw) * (1 - exp(-dt * 2.2));
+  }
+  inst.iPos.setXYZW(i, x, y, z, h); inst.iPose.setXYZW(i, open, elev, arch, s.black ? 1 : 0); inst.iN1.setXYZ(i, s.neck[0], s.neck[1], s.neck[2]); inst.iN2.setXYZ(i, s.neck[3], s.neck[4], s.neck[5]); inst.iMisc.setXYZW(i, pitch, roll, s.yaw, sc); inst.iM2.setXYZW(i, tw, bend, +s.fly, s.seed);
+}
+for (const s of swans) if (!s.fly) { target(0, s.i, 0, tA); s.x = tA.x; s.z = tA.z; const a = target(0, s.i, .05, {}); s.vx = (a.x - s.x) / .05; s.vz = (a.z - s.z) / .05; s.h = tA.h ?? atan2(s.vx, s.vz); s.neck = [...NK[s.seed > .45 && !s.black ? 'BUSK' : 'S']]; s.arch = s.black ? .55 : s.seed > .45 ? 1 : .32; }
+
+// ------------------------------------------------------------ input
+const cam = { az: 0, el: .108, taz: 0, tel: .108, idle: 0, r: 11.4 };
+let pd = null; const splash = { t: -9, x: 0, z: 0 }, ptr = { x: 0, z: 0, a: 0 };
+const ray = new THREE.Raycaster(), plane = new THREE.Plane(V3(0, 1, 0), 0), v2 = new THREE.Vector2(), hit = V3();
+const onWater = e => { v2.set(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2); ray.setFromCamera(v2, camera); return ray.ray.intersectPlane(plane, hit) && hit.length() < 40 ? hit : null; };
+canvas.addEventListener('pointerdown', e => { if (pd) return; pd = { id: e.pointerId, x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, moved: false }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  if (pd && pd.id === e.pointerId) { if (hypot(e.clientX - pd.sx, e.clientY - pd.sy) >= 5) { pd.moved = true; canvas.classList.add('drag'); } if (pd.moved) { cam.taz -= (e.clientX - pd.x) * .0052; cam.tel = clamp(cam.tel + (e.clientY - pd.y) * .0035, .06, 1.05); cam.idle = 7; } pd.x = e.clientX; pd.y = e.clientY; return; }
+  const w = onWater(e); if (w) { const d = hypot(w.x - ptr.x, w.z - ptr.z); ptr.x = w.x; ptr.z = w.z; ptr.a = min(.05, d * .06); look.copy(w); lookOn = 1; }
+});
+const up = e => { if (!pd || pd.id !== e.pointerId) return; canvas.classList.remove('drag'); if (!pd.moved && e.type === 'pointerup') { const w = onWater(e); riseFrom(w ? w.x : 0, w ? w.z : 2); } pd = null; };
+canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
+function riseFrom(x, z) { splash.t = now; splash.x = clamp(x, -11, 11); splash.z = clamp(z, -11, 11); for (const s of swans) if (!s.fly) { s.wave = now + hypot(s.x - splash.x, s.z - splash.z) * .17; } for (let i = 0; i < 12; i++) { const s = swans[floor(rnd() * NW)]; dropPlume(s.x + rr(-.8, .8), rr(.7, 1.5), s.z + rr(-.8, .8), now + rr(.2, 1.4), +s.black); } }
+const btns = [...document.querySelectorAll('.acts button')];
+function setAct(a) { if (a === act) return; prevAct = act; act = a; actT = 0; btns.forEach((b, i) => b.setAttribute('aria-pressed', i === a)); }
+btns.forEach((b, i) => b.addEventListener('click', () => { autoAct = false; setAct(i); }));
+
+// ------------------------------------------------------------ frame graph
+const sceneRT = new THREE.WebGLRenderTarget(8, 8, { type: THREE.HalfFloatType, samples: 4 }), bl = [0, 1, 2, 3].map(() => new THREE.WebGLRenderTarget(8, 8, { type: THREE.HalfFloatType, depthBuffer: false })), bu = [0, 1, 2].map(() => bl[0].clone()), raysRT = bl[0].clone();
+const T = () => ({ value: null }), px = { value: new THREE.Vector2() }, sun = { value: new THREE.Vector3() };
+const down = fsm(`uniform sampler2D a; uniform vec2 p; uniform float th; void main(){ vec3 c=(texture2D(a,vU+p*vec2(-1.0,-1.0)).rgb+texture2D(a,vU+p*vec2(1.0,-1.0)).rgb+texture2D(a,vU+p*vec2(-1.0,1.0)).rgb+texture2D(a,vU+p).rgb)*.25; if(th>0.0){ float l=max(c.r,max(c.g,c.b)); c*=smoothstep(th,th+.9,l); c=min(c,vec3(2.5)); } gl_FragColor=vec4(c,1.0); }`, { a: T(), p: px, th: { value: 0 } });
+const upM = fsm(`uniform sampler2D a,b; uniform vec2 p; void main(){ vec3 c=texture2D(a,vU).rgb*2.0; for(int i=0;i<4;i++){ vec2 o=i==0?vec2(1.0,0.0):i==1?vec2(-1.0,0.0):i==2?vec2(0.0,1.0):vec2(0.0,-1.0); c+=texture2D(a,vU+o*p*1.6).rgb+texture2D(a,vU+(o+o.yx)*p).rgb*.5; } gl_FragColor=vec4(c/8.0*.9+texture2D(b,vU).rgb,1.0); }`, { a: T(), b: T(), p: px });
+const rays = fsm(`uniform sampler2D a; uniform vec3 s; void main(){ vec2 d=(s.xy-vU)/26.0*.95, q=vU+d*fract(sin(dot(gl_FragCoord.xy,vec2(12.98,78.23)))*43758.5)*.9; vec3 c=vec3(0.0); float w=1.0; for(int i=0;i<26;i++){ c+=texture2D(a,q).rgb*w; q+=d; w*=.955; } gl_FragColor=vec4(c/16.0*s.z,1.0); }`, { a: T(), s: sun });
+const comp = fsm(`uniform sampler2D a,b,r; uniform vec3 s,tint; uniform vec2 asp; 
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.0,1.0); }
+void main(){ vec3 c=texture2D(a,vU).rgb; c+=texture2D(b,vU).rgb*.20; c+=texture2D(r,vU).rgb*tint*.30;
+ vec2 q=(vU-.5)*vec2(1.0,.9); c*=1.0-smoothstep(.28,.86,length(q))*.62; c*=1.0-.42*smoothstep(.24,.0,vU.y)*smoothstep(.12,.42,abs(vU.x-.5));
+ c=aces(c*1.02); float l=dot(c,vec3(.3,.6,.1)); c=mix(vec3(l),c,1.14); c=pow(max(c,0.0),vec3(1.0/2.2)); c=mix(c,c*c*(3.0-2.0*c),.30);
+ c+=(fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5)/255.0; gl_FragColor=vec4(c,1.0); }`, { a: T(), b: T(), r: T(), s: sun, tint: { value: V3(1, 1, 1) }, asp: { value: new THREE.Vector2(1, 1) } });
+
+let W = 0, H = 0, quality = 1;
+function resize() {
+  const w = innerWidth, h = innerHeight, cap = coarse ? 1.0e6 : 1.3e6; let pr = min(devicePixelRatio || 1, 2); pr = min(pr, sqrt(cap / (w * h))) * quality;
+  renderer.setPixelRatio(1); W = max(2, Math.round(w * pr)); H = max(2, Math.round(h * pr)); renderer.setSize(W, H, false); canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+  sceneRT.setSize(W, H); reflRT.setSize(W >> 1, H >> 1); bl.forEach((t, i) => t.setSize(max(2, W >> (i + 1)), max(2, H >> (i + 1)))); bu.forEach((t, i) => t.setSize(bl[i].width, bl[i].height)); raysRT.setSize(max(2, W >> 2), max(2, H >> 2));
+  waterU.uRes.value.set(W, H); camera.aspect = w / h; const port = clamp((1.5 - camera.aspect) / 1.0); camera.fov = mix(37, 52, port); cam.r = mix(11.4, 13.6, port); camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+const rcam = new THREE.PerspectiveCamera(); rcam.matrixAutoUpdate = rcam.matrixWorldAutoUpdate = false; const flip = new THREE.Matrix4().makeScale(1, -1, 1), tgt = V3(), sv = V3();
+// shortcut: quality only tracks frame time (vsync-bound), upgrade to GPU timer queries if a display runs below 50 Hz
+let ema = 16, slow = 0, fast = 0;
+function adapt(ms) {
+  if (ms > 250) return; ema += (ms - ema) * .06;
+  if (ema > 21) { slow += ms; fast = 0; } else if (ema < 17.6) { fast += ms; slow = 0; } else slow = fast = 0;
+  if (slow > 1200 && quality > .72) { quality = max(.72, quality - .09); slow = 0; ema = 18; resize(); } else if (fast > 5000 && quality < 1) { quality = min(1, quality + .07); fast = 0; resize(); }
+}
+
+let last = 0, simAcc = 0;                   // clock starts at navigation, so a slow start still lands on the hero pose
+function frame(t) {
+  requestAnimationFrame(frame);
+  const ms = max(0, t - last); last = max(t, last); adapt(ms); let dt = min(ms / 1000, 4.0);
+  const n = max(1, Math.ceil(dt / .033)); for (let i = 0; i < n; i++) { now += dt / n; actT += dt / n; step(dt / n); }
+  if (autoAct && actT > 30 && !document.hidden) setAct((act + 1) % 3);
+  U.uTime.value = now; const pk = 1 - exp(-dt * .9); for (const k in PALKEYS) U[k].value.lerp(ACTS[act][PALKEYS[k]], pk);
+  for (const s of swans) pose(s, dt); for (const k in inst) inst[k].needsUpdate = true;
+  lookOn *= exp(-dt * .25);
+  // camera
+  cam.idle -= dt; if (cam.idle < 0 && !pd) { const sway = calm ? 0 : sin(max(0, now - 7) * .075) * .30; const home = TAU * Math.round(cam.taz / TAU); cam.taz += (home + sway - cam.taz) * (1 - exp(-dt * .35)); cam.tel += ([.108, .195, .155][act] - cam.tel) * (1 - exp(-dt * .5)); }
+  cam.az += (cam.taz - cam.az) * (1 - exp(-dt * 5)); cam.el += (cam.tel - cam.el) * (1 - exp(-dt * 5));
+  const intro = calm ? 0 : pow(1 - clamp(now / 3.6), 3), r = cam.r + intro * 3.2 + (act ? 1.6 * sstep(0, 5, actT) : prevAct ? 1.6 * (1 - sstep(0, 5, actT)) : 0), el = cam.el + intro * .10;
+  camera.position.set(sin(cam.az) * cos(el) * r, sin(el) * r + .12, cos(cam.az) * cos(el) * r);
+  tgt.set(0, mix(2.05, .2, sstep(.10, .75, el)), 0); camera.lookAt(tgt); camera.updateMatrixWorld();
+  // ripples
+  swans.forEach((s, i) => { if (s.fly) return; src[i].set(s.x, s.z, sin(s.h), cos(s.h)); srcA[i] = .0052 * min(s.sp, 1.6) + abs(s.wv) * .0016 + .0004 * sin(now * 5 + i * 2); });
+  src[NW].set(splash.x, splash.z, 0, 0); srcA[NW] = now - splash.t < .5 ? .10 * sin((now - splash.t) * 25) : 0; src[NW + 1].set(ptr.x, ptr.z, 0, 0); srcA[NW + 1] = ptr.a; ptr.a *= .8;
+  simAcc = min(simAcc + dt * 60, 3); while (simAcc >= 1) { simAcc -= 1; simMat.uniforms.uT.value = simA.texture; pass(simMat, simB); [simA, simB] = [simB, simA]; } waterU.uSim.value = simA.texture;
+  // reflection
+  rcam.projectionMatrix.copy(camera.projectionMatrix); rcam.projectionMatrixInverse.copy(camera.projectionMatrixInverse); rcam.matrixWorld.multiplyMatrices(flip, camera.matrixWorld); rcam.matrixWorldInverse.copy(rcam.matrixWorld).invert();
+  U.uClip.value = 1; water.visible = mist.visible = false; renderer.setRenderTarget(reflRT); renderer.clear(); renderer.render(scene, rcam);
+  U.uClip.value = 0; water.visible = mist.visible = true; renderer.setRenderTarget(sceneRT); renderer.clear(); renderer.render(scene, camera);
+  // bloom and moon shafts
+  down.uniforms.th.value = .72; down.uniforms.a.value = sceneRT.texture; px.value.set(.5 / W, .5 / H); pass(down, bl[0]); down.uniforms.th.value = 0;
+  for (let i = 1; i < 4; i++) { down.uniforms.a.value = bl[i - 1].texture; px.value.set(.5 / bl[i - 1].width, .5 / bl[i - 1].height); px.value.multiplyScalar(2); pass(down, bl[i]); }
+  let a = bl[3]; for (let i = 2; i >= 0; i--) { upM.uniforms.a.value = a.texture; upM.uniforms.b.value = bl[i].texture; px.value.set(1 / a.width, 1 / a.height); pass(upM, bu[i]); a = bu[i]; }
+  sv.copy(moonDir).multiplyScalar(200).add(camera.position).project(camera); const fwd = -camera.matrixWorld.elements[8] * moonDir.x - camera.matrixWorld.elements[9] * moonDir.y - camera.matrixWorld.elements[10] * moonDir.z;
+  sun.value.set(sv.x * .5 + .5, sv.y * .5 + .5, sstep(.55, .9, fwd)); rays.uniforms.a.value = bl[1].texture; pass(rays, raysRT);
+  comp.uniforms.a.value = sceneRT.texture; comp.uniforms.b.value = bu[0].texture; comp.uniforms.r.value = raysRT.texture; comp.uniforms.tint.value.set(U.uFogB.value.r + .25, U.uFogB.value.g + .25, U.uFogB.value.b + .25); pass(comp, null);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

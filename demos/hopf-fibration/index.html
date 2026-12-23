@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hopf Fibration — Three Wonders</title>
+<meta name="demo:title" content="Hopf Fibration">
+<meta name="demo:description" content="Hundreds of linked silk-glass circles, one for each point of a small sphere, turn inside out through four dimensions.">
+<meta name="demo:tags" content="Hopf Fibration, Glass Shading">
+<meta name="demo:engine" content="webgl2">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-23">
+<style>
+html,body{margin:0;height:100%;background:#07030f;overflow:hidden}
+body{color:#fff;font-family:"Avenir Next",Avenir,"Segoe UI",system-ui,-apple-system,Roboto,Helvetica,Arial,sans-serif;-webkit-user-select:none;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas.drag{cursor:grabbing}canvas.draw{cursor:crosshair}
+.ui{position:fixed;pointer-events:none;text-shadow:0 1px 12px rgba(5,0,14,.9),0 0 3px rgba(5,0,14,.8)}
+#back{left:22px;top:18px;font-size:14px;letter-spacing:.05em;color:#fff;opacity:.88;text-decoration:none;pointer-events:auto;padding:4px 0}
+#back:hover{opacity:1}
+#ttl{left:26px;bottom:52px;margin:0;font:italic 400 clamp(38px,5.4vw,74px)/.92 Didot,"Bodoni 72","Bodoni MT","Playfair Display",Georgia,serif;letter-spacing:-.015em}
+#hint{left:29px;bottom:25px;font-size:12.5px;letter-spacing:.02em;opacity:.78}
+#cap{right:28px;bottom:66px;width:200px;text-align:center;font-size:12px;opacity:.8}
+#modes{position:fixed;right:18px;bottom:16px;display:flex;gap:2px;background:rgba(9,3,20,.5);border-radius:9px;padding:0 5px}
+#modes button{background:none;border:0;border-bottom:1.5px solid transparent;color:#fff;opacity:.82;font:500 13px/1 inherit;font-family:inherit;padding:10px 9px 8px;cursor:pointer;text-shadow:0 1px 10px rgba(5,0,14,.9)}
+#modes button:hover{opacity:1}
+#modes button[aria-pressed=true]{opacity:1;border-color:#ffb43a}
+:focus-visible{outline:2px solid #ffb43a;outline-offset:2px}
+#err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;text-align:center;padding:30px}
+@media(max-width:760px){
+#modes{left:8px;right:8px;bottom:10px;justify-content:space-between}#modes button{padding:12px 7px 9px}
+#ttl{left:18px;bottom:86px;font-size:42px}#hint{left:20px;bottom:62px;font-size:12px}
+#cap{right:14px;bottom:88px;width:132px;display:none}}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Interactive sculpture of the Hopf fibration"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<h1 id="ttl" class="ui">Hopf<br>Fibration</h1>
+<div id="hint" class="ui"></div>
+<div id="cap" class="ui">One point here, one circle there</div>
+<div id="modes" role="group" aria-label="Arrangement of fibres"></div>
+<div id="err">This piece needs WebGL2, which this browser does not offer.</div>
+<script>
+(()=>{
+'use strict';
+const cv=document.getElementById('c');
+const gl=cv.getContext('webgl2',{antialias:false,alpha:false,depth:false,powerPreference:'high-performance'});
+if(!gl){document.getElementById('err').style.display='flex';return}
+cv.addEventListener('webglcontextlost',e=>e.preventDefault());
+cv.addEventListener('webglcontextrestored',()=>location.reload());
+const HDR=!!(gl.getExtension('EXT_color_buffer_float')||gl.getExtension('EXT_color_buffer_half_float'));
+gl.getExtension('OES_texture_float_linear');
+const calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const N=236,SEG=220,SHN=1024;
+
+/* ---------- shaders ---------- */
+const HEAD=`#version 300 es
+precision highp float;precision highp int;precision highp sampler2DShadow;
+#define PI 3.14159265
+`;
+/* quaternions are (x,y,z,w) = w+xi+yj+zk. Hopf map q -> q i q*. The fibre through q is q e^{it}.
+   Stereographic projection from w=1; the i axis is drawn upwards (cyclic swizzle zxy keeps handedness). */
+const QUAT=`
+uniform vec4 uL;uniform vec3 uPal[6];
+vec4 qm(vec4 a,vec4 b){return vec4(a.w*b.xyz+b.w*a.xyz+cross(a.xyz,b.xyz),a.w*b.w-dot(a.xyz,b.xyz));}
+vec3 qr(vec4 q,vec3 v){return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v);}
+vec4 lift(vec3 p){return normalize(vec4(0.,-p.z,p.y,1.0001+p.x));}
+vec3 baseColour(vec3 p){
+ float h=fract(atan(p.z,p.y)/(2.*PI)+p.x*.23+1.)*6.;int i=int(h)%6;float f=smoothstep(0.,1.,fract(h));
+ return mix(uPal[i],uPal[(i+1)%6],f);}
+`;
+const FIBRE=`
+layout(location=0)in vec4 aP;layout(location=1)in vec4 aD;layout(location=2)in vec2 aG;
+uniform mat4 uVP;uniform vec3 uCam;
+vec4 gQ;vec3 gP,gT,gB;float gS,gT0;
+void fibre(){
+ float side=float(gl_VertexID&1)*2.-1.,u=float(gl_VertexID>>1)/${SEG}.;
+ vec4 l=lift(aP.xyz),q0=qm(uL,l);
+ vec3 dl=qr(vec4(-l.xyz,l.w),aD.xyz);
+ vec4 qn=qm(q0,vec4(normalize(vec3(0.,-dl.z,dl.y)),0.));
+ float A=min(length(q0.xw),.99999),t0=atan(-q0.x,q0.w);
+ float U=(u-.5)*2.*PI*aG.x;
+ float t=t0+2.*atan(sqrt((1.-A)/(1.+A))*sin(U*.5),cos(U*.5)+1e-6);
+ float s=side*.5*aP.w*min(1.,pow(3.4*(1.-A),.62));
+ vec4 e=vec4(sin(t),0.,0.,cos(t));
+ // a ribbon that comes close to the lens narrows to a thread instead of hiding the piece
+ vec4 m=qm(q0,e);s*=mix(.10,1.,smoothstep(1.8,6.4,distance((m.xyz/max(1.-m.w,1e-3)).zxy,uCam)));
+ vec4 q=qm(q0*cos(s)+qn*sin(s),e),dt=qm(q,vec4(1.,0.,0.,0.)),ds=qm(qn*cos(s)-q0*sin(s),e);
+ float k=1./max(1.-q.w,1e-3);
+ gP=(q.xyz*k).zxy;gT=(dt.xyz*k+q.xyz*dt.w*k*k).zxy;gB=(ds.xyz*k+q.xyz*ds.w*k*k).zxy;
+ gQ=q;gS=side;gT0=t;
+}`;
+const VS_DEPTH=HEAD+QUAT+FIBRE+`void main(){fibre();gl_Position=uVP*vec4(gP,1.);}`;
+const FS_NONE=HEAD+`void main(){}`;
+const VS_RIB=HEAD+QUAT+FIBRE+`
+out vec3 vP,vT,vB,vC;out vec4 vQ;out vec3 vX;flat out vec2 vG;
+void main(){fibre();vP=gP;vT=normalize(gT);vB=normalize(gB);vQ=gQ;vX=vec3(gS,gT0,0.);
+ vC=baseColour(qr(uL,aP.xyz));vG=vec2(aD.w,aG.y);gl_Position=uVP*vec4(gP,1.);}`;
+const ENV=`
+uniform vec3 uKey,uRight,uUp,uFwd;uniform vec3 uTintA,uTintB;uniform float uTime;
+float box(vec2 p,vec2 b,float s){vec2 d=abs(p)-b;return smoothstep(s,-s,max(d.x,d.y));}
+vec3 sky(vec3 d){ // the room behind the sculpture
+ vec3 v=vec3(dot(d,uRight),dot(d,uUp),dot(d,uFwd));
+ vec3 c=mix(vec3(.010,.004,.026),vec3(.030,.008,.055),smoothstep(-.4,.5,v.y));
+ c+=uTintA*.30*exp(-9.*dot(v.xy-vec2(-.26,.13),v.xy-vec2(-.26,.13)));
+ c+=uTintB*.26*exp(-10.*dot(v.xy-vec2(.32,-.12),v.xy-vec2(.32,-.12)));
+ return c;}
+vec3 studio(vec3 d){ // what the glass reflects: soft boxes round the camera
+ vec3 v=vec3(dot(d,uRight),dot(d,uUp),-dot(d,uFwd));
+ vec3 c=mix(vec3(.02,.01,.06),vec3(.10,.05,.20),v.y*.5+.5);
+ vec2 a=vec2(atan(v.x,v.z),asin(clamp(v.y,-1.,1.)));
+ c+=vec3(1.,.93,.84)*4.2*box(a-vec2(-.85,.62),vec2(.40,.13),.04);
+ c+=vec3(.62,.80,1.)*3.4*box(a-vec2(1.15,.1),vec2(.10,.72),.05);
+ c+=uTintA*2.*box(a-vec2(-1.9,-.1),vec2(.35,.5),.2);
+ c+=uTintB*1.6*box(a-vec2(.1,-.95),vec2(.9,.12),.12);
+ return c;}
+`;
+const FS_RIB=back=>HEAD+ENV+`
+uniform vec3 uCam;in vec3 vP,vT,vB,vC;in vec4 vQ;in vec3 vX;flat in vec2 vG;
+uniform sampler2D uBehind,uFront;uniform sampler2DShadow uShadow;uniform mat4 uSM;uniform vec2 uRes;
+uniform vec4 uPulse[4];uniform vec4 uPulseA;uniform float uFlow;
+out vec4 o;
+float shade(vec3 P,vec3 n){
+ vec4 s=uSM*vec4(P+n*.03,1.);vec3 c=s.xyz*.5+.5;if(any(greaterThan(abs(s.xyz),vec3(.98))))return 1.;
+ float r=0.;const vec2 k[5]=vec2[5](vec2(0),vec2(1.4,.5),vec2(-.5,1.4),vec2(-1.4,-.5),vec2(.5,-1.4));
+ for(int i=0;i<${back?1:5};i++)r+=texture(uShadow,vec3(c.xy+k[i]/${SHN}.,c.z-.0022));
+ return mix(r/${back?1:5}.,1.,smoothstep(.7,.97,max(abs(s.x),abs(s.y))));}
+void main(){
+ ${back?'if(gl_FragCoord.z<=texelFetch(uFront,ivec2(gl_FragCoord.xy),0).r+2e-5)discard;':''}
+ vec3 V=uCam-vP;float dist=length(V);V/=dist;
+ if(dist<2.2){float h=fract(52.9829*fract(dot(floor(gl_FragCoord.xy),vec2(.06711,.00584))));if(h>smoothstep(.7,2.2,dist))discard;}
+ vec3 T=normalize(vT),B=normalize(vB),N0=normalize(cross(T,B));N0*=dot(N0,V)<0.?-1.:1.;
+ float x=vX.x;vec3 n=normalize(N0+B*x*1.05);
+ float nv=max(dot(n,V),0.),F=.045+.955*pow(1.-nv,5.);
+ vec3 alb=pow(vC,vec3(1.+.75*x*x))*(.74+.42*fract(vG.y*5.)); // the glass is deeper at its rims, and no two ribbons are dyed alike
+ // satin threads: finer fibres inside the ribbon
+ float px=fwidth(x),fade=smoothstep(.2,.06,px);
+ float th=sin(x*19.+sin(vX.y*3.)*.7)*.6+sin(x*61.+1.)*.4*smoothstep(.07,.02,px);
+ vec3 key=uKey;float ndl=dot(n,key),sh=shade(vP,N0*sign(dot(N0,key)));
+ vec3 H=normalize(key+V);
+ float th2=dot(T,H)+th*.03*fade,aniso=pow(max(1.-th2*th2,0.),190.)*(.25+.75*max(ndl,0.));
+ // light of the glowing unit circle, the fibre over the south pole
+ vec3 rc=vec3(normalize(vP.xz+1e-4),0.).xzy-vP;float rd=dot(rc,rc);
+ float ring=(.35+.65*abs(dot(n,rc))/sqrt(rd+1e-4))/(rd*2.6+.10);
+ float open=1.-.55*exp(-dot(vP,vP)*.16);
+ vec3 lit=alb*(pow(max(ndl,0.),1.35)*1.34*sh+max(-ndl,0.)*.5*sh*alb+.055*open+.05*n.y*open);
+ lit+=mix(alb,vec3(1.,.62,.30),.35)*ring*.34;
+ float wave=sin(vX.y*7.+vG.y*40.+x*1.3+sin(vX.y*3.+vG.y*9.)*1.6)*sin(vX.y*17.-x*2.+vG.y*21.); // watered silk
+ lit*=(1.+th*.42*fade)*(1.+.34*wave);
+ vec3 R=reflect(-V,n);
+ vec3 film=.55+.45*cos(6.283*(vec3(0.,.33,.67)+nv*1.3+vX.y*.12));
+ vec3 spec=studio(R)*(F+.05)*mix(vec3(1.),film*1.5,.45)*(.35+.65*sh);
+ spec+=aniso*sh*(alb*2.2+.16);spec*=smoothstep(1.,6.,dist);
+ float e=smoothstep(1.-max(.13,px*1.6),1.,abs(x));
+ float op=clamp(.60+.3*F+.25*e,0.,1.);
+ vec3 bh;
+ ${back?'bh=sky(-V)+alb*.05;':`
+ // the curved ribbon acts as a lens across its width, so the look-up never leaves the ribbon
+ vec2 g=vec2(dFdx(x),dFdy(x));vec2 off=-g/max(dot(g,g),1e-6)*x*.55;off*=min(1.,uRes.y*.06/max(length(off),1e-3));
+ bh=texture(uBehind,(gl_FragCoord.xy+off)/uRes).rgb;`}
+ vec3 c=mix(bh*(.25+1.5*alb),lit,op)+spec;
+ c+=alb*e*(.16+.7*sh*max(ndl,0.))*.8;
+ // light running along the fibre
+ float ph=fract(vX.y/(2.*PI)-uFlow*(.6+.4*vG.y)+vG.y*7.3);
+ float com=pow(ph,14.)*smoothstep(1.,.985,ph)*exp(-x*x*7.);
+ c+=(alb*1.6+.25)*com*2.6;
+ c+=(alb*1.5+.25)*vG.x*(.55+1.6*exp(-x*x*3.));
+ // pulses are geodesic spheres in S3: they swell, turn inside out and close on the antipode
+ vec4 q=normalize(vQ);
+ for(int i=0;i<4;i++){float a=uPulseA[i];if(a<0.)continue;
+  float d=acos(clamp(dot(q,uPulse[i]),-1.,1.))-a;
+  float w=exp(-d*d*330.)+.16*exp(-max(-d,0.)*7.)*step(d,0.);
+  c+=(alb*2.6+vec3(.3,.22,.14))*w*smoothstep(3.3,2.4,a);}
+ c=mix(c,sky(-V),smoothstep(9.,26.,dist));
+ o=vec4(min(c,vec3(7.)),dist);}`;
+const VS_FULL=HEAD+`out vec2 uv;void main(){uv=vec2(gl_VertexID==1?2.:0.,gl_VertexID==2?2.:0.);gl_Position=vec4(uv*2.-1.,.99999,1.);}`;
+const FS_SKY=HEAD+ENV+`in vec2 uv;uniform vec2 uTan;out vec4 o;void main(){
+ vec2 p=(uv*2.-1.)*uTan;o=vec4(sky(normalize(uFwd+uRight*p.x+uUp*p.y)),40.);}`;
+/* the two special fibres: unit circle (south pole) and the straight line through infinity (north pole) */
+const VS_CORE=HEAD+`uniform mat4 uVP;uniform vec3 uCam;uniform float uGrow;out vec3 vP,vN;flat out int vK;void main(){
+ float a=float(gl_VertexID>>1)/160.,b=float((gl_VertexID&1));int r=gl_InstanceID;vK=r/8;
+ float ba=(float(r%8)+b)/8.*2.*PI;float rad=vK==0?.018:.012;vec3 c,n;
+ if(vK==0){float t=a*2.*PI*uGrow;vec3 d=vec3(cos(t),0.,sin(t));c=d;n=d*cos(ba)+vec3(0,1,0)*sin(ba);}
+ else{float y=tan((a-.5)*3.0)*uGrow;c=vec3(0,y,0);n=vec3(cos(ba),0,sin(ba));}
+ vN=n;vP=c+n*rad;gl_Position=uVP*vec4(vP,1.);}`;
+const FS_CORE=HEAD+`in vec3 vP,vN;flat in int vK;uniform vec3 uCam;uniform float uTime;out vec4 o;void main(){
+ vec3 V=uCam-vP;float d=length(V),f=max(dot(normalize(vN),V/d),0.);
+ float run=vK==0?.8+.2*sin(atan(vP.z,vP.x)*6.-uTime*1.6):.7+.3*sin(2.*atan(vP.y)*8.-uTime*2.);
+ vec3 c=mix(vec3(1.,.55,.22),vec3(1.,.82,.52),f)*(vK==0?3.6:1.5)*run;o=vec4(c*smoothstep(26.,8.,d),d);}`;
+/* dust carried by the Hopf flow q -> q e^{it} */
+const VS_DUST=HEAD+QUAT+`uniform mat4 uVP;uniform vec3 uCam;uniform float uTime,uH,uFocus;out vec4 vC;uniform sampler2D uFront;
+float h1(uint n){n=(n<<13U)^n;n=n*(n*n*15731U+789221U)+1376312589U;return float(n&0x7fffffffU)/2147483647.;}
+void main(){uint i=uint(gl_VertexID)*4U+17U;float a=h1(i)*2.*PI,b=h1(i+1U)*2.*PI,s=h1(i+2U),z=h1(i+3U);
+ vec4 q=vec4(sqrt(s)*cos(a),sqrt(1.-s)*cos(b),sqrt(1.-s)*sin(b),sqrt(s)*sin(a));
+ q=qm(q,vec4(sin(uTime*.12),0.,0.,cos(uTime*.12)));
+ vec3 P=(q.xyz/max(1.-q.w,.002)).zxy;float d=distance(P,uCam);
+ float coc=min(abs(1./uFocus-1./d)*uH*.11,uH*.02),r=uH*.0045*(.4+z*z)/d*4.+.6;
+ float R=r+coc;gl_PointSize=R*2.;gl_Position=uVP*vec4(P,1.);
+ vec3 nd=gl_Position.xyz/gl_Position.w*.5+.5;float vis=step(nd.z,textureLod(uFront,nd.xy,0.).r+1e-5);
+ vec3 c=mix(baseColour(qr(q,vec3(1,0,0))),vec3(1.,.8,.6),.35);
+ vC=vec4(pow(c,vec3(.6))*1.1*vis*(r*r)/(R*R)*smoothstep(.8,2.5,d)*smoothstep(24.,9.,d)*(.6+.4*sin(uTime*1.3+z*40.)),coc/R);}`;
+const FS_DUST=HEAD+`in vec4 vC;out vec4 o;void main(){float r=length(gl_PointCoord-.5)*2.;
+ float g=mix(exp(-r*r*5.),smoothstep(1.,.82,r)*(.7+.5*r*r),vC.a);o=vec4(vC.rgb*g,0.);}`;
+const FS_DOF=HEAD+`in vec2 uv;uniform sampler2D uT;uniform vec2 uRes;uniform float uFocus;out vec4 o;
+float coc(float d){return clamp((1./uFocus-1./d)*uRes.y*.11,-uRes.y*.028,uRes.y*.013);}
+void main(){vec4 c=texture(uT,uv);float c0=coc(c.a),a0=abs(c0);vec3 s=c.rgb;float w=1.,near=0.;
+ float mx=uRes.y*.028,j=fract(52.9829*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))))*6.283;
+ for(int i=0;i<26;i++){float f=(float(i)+.5)/26.,r=sqrt(f)*mx,a=float(i)*2.39996+j;
+  vec4 t=texture(uT,uv+vec2(cos(a),sin(a))*r/uRes);float ct=coc(t.a);
+  float k=smoothstep(r-1.5,r+1.5,ct<0.?-ct:min(ct,a0+.5));
+  s+=t.rgb*k*(1.+dot(t.rgb,vec3(.3)));w+=k*(1.+dot(t.rgb,vec3(.3)));near+=ct<-1.5?k:0.;}
+ o=vec4(s/w,max(smoothstep(1.1,3.4,a0),smoothstep(0.,.45,near/26.*2.)));}`;
+const FS_DOWN=HEAD+`in vec2 uv;uniform sampler2D uT;uniform vec2 uRes;uniform float uFirst;out vec4 o;void main(){vec2 p=1./uRes;
+ vec3 c=vec3(0);for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){float w=(x==0?2.:1.)*(y==0?2.:1.);c+=texture(uT,uv+vec2(x,y)*p*.75).rgb*w;}
+ c/=16.;if(uFirst>.5){float m=max(c.r,max(c.g,c.b));c*=smoothstep(1.,3.2,m);}o=vec4(c,1.);}`;
+const FS_UP=HEAD+`in vec2 uv;uniform sampler2D uT;uniform vec2 uRes;out vec4 o;void main(){vec2 p=.6/uRes;
+ vec3 c=texture(uT,uv+p).rgb+texture(uT,uv-p).rgb+texture(uT,uv+vec2(p.x,-p.y)).rgb+texture(uT,uv+vec2(-p.x,p.y)).rgb;o=vec4(c*.25,1.);}`;
+const FS_OUT=HEAD+`in vec2 uv;uniform sampler2D uT,uD,uB;uniform vec2 uRes;uniform float uTime;out vec4 o;
+vec3 aces(vec3 x){return clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14),0.,1.);}
+void main(){vec2 c=uv-.5;vec2 ca=c*dot(c,c)*.006;
+ vec3 s=vec3(texture(uT,uv+ca).r,texture(uT,uv).g,texture(uT,uv-ca).b);vec2 h=1./vec2(textureSize(uD,0));vec4 d=vec4(0.); // a 3x3 average cancels the interleaved noise of the lens blur
+ if(texture(uD,uv).a>.004)for(int i=0;i<9;i++)d+=texture(uD,uv+vec2(i%3-1,i/3-1)*h)/9.;
+ vec3 x=mix(s,d.rgb,d.a)+texture(uB,uv).rgb*.42;
+ x*=1.-.75*smoothstep(.25,.95,length(c*vec2(1.,.9))*1.25);
+ x=aces(x*.92);float l=dot(x,vec3(.3,.59,.11));x=max(mix(vec3(l),x,1.06),0.);
+ x=pow(x,vec3(1./2.2));
+ x+=(fract(sin(dot(gl_FragCoord.xy+fract(uTime)*61.,vec2(12.9898,78.233)))*43758.5)-.5)*.018;o=vec4(x,1.);}`;
+/* the base sphere S2 */
+const VS_ARC=HEAD+QUAT+`layout(location=0)in vec4 aP;layout(location=1)in vec4 aD;layout(location=2)in vec2 aG;
+uniform vec4 uGl;uniform vec2 uRes,uTilt;uniform float uSide;out vec2 vL;out vec4 vC;flat out float vH;
+vec3 disp(vec3 p){p=p.zxy;return vec3(p.x,p.y*uTilt.x-p.z*uTilt.y,p.y*uTilt.y+p.z*uTilt.x);}
+void main(){vec3 p=qr(uL,aP.xyz),d=qr(uL,normalize(aD.xyz)),b=cross(p,d);float r=.024+aD.w*.03,pad=r*2.6;
+ vec2 k=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;vH=0.;
+ vL=k*vec2(pad,pad)/r;vec3 w=disp(normalize(p+d*k.x*pad+b*k.y*pad));
+ float z=disp(p).z;vC=vec4(baseColour(p),aG.x*smoothstep(0.,.012,aP.w)*(uSide>0.?1.:.42));vC.rgb+=aD.w*.8;
+ gl_Position=z*uSide<0.?vec4(3.):vec4((uGl.xy+w.xy*uGl.z)/uRes*2.-1.,0.,1.);}`;
+const FS_ARC=HEAD+`in vec2 vL;in vec4 vC;flat in float vH;out vec4 o;void main(){
+ vec2 q=vec2(max(abs(vL.x)-vH,0.),vL.y);float d=length(q),w=fwidth(d);
+ float a=smoothstep(1.+w*.5,1.-w*.5,d);float g=exp(-max(d-1.,0.)*2.6)*.35*smoothstep(2.6,1.6,d);
+ vec3 c=pow(vC.rgb,vec3(1./2.2));o=vec4(mix(c,vec3(1.),.35*a*smoothstep(.8,.0,d))*(a+g),a)*vC.a;}`;
+const FS_BALL=HEAD+QUAT+`in vec2 uv;uniform vec4 uGl;uniform vec2 uRes,uTilt;uniform float uSide;out vec4 o;
+void main(){vec2 p=(gl_FragCoord.xy-uGl.xy)/uGl.z;float r=length(p),w=1.5/uGl.z;
+ if(uSide<0.){float a=smoothstep(1.35,.6,r)*.62;o=vec4(vec3(.015,.006,.04)*a,a);return;}
+ if(r>1.12)discard;
+ float in_=smoothstep(1.+w,1.-w,r);float z=sqrt(max(1.-r*r,0.));vec3 v=vec3(p,z);
+ vec3 u=vec3(v.x,v.y*uTilt.x+v.z*uTilt.y,-v.y*uTilt.y+v.z*uTilt.x);vec3 b=u.yzx;
+ vec3 c=pow(baseColour(b),vec3(1./2.2));
+ float f=pow(1.-z,2.6);float ga=.10+.62*f;
+ vec3 g=c*(.10+.72*f);
+ float lat=abs(fract(asin(clamp(u.y,-1.,1.))/PI*6.+.5)-.5),lw=fwidth(asin(clamp(u.y,-1.,1.))/PI*6.);
+ g+=.10*smoothstep(lw*1.2,0.,lat)*c;
+ vec3 h=normalize(vec3(-.5,.7,.75));g+=pow(max(dot(v,h),0.),60.)*.75+smoothstep(.80,.92,dot(v,normalize(vec3(-.45,.72,.55))))*.10;
+ g+=smoothstep(.90,1.,r)*c*.4;
+ float halo=exp(-max(r-1.,0.)*22.)*.22*(1.-in_);
+ o=vec4(g*in_+c*halo,ga*in_);}`;
+
+function prog(v,f){const p=gl.createProgram();
+ for(const[t,s]of[[gl.VERTEX_SHADER,v],[gl.FRAGMENT_SHADER,f]]){const h=gl.createShader(t);gl.shaderSource(h,s);gl.compileShader(h);gl.attachShader(p,h);
+  p.log=()=>gl.getShaderInfoLog(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(h))}
+ gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));
+ const u={};for(let i=0,n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i<n;i++){const a=gl.getActiveUniform(p,i),k=a.name.replace('[0]','');u[k]=gl.getUniformLocation(p,a.name)}
+ return{p,u}}
+const P={depth:prog(VS_DEPTH,FS_NONE),back:prog(VS_RIB,FS_RIB(true)),rib:prog(VS_RIB,FS_RIB(false)),sky:prog(VS_FULL,FS_SKY),core:prog(VS_CORE,FS_CORE),
+ dust:prog(VS_DUST,FS_DUST),dof:prog(VS_FULL,FS_DOF),down:prog(VS_FULL,FS_DOWN),up:prog(VS_FULL,FS_UP),out:prog(VS_FULL,FS_OUT),arc:prog(VS_ARC,FS_ARC),ball:prog(VS_FULL,FS_BALL)};
+
+/* ---------- quaternions (x,y,z,w) ---------- */
+const qm=(a,b)=>[a[3]*b[0]+b[3]*a[0]+a[1]*b[2]-a[2]*b[1],a[3]*b[1]+b[3]*a[1]+a[2]*b[0]-a[0]*b[2],a[3]*b[2]+b[3]*a[2]+a[0]*b[1]-a[1]*b[0],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
+const qrot=(q,v)=>{const r=qm(qm(q,[v[0],v[1],v[2],0]),[-q[0],-q[1],-q[2],q[3]]);return[r[0],r[1],r[2]]};
+const conj=q=>[-q[0],-q[1],-q[2],q[3]];
+const norm=v=>{const l=Math.hypot(...v)||1;return v.map(x=>x/l)};
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const clamp=(v,a,b)=>v<a?a:v>b?b:v,ss=(a,b,x)=>{x=clamp((x-a)/(b-a),0,1);return x*x*(3-2*x)};
+
+/* ---------- arrangements: base points on S2. c = colatitude from the south pole (-i) ---------- */
+const sph=(c,f)=>[-Math.cos(c),Math.sin(c)*Math.cos(f),Math.sin(c)*Math.sin(f)],D=Math.PI/180;
+/* n points evenly spaced by arc length on a curve, with the tangent; w = half arc covered by a ribbon */
+function along(fn,n,fill,out){const M=1500,L=[0],pt=[];for(let i=0;i<=M;i++){pt.push(fn(i/M));if(i)L.push(L[i-1]+Math.acos(clamp(dot(pt[i],pt[i-1]),-1,1)))}
+ const tot=L[M];let j=0;for(let i=0;i<n;i++){const s=(i+.5)/n*tot;while(L[j+1]<s)j++;
+  const f=(s-L[j])/(L[j+1]-L[j]||1),a=pt[j],b=pt[j+1],p=norm(a.map((x,k)=>x+(b[k]-x)*f));let d=b.map((x,k)=>x-a[k]);const m=dot(d,p);d=norm(d.map((x,k)=>x-m*p[k]));
+  out.push([...p,tot/n*.5*fill,...d])}return tot}
+function share(list,fill){const len=list.map(f=>along(f,1,1,[])),S=len.reduce((a,b)=>a+b,0),out=[];let left=N;
+ list.forEach((f,i)=>{const n=i===list.length-1?left:Math.round(N*len[i]/S);left-=n;along(f,n,fill,out)});return out}
+const hex=h=>[1,3,5].map(i=>Math.pow(parseInt(h.substr(i,2),16)/255,2.2));
+const pal=(...h)=>h.flatMap(hex);
+const ARR=[
+ {name:'Tori',note:'Four circles of latitude lift to four nested tori',pal:pal('#ff1f4b','#ff7a12','#ffc21a','#08b89a','#1a4dff','#b517d6'),a:hex('#a01468'),b:hex('#0a4fae'),
+  make:()=>share([[32,310,0],[62,285,75],[92,262,150],[122,246,235]].map(([c,span,o])=>t=>sph(c*D,(o+t*span)*D)),.88)},
+ {name:'Spiral',note:'A spiral from pole to pole lifts to one scrolling sheet',pal:pal('#00c2d8','#1747ff','#7a1cff','#ff1f8f','#ff5a36','#ffb020'),a:hex('#3a16b4'),b:hex('#b0104e'),
+  make:()=>share([t=>sph((12+140*t)*D,t*Math.PI*2*4)],.88)},
+ {name:'Petals',note:'Scalloped rings lift to fluted, folded tori',pal:pal('#ff2a7a','#ff5b2e','#ffb51c','#12b76a','#0a8fd0','#8a2bff'),a:hex('#0b6a5c'),b:hex('#a8124c'),
+  make:()=>share([[44,15,5],[76,19,7],[112,17,7]].map(([c,a,k],i)=>t=>sph((c+a*Math.cos(k*t*2*Math.PI+i))*D,t*2*Math.PI)),.86)},
+ {name:'Meridians',note:'Lines of longitude lift to blades around one circle',pal:pal('#ffb31a','#ff5a1f','#e0123c','#5a1fd0','#0a62d6','#0fb5a6'),a:hex('#a83a08'),b:hex('#1a2fb0'),
+  make:()=>share([...Array(7)].map((_,i)=>t=>sph((9+134*t)*D,i/7*Math.PI*2+t*.35)),.86)},
+ {name:'Scatter',note:'Points spread evenly over the sphere: every pair of circles is linked once',pal:pal('#ff2048','#ff8a14','#ffd02a','#10b98a','#1b57ff','#c01ce0'),a:hex('#7414a0'),b:hex('#0a5a9a'),
+  make:()=>[...Array(N)].map((_,i)=>{const z=-1+1.84*(i+.5)/N,c=Math.acos(-z),f=i*2.399963;return[...sph(c,f),.034,0,-Math.sin(f),Math.cos(f)]})}
+];
+for(const a of ARR)a.pts=a.make();
+const src=ARR[0].pts.map(p=>p.slice()),dst=ARR[0].pts.map(p=>p.slice()),cur=src.map(p=>p.slice());
+const mt=new Float32Array(N).fill(1),delay=new Float32Array(N),glow=new Float32Array(N),seed=Float32Array.from({length:N},(_,i)=>(i*.61803398)%1);
+const inst=new Float32Array(N*10),palNow=Float32Array.from(ARR[0].pal);let tA=ARR[0].a.slice(),tB=ARR[0].b.slice();
+let arr=0,drawn=0;
+const hint=document.getElementById('hint'),box=document.getElementById('modes');
+const small=()=>innerWidth<=760;
+const say=t=>{hint.textContent=t};
+const idle=()=>say(small()?'Drag to turn · tap for a pulse · draw on the globe':'Drag to turn · click to send a pulse · draw on the small sphere');
+let sayT=0;
+ARR.forEach((a,i)=>{const b=document.createElement('button');b.type='button';b.textContent=a.name;b.onclick=()=>setArr(i);box.append(b)});
+function press(k){[...box.children].forEach((b,i)=>b.setAttribute('aria-pressed',i===k))}
+press(0);idle();
+function setArr(i){arr=i;drawn=0;press(i);for(let k=0;k<N;k++)retarget(k,ARR[i].pts[k],k/N*.9);if(!small()){say(ARR[i].note);sayT=6}}
+function retarget(k,to,dl){src[k]=cur[k].slice();dst[k]=to.slice();mt[k]=0;delay[k]=dl}
+
+const ibuf=gl.createBuffer(),vao=gl.createVertexArray(),none=gl.createVertexArray();
+gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,ibuf);gl.bufferData(gl.ARRAY_BUFFER,inst.byteLength,gl.DYNAMIC_DRAW);
+[[0,4,0],[1,4,16],[2,2,32]].forEach(([l,n,o])=>{gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,n,gl.FLOAT,false,40,o);gl.vertexAttribDivisor(l,1)});
+
+/* ---------- targets ---------- */
+const tex=(w,h,i,f,t,lin)=>{const x=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,x);gl.texImage2D(gl.TEXTURE_2D,0,i,w,h,0,f,t,null);
+ const m=lin?gl.LINEAR:gl.NEAREST;gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,m);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,m);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);return x};
+const CI=HDR?gl.RGBA16F:gl.RGBA8,CT=HDR?gl.HALF_FLOAT:gl.UNSIGNED_BYTE;
+function target(w,h,o){const f=gl.createFramebuffer(),t={f,w,h};gl.bindFramebuffer(gl.FRAMEBUFFER,f);
+ if(o.c){t.c=tex(w,h,CI,gl.RGBA,CT,true);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t.c,0)}else gl.drawBuffers([gl.NONE]);
+ if(o.d){t.d=tex(w,h,gl.DEPTH_COMPONENT24,gl.DEPTH_COMPONENT,gl.UNSIGNED_INT,false);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,t.d,0)}
+ return t}
+const free=t=>{gl.deleteFramebuffer(t.f);t.c&&gl.deleteTexture(t.c);t.d&&gl.deleteTexture(t.d);t.rb&&t.rb.forEach(r=>gl.deleteRenderbuffer(r))};
+const shadow=target(SHN,SHN,{d:1});gl.bindTexture(gl.TEXTURE_2D,shadow.d);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+let W=0,H=0,dpr=1,scale=1,RT=null,globe={x:0,y:0,r:0};
+function targets(){
+ if(RT)Object.values(RT).flat().forEach(free);
+ const k=Math.min(1,Math.sqrt(1.0e6/(W*H)))*scale,w=Math.max(2,Math.round(W*k)),h=Math.max(2,Math.round(H*k)),w2=w>>1||1,h2=h>>1||1;
+ const ms={f:gl.createFramebuffer(),w,h,rb:[gl.createRenderbuffer(),gl.createRenderbuffer()]};
+ gl.bindFramebuffer(gl.FRAMEBUFFER,ms.f);const sm=Math.min(4,gl.getParameter(gl.MAX_SAMPLES));
+ gl.bindRenderbuffer(gl.RENDERBUFFER,ms.rb[0]);gl.renderbufferStorageMultisample(gl.RENDERBUFFER,sm,CI,w,h);gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,ms.rb[0]);
+ gl.bindRenderbuffer(gl.RENDERBUFFER,ms.rb[1]);gl.renderbufferStorageMultisample(gl.RENDERBUFFER,sm,gl.DEPTH_COMPONENT24,w,h);gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,ms.rb[1]);
+ const bl=[];for(let i=1;i<6;i++)bl.push(target(Math.max(1,w2>>i),Math.max(1,h2>>i),{c:1}));
+ RT={ms,res:target(w,h,{c:1}),front:target(w2,h2,{d:1}),behind:target(w2,h2,{c:1,d:1}),dof:target(w2,h2,{c:1}),bl};
+}
+function resize(){dpr=Math.min(devicePixelRatio||1,1.5);W=cv.width=Math.max(2,Math.round(innerWidth*dpr));H=cv.height=Math.max(2,Math.round(innerHeight*dpr));
+ globe=small()?{x:innerWidth-80,y:innerHeight-146,r:58}:{x:innerWidth-128,y:innerHeight-186,r:92};
+ if(innerHeight<480)globe={x:innerWidth-80,y:innerHeight-120,r:54};
+ document.getElementById('cap').style.visibility=innerHeight<480?'hidden':'visible';targets()}
+addEventListener('resize',resize);resize();
+
+/* ---------- camera and input ---------- */
+let yaw=.55,pitch=.5,vy=0,vp=0,zoom=1,cam=[0,0,9],R=[1,0,0],U=[0,1,0],Fw=[0,0,-1],tanY=1,tanX=1,VP=new Float32Array(16);
+const TILT=[Math.cos(.38),Math.sin(.38)];
+let theta=calm?.4:-.12,phi=0,spin=1,L=[0,0,0,1],hold=0;
+const pulses=[...Array(4)].map(()=>({q:[0,0,0,1],a:-1}));let pn=0;
+const ptr={x:-1,y:-1,moved:false},down=new Map();let pinch=0,mode='',travel=0,hover=-1,lastDab=null;
+const onGlobe=(x,y,m=1.12)=>Math.hypot(x-globe.x,y-globe.y)<globe.r*m;
+function globePoint(x,y){let a=(x-globe.x)/globe.r,b=-(y-globe.y)/globe.r;const r=Math.hypot(a,b);if(r>.995){a*=.995/r;b*=.995/r}
+ const z=Math.sqrt(1-a*a-b*b),u=[a,b*TILT[0]+z*TILT[1],-b*TILT[1]+z*TILT[0]];return qrot(conj(L),[u[1],u[2],u[0]])}
+/* drawing: each step along the stroke takes one fibre and moves it under the pointer */
+function dab(p,d){if(!drawn){press(-1);if(!small()){say('Your line on the sphere, lifted to a surface of circles');sayT=6}}
+ const m=dot(d,p);d=norm(d.map((v,k)=>v-m*p[k]));retarget(drawn%N,[...p,.021,...d],0);drawn++}
+function stroke(p){if(!lastDab){lastDab=p;return}
+ for(let g=0;g<80;g++){const a=Math.acos(clamp(dot(lastDab,p),-1,1)),st=.045;if(a<st)return;
+  const d=norm(p.map((v,k)=>v-lastDab[k]*Math.cos(a))),q=norm(lastDab.map((v,k)=>v*Math.cos(st)+d[k]*Math.sin(st)));dab(q,d);lastDab=q}}
+const flatPt=(q)=>{const k=1/Math.max(1-q[3],1e-3);return[q[2]*k,q[0]*k,q[1]*k]};
+function screen(p){const d=[p[0]-cam[0],p[1]-cam[1],p[2]-cam[2]],z=dot(d,Fw);if(z<.6)return null;return[(dot(d,R)/z/tanX+1)*.5*innerWidth,(1-dot(d,U)/z/tanY)*.5*innerHeight,z]}
+function liftQ(p){const q=norm([0,-p[2],p[1],1.0001+p[0]]);return qm(L,q)}
+function pick(x,y){let best=-1,bz=1e9,bq=null;
+ for(let i=0;i<N;i++){const a=liftQ(cur[i]),b=qm(a,[1,0,0,0]);let px=null;const A=Math.min(Math.hypot(a[0],a[3]),.9999),t0=Math.atan2(-a[0],a[3]),k=Math.sqrt((1-A)/(1+A));
+  for(let j=0;j<=44;j++){const u=(j/44-.5)*Math.PI*2,t=t0+2*Math.atan2(k*Math.sin(u/2),Math.cos(u/2)),c=Math.cos(t),s=Math.sin(t),q=[a[0]*c+b[0]*s,a[1]*c+b[1]*s,a[2]*c+b[2]*s,a[3]*c+b[3]*s],e=screen(flatPt(q));
+   if(e&&px){const dx=e[0]-px[0],dy=e[1]-px[1],f=clamp(((x-px[0])*dx+(y-px[1])*dy)/(dx*dx+dy*dy||1),0,1),dd=Math.hypot(x-px[0]-dx*f,y-px[1]-dy*f);
+    if(dd<9&&e[2]<bz&&e[2]>2){bz=e[2];best=i;bq=q}}
+   px=e}}
+ return{i:best,q:bq}}
+function pulse(x,y){const h=pick(x,y);let q=h.q;
+ if(!q){const a=(x/innerWidth*2-1)*tanX,b=(1-y/innerHeight*2)*tanY,dist=-dot(cam,Fw),p=[0,1,2].map(k=>cam[k]+(Fw[k]+R[k]*a+U[k]*b)*dist),r=dot(p,p);
+  q=[2*p[1]/(r+1),2*p[2]/(r+1),2*p[0]/(r+1),(r-1)/(r+1)]}
+ pulses[pn++%4]={q,a:0};if(h.i>=0)glow[h.i]=1.6}
+cv.addEventListener('pointerdown',e=>{try{cv.setPointerCapture(e.pointerId)}catch(_){}
+ down.set(e.pointerId,[e.clientX,e.clientY]);ptr.x=e.clientX;ptr.y=e.clientY;
+ if(down.size===2){const[a,b]=[...down.values()];pinch=Math.hypot(a[0]-b[0],a[1]-b[1]);mode='pinch';return}
+ if(down.size>2)return;
+ travel=0;mode=onGlobe(e.clientX,e.clientY)?'draw':'turn';
+ if(mode==='draw'){lastDab=null;hold=5;stroke(globePoint(e.clientX,e.clientY))}else cv.classList.add('drag')});
+cv.addEventListener('pointermove',e=>{const l=down.get(e.pointerId);ptr.x=e.clientX;ptr.y=e.clientY;ptr.moved=true;
+ if(!l){cv.classList.toggle('draw',onGlobe(e.clientX,e.clientY));return}
+ const dx=e.clientX-l[0],dy=e.clientY-l[1];l[0]=e.clientX;l[1]=e.clientY;
+ if(mode==='pinch'&&down.size===2){const[a,b]=[...down.values()],d=Math.hypot(a[0]-b[0],a[1]-b[1]);zoom=clamp(zoom*pinch/Math.max(d,1),.62,1.7);pinch=d;return}
+ travel+=Math.hypot(dx,dy);
+ if(mode==='draw'){hold=5;stroke(globePoint(e.clientX,e.clientY))}
+ else if(mode==='turn'&&travel>=5){vy=-dx*.0058;vp=dy*.0046;yaw+=vy;pitch+=vp}});
+function up(e,ok){if(!down.delete(e.pointerId))return;cv.classList.remove('drag');
+ if(ok&&travel<5&&mode==='turn')pulse(e.clientX,e.clientY);
+ if(ok&&travel<5&&mode==='draw'){const c=globePoint(e.clientX,e.clientY),a=norm(cross(c,Math.abs(c[0])<.8?[1,0,0]:[0,1,0])),b=cross(c,a); // a tap lifts a small ring: a slim torus
+  for(let k=0;k<30;k++){const t=k/30*2*Math.PI,ct=Math.cos(t),st=Math.sin(t);dab(norm(c.map((v,j)=>v+.24*(a[j]*ct+b[j]*st))),a.map((v,j)=>-v*st+b[j]*ct))}}
+ if(!down.size)mode=''}
+cv.addEventListener('pointerup',e=>up(e,true));cv.addEventListener('pointercancel',e=>up(e,false));
+cv.addEventListener('pointerleave',()=>{ptr.x=-1});
+cv.addEventListener('wheel',e=>{e.preventDefault();zoom=clamp(zoom*Math.exp(clamp(e.deltaY,-80,80)*.0014),.62,1.7)},{passive:false});
+
+function viewProj(eye,r,u,f,o){const n=.25,fa=90,A=(fa+n)/(n-fa),B=2*fa*n/(n-fa),e=[-dot(r,eye),-dot(u,eye),dot(f,eye)];
+ for(let i=0;i<3;i++){o[i*4]=r[i]/tanX;o[i*4+1]=u[i]/tanY;o[i*4+2]=-f[i]*A;o[i*4+3]=f[i]}
+ o[12]=e[0]/tanX;o[13]=e[1]/tanY;o[14]=e[2]*A+B;o[15]=-e[2]}
+const SM=new Float32Array(16),KEY=[0,1,0];
+function shadowMat(){const r=norm(cross([0,1,0],KEY)),u=cross(KEY,r),s=1/4.4,z=1/9;
+ for(let i=0;i<3;i++){SM[i*4]=r[i]*s;SM[i*4+1]=u[i]*s;SM[i*4+2]=-KEY[i]*z;SM[i*4+3]=0}SM[12]=SM[13]=SM[14]=0;SM[15]=1}
+
+/* ---------- frame ---------- */
+const use=k=>{gl.useProgram(k.p);return k.u};
+const bind=(u,l,t)=>{gl.activeTexture(gl.TEXTURE0+u);gl.bindTexture(gl.TEXTURE_2D,t);gl.uniform1i(l,u)};
+const to=t=>{gl.bindFramebuffer(gl.FRAMEBUFFER,t?t.f:null);gl.viewport(0,0,t?t.w:W,t?t.h:H)};
+const tri=()=>gl.drawArrays(gl.TRIANGLES,0,3);
+const ribbons=()=>{gl.bindVertexArray(vao);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,(SEG+1)*2,N);gl.bindVertexArray(none)};
+const pa=new Float32Array(4),pq=new Float32Array(16);
+let time=0,focus=7;
+function env(u){gl.uniform3fv(u.uCam||null,cam);gl.uniform3fv(u.uKey||null,KEY);gl.uniform3fv(u.uRight||null,R);gl.uniform3fv(u.uUp||null,U);gl.uniform3fv(u.uFwd||null,Fw);gl.uniform3fv(u.uTintA||null,tA);gl.uniform3fv(u.uTintB||null,tB);gl.uniform1f(u.uTime||null,time)}
+function quat(u){gl.uniform4fv(u.uL||null,L);gl.uniform3fv(u.uPal||null,palNow)}
+function scene(t,k,grow){ // sky, ribbons, the two pole fibres
+ let u=use(P.sky);env(u);gl.uniform2f(u.uTan,tanX,tanY);gl.disable(gl.DEPTH_TEST);tri();gl.enable(gl.DEPTH_TEST);
+ u=use(k);env(u);quat(u);gl.uniformMatrix4fv(u.uVP,false,VP);gl.uniformMatrix4fv(u.uSM,false,SM);gl.uniform2f(u.uRes||null,t.w,t.h);
+ gl.uniform4fv(u.uPulse,pq);gl.uniform4fv(u.uPulseA,pa);gl.uniform1f(u.uFlow,time*.085);
+ bind(0,u.uShadow,shadow.d);if(u.uBehind)bind(1,u.uBehind,RT.behind.c);if(u.uFront)bind(2,u.uFront,RT.front.d);
+ ribbons();
+ u=use(P.core);gl.uniformMatrix4fv(u.uVP,false,VP);gl.uniform3fv(u.uCam,cam);gl.uniform1f(u.uTime,time);gl.uniform1f(u.uGrow,grow);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,322,16)}
+
+function update(dt,age){
+ const k=calm?.25:1;
+ hold=Math.max(0,hold-dt);spin+=((hold>0||mode==='draw'?0:1)-spin)*(1-Math.exp(-dt*3));
+ theta+=dt*.105*spin*k;phi+=dt*.05*spin*k;
+ // left multiplication: an isoclinic rotation of S3 that carries fibres to fibres and turns the base sphere
+ const h=theta/2,a=phi;L=qm([0,Math.sin(h)*Math.cos(a),Math.sin(h)*Math.sin(a),Math.cos(h)],[Math.sin(phi/2),0,0,Math.cos(phi/2)]);
+ if(mode!=='turn'){yaw+=vy+dt*.045*k;pitch+=vp;const f=Math.exp(-dt*3.2);vy*=f;vp*=f;if(age>3)pitch+=(.42+.12*Math.sin(age*.13)-pitch)*(1-Math.exp(-dt*.12))}
+ pitch=clamp(pitch,-1.35,1.35);
+ const asp=innerWidth/innerHeight,fov=.60;tanY=Math.tan(fov/2);tanX=tanY*asp;if(asp<1){const m=Math.min(1.45,1/asp**.62);tanX*=m;tanY*=m}
+ const dist=8.6*zoom*(calm?1:1+.5*Math.pow(1-ss(0,4,age),2)),cp=Math.cos(pitch),sp=Math.sin(pitch),cy=Math.cos(yaw),sy=Math.sin(yaw);
+ Fw=[-sy*cp,-sp,-cy*cp];R=[cy,0,-sy];U=cross(R,Fw);
+ const ox=asp>1.2?-.10*dist*tanX:0,oy=asp<1?-.10*dist*tanY:-.03*dist*tanY;
+ cam=[0,1,2].map(i=>-Fw[i]*dist-R[i]*ox+U[i]*oy);viewProj(cam,R,U,Fw,VP);focus=dist-1.2;
+ const kk=norm([0,1,2].map(i=>-R[i]*.62+U[i]*.72-Fw[i]*.62));KEY[0]=kk[0];KEY[1]=kk[1];KEY[2]=kk[2];shadowMat();
+ // morph between arrangements along the sphere
+ const e=1-Math.exp(-dt*2.2),A=ARR[arr];for(let i=0;i<18;i++)palNow[i]+=(A.pal[i]-palNow[i])*e;for(let i=0;i<3;i++){tA[i]+=(A.a[i]-tA[i])*e;tB[i]+=(A.b[i]-tB[i])*e}
+ if(ptr.moved){ptr.moved=false;hover=-1;
+  if(ptr.x>=0&&!mode){if(onGlobe(ptr.x,ptr.y,1)){const g=globePoint(ptr.x,ptr.y);let m=.992;for(let i=0;i<N;i++){const d=dot(g,cur[i]);if(d>m){m=d;hover=i}}}else hover=pick(ptr.x,ptr.y).i}}
+ const fall=Math.exp(-dt*3.5);
+ for(let i=0;i<N;i++){const c=cur[i];
+  if(mt[i]<1){if(delay[i]>0)delay[i]-=dt;else{mt[i]=Math.min(1,mt[i]+dt/(drawn&&i<drawn?.45:1.5));const f=ss(0,1,mt[i]),s=src[i],d=dst[i];
+   // via the shorter arc; opposite points pass over the side
+   let n=0;for(let j=0;j<3;j++){c[j]=s[j]+(d[j]-s[j])*f;n+=c[j]*c[j]}n=Math.sqrt(n);if(n<.05){c[1]+=.1;n=Math.hypot(c[0],c[1],c[2])}for(let j=0;j<3;j++)c[j]/=n;
+   c[3]=s[3]+(d[3]-s[3])*f;const sg=s[4]*d[4]+s[5]*d[5]+s[6]*d[6]<0?-1:1;let m=0;for(let j=4;j<7;j++){c[j]=s[j]*(1-f)*sg+d[j]*f;m+=c[j]*c[j-4]}
+   n=0;for(let j=4;j<7;j++){c[j]-=m*c[j-4];n+=c[j]*c[j]}n=Math.sqrt(n)||1;for(let j=4;j<7;j++)c[j]/=n}}
+  glow[i]=Math.max(glow[i]*fall,i===hover?1:0);
+  const o=i*10,g=calm?1:ss(0,1,(age-.05-i/N*1.5)/1.5);
+  // after drawing, fibres you did not draw step back
+  if(drawn&&i>=drawn){c[3]+=(Math.max(0,1-drawn/36)*dst[i][3]-c[3])*e;if(c[3]<.002)c[3]=0}
+  inst[o]=c[0];inst[o+1]=c[1];inst[o+2]=c[2];inst[o+3]=c[3];inst[o+4]=c[4];inst[o+5]=c[5];inst[o+6]=c[6];inst[o+7]=glow[i];inst[o+8]=g;inst[o+9]=seed[i]}
+ gl.bindBuffer(gl.ARRAY_BUFFER,ibuf);gl.bufferSubData(gl.ARRAY_BUFFER,0,inst);
+ pulses.forEach((p,i)=>{if(p.a>=0){p.a+=dt*1.15;if(p.a>3.4)p.a=-1}pa[i]=p.a;pq.set(p.q,i*4)});
+ if(sayT>0&&(sayT-=dt)<=0)idle();
+}
+function render(age){
+ const g=calm?1:ss(0,1.6,age);let u;
+ gl.disable(gl.BLEND);gl.enable(gl.DEPTH_TEST);gl.depthMask(true);
+ // key light
+ to(shadow);gl.clear(gl.DEPTH_BUFFER_BIT);u=use(P.depth);quat(u);gl.uniform3fv(u.uCam,cam);gl.uniformMatrix4fv(u.uVP,false,SM);ribbons();
+ // nearest layer, then the layer behind it, seen through the glass
+ to(RT.front);gl.clear(gl.DEPTH_BUFFER_BIT);gl.uniformMatrix4fv(u.uVP,false,VP);ribbons();
+ to(RT.behind);gl.clear(gl.DEPTH_BUFFER_BIT);scene(RT.behind,P.back,g);
+ to(RT.ms);gl.clear(gl.DEPTH_BUFFER_BIT);scene(RT.ms,P.rib,g);
+ gl.disable(gl.DEPTH_TEST);
+ gl.bindFramebuffer(gl.READ_FRAMEBUFFER,RT.ms.f);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,RT.res.f);
+ gl.blitFramebuffer(0,0,RT.ms.w,RT.ms.h,0,0,RT.ms.w,RT.ms.h,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+ to(RT.dof);u=use(P.dof);bind(0,u.uT,RT.res.c);gl.uniform2f(u.uRes,RT.dof.w,RT.dof.h);gl.uniform1f(u.uFocus,focus);tri();
+ u=use(P.down);let s=RT.dof;RT.bl.forEach((b,i)=>{to(b);bind(0,u.uT,s.c);gl.uniform2f(u.uRes,s.w,s.h);gl.uniform1f(u.uFirst,i?0:1);tri();s=b});
+ u=use(P.up);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);for(let i=RT.bl.length-1;i>0;i--){to(RT.bl[i-1]);bind(0,u.uT,RT.bl[i].c);gl.uniform2f(u.uRes,RT.bl[i].w,RT.bl[i].h);tri()}gl.disable(gl.BLEND);
+ to(null);u=use(P.out);bind(0,u.uT,RT.res.c);bind(1,u.uD,RT.dof.c);bind(2,u.uB,RT.bl[0].c);gl.uniform1f(u.uTime,time);tri();
+ // dust has its own bokeh, so it is laid over the finished picture
+ u=use(P.dust);quat(u);gl.uniformMatrix4fv(u.uVP,false,VP);gl.uniform3fv(u.uCam,cam);gl.uniform1f(u.uTime,time);gl.uniform1f(u.uH,H);gl.uniform1f(u.uFocus,focus);bind(0,u.uFront,RT.front.d);
+ gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);gl.drawArrays(gl.POINTS,0,1400);
+ // base sphere
+gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+ const gx=globe.x*dpr,gy=H-globe.y*dpr,gr=globe.r*dpr,m=gr*1.4;gl.enable(gl.SCISSOR_TEST);gl.scissor(Math.max(0,gx-m),Math.max(0,gy-m),m*2,m*2);
+ for(const sd of[-1,1]){u=use(P.ball);quat(u);gl.uniform4f(u.uGl,gx,gy,gr,0);gl.uniform2f(u.uTilt,...TILT);gl.uniform1f(u.uSide,sd);tri();
+  u=use(P.arc);quat(u);gl.uniform4f(u.uGl,gx,gy,gr,0);gl.uniform2f(u.uRes,W,H);gl.uniform2f(u.uTilt,...TILT);gl.uniform1f(u.uSide,sd);
+  gl.bindVertexArray(vao);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,N);gl.bindVertexArray(none)}
+ gl.disable(gl.SCISSOR_TEST);gl.disable(gl.BLEND);
+}
+/* resolution follows the frame time; a failed climb makes the next try wait longer */
+let acc=0,cnt=0,good=0,wait=3;
+function adapt(ms){if(ms>250)return;acc+=ms;if(++cnt<45)return;const a=acc/cnt;acc=cnt=0;
+ if(a>20.5&&scale>.64){if(good<0)wait=Math.min(wait*2,24);scale=Math.max(.64,scale*.86);good=0;targets()}
+ else if(a<17.8&&scale<1){if(++good>=wait){scale=Math.min(1,scale*1.12);good=-1;targets()}}
+ else if(good<0)good=0}
+let last=0,start=0;
+gl.bindVertexArray(none);
+requestAnimationFrame(function loop(now){
+ requestAnimationFrame(loop);
+ if(!start)start=last=now;
+ const raw=now-last;last=now;const dt=Math.min(raw/1000,.25);
+ if(raw>1000)start+=raw-250; // tab was hidden
+ time+=dt*(calm?.35:1);adapt(raw);update(dt,(now-start)/1000);render((now-start)/1000);
+});
+})();
+</script>
+</body>
+</html>
