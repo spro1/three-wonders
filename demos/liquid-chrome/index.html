@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liquid Chrome — Three Wonders</title>
+<meta name="demo:title" content="Liquid Chrome">
+<meta name="demo:description" content="Molten chrome blooms into flowers, stars, ribbons and splashes, mirroring an electric gradient studio and itself.">
+<meta name="demo:tags" content="Ray Marching, Reflections">
+<meta name="demo:engine" content="webgl2">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-23">
+<style>
+html,body{margin:0;height:100%;background:#02010a;overflow:hidden}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#fff}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas.drag{cursor:grabbing}
+.ui{position:fixed;pointer-events:none;text-shadow:0 1px 10px rgba(0,0,0,.85),0 0 3px rgba(0,0,0,.9)}
+#back{left:18px;top:16px;font-size:14px;letter-spacing:.06em;color:#fff;opacity:.85;text-decoration:none;pointer-events:auto}
+#back:hover{opacity:1}
+#ttl{left:22px;bottom:44px;font:italic 900 clamp(26px,4.6vw,62px)/1 "Arial Black","Helvetica Neue",Impact,system-ui,sans-serif;letter-spacing:-.03em;text-transform:uppercase;white-space:nowrap;padding-right:.2em;
+ background:linear-gradient(180deg,#fff 0%,#c8f4ff 28%,#3a5cff 50%,#ff2fb4 54%,#ffd9f2 78%,#fff 100%);-webkit-background-clip:text;background-clip:text;color:transparent;text-shadow:none;filter:drop-shadow(0 2px 10px rgba(0,0,20,.8))}
+#hint{left:26px;bottom:22px;font-size:12px;letter-spacing:.05em;opacity:.7}
+#fin{position:fixed;right:18px;bottom:20px;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+#fin button{cursor:pointer;background:rgba(6,4,24,.55);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:20px;padding:8px 14px 8px 10px;font:600 11px/1 system-ui,sans-serif;letter-spacing:.16em;text-transform:uppercase;opacity:.85;backdrop-filter:blur(6px);display:flex;align-items:center;gap:7px;transition:transform .15s,border-color .15s}
+#fin button i{width:12px;height:12px;border-radius:50%;display:block;box-shadow:inset 0 0 0 1px rgba(255,255,255,.5)}
+#fin button:hover{opacity:1;transform:translateY(-2px)}
+#fin button.on{border-color:#fff;opacity:1;background:rgba(40,20,90,.6)}
+#err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;font-size:15px;opacity:.8}
+@media(max-width:700px){#fin{left:16px;right:16px;bottom:104px;justify-content:flex-start;gap:6px}#fin button{padding:7px 10px 7px 8px;font-size:10px;letter-spacing:.1em}#ttl{left:16px}#hint{left:18px}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<div id="ttl" class="ui">Liquid Chrome</div>
+<div id="hint" class="ui">Drag to pull the metal · click to burst into the next form</div>
+<div id="fin" role="group" aria-label="Finish">
+<button data-f="0" class="on"><i style="background:linear-gradient(135deg,#fff,#7d8cb0 55%,#fff)"></i>Mercury</button>
+<button data-f="1"><i style="background:conic-gradient(#f3c,#fc3,#3fc,#36f,#f3c)"></i>Oil Slick</button>
+<button data-f="2"><i style="background:linear-gradient(135deg,#ffe2c8,#d0624a 55%,#ffd0b0)"></i>Rose Gold</button>
+<button data-f="3"><i style="background:linear-gradient(135deg,#7ff,#b6f 50%,#ff8)"></i>Holo</button>
+</div>
+<div id="err">WebGL2 is not available in this browser.</div>
+<script>
+(()=>{
+'use strict';
+const cv=document.getElementById('c');
+const gl=cv.getContext('webgl2',{antialias:false,alpha:false,depth:true,powerPreference:'high-performance'});
+if(!gl){document.getElementById('err').style.display='flex';return}
+const ND=12,NS=360,NMIST=26,PY=-1.7,FL=1.5;
+/* shared: the studio, pre-filtered by a blur radius b (radians-ish) so reflections never alias */
+const ENV=`
+uniform float uT,uOrb,uPulse,uIrid,uHolo;uniform vec3 uTint;
+const float PY=${PY.toFixed(2)};float gW=1.;
+mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,-s,s,c);}
+float sbox(vec2 p,vec2 h,float r){vec2 q=abs(p)-h+r;return length(max(q,0.))+min(max(q.x,q.y),0.)-r;}
+float dpt(float z){return .5+.5*(50.05-5./z)/49.95;}
+vec3 wall(vec3 d,float b){
+ float az=atan(d.x,-d.z),el=asin(clamp(d.y,-1.,1.));
+ float fr=smoothstep(2.2,.8,abs(az));
+ vec3 c=vec3(.004,.001,.017)+vec3(.012,.0,.05)*fr*smoothstep(1.,0.,abs(el));
+ c+=vec3(.03,.08,1.)*exp(-abs(el)*7.)*.15*fr;
+ c+=vec3(1.,.04,.5)*exp(-abs(el)/(.05+b))*.26*fr*smoothstep(1.3,.2,abs(az));
+ // arch of light standing on the horizon
+ float W=uOrb,Hh=uOrb*.5;vec2 q=vec2(az,el);
+ float da=q.y>Hh?length(vec2(q.x,q.y-Hh))-W:abs(q.x)-W;
+ float e=b+.005,m=smoothstep(e,-e,da),g=clamp(q.y/(Hh+W),0.,1.);
+ vec3 dc=mix(vec3(1.,.05,.5),vec3(.42,.08,1.),smoothstep(.0,.42,g));
+ dc=mix(dc,vec3(.04,.3,1.),smoothstep(.35,.72,g));dc=mix(dc,vec3(.0,.9,.85),smoothstep(.7,1.02,g));
+ dc*=(.8+.25*smoothstep(W,0.,abs(q.x)))*(1.+.7*exp(-uPulse*2.5));
+ c=mix(c,dc*.9,m);c+=dc*.16*exp(-max(da,0.)*9.)*(1.-m);
+ float sr=abs(length(q)-.25-uPulse*1.3),sw=.007+b;
+ c+=vec3(.3,.9,1.)*smoothstep(sw,0.,sr)*exp(-uPulse*1.6)*.9*.007/sw;
+ return c;}
+vec3 env(vec3 d,float b){
+ vec3 L=wall(d,b)+vec3(.012,.008,.04);float e=.045+b*2.6;
+ vec2 u=d.xz/max(d.y,.06);
+ L+=mix(vec3(1.,.92,.82),vec3(.78,.9,1.),smoothstep(.4,3.,u.y))*2.5*smoothstep(.02,.3,d.y)*smoothstep(e,-e,sbox(u-vec2(.15,1.9),vec2(1.5,1.35),.6));
+ L+=mix(vec3(.2,.35,1.),vec3(.6,.9,1.),smoothstep(-2.2,-.4,u.y))*1.35*gW*smoothstep(.36,.62,d.y)*smoothstep(e,-e,sbox(u-vec2(-.1,-1.05),vec2(1.8,.75),.5));
+ vec2 v=vec2(d.z,d.y)/max(-d.x,.06);
+ L+=mix(vec3(1.,.03,.5),vec3(.5,.08,1.),smoothstep(-.1,1.3,v.y))*2.3*smoothstep(.04,.3,-d.x)*smoothstep(e,-e,sbox(v-vec2(.75,.6),vec2(.95,.62),.45));
+ v=vec2(d.z,d.y)/max(d.x,.06);
+ L+=mix(vec3(.0,.85,1.),vec3(.05,.2,1.),smoothstep(-.1,1.3,v.y))*2.2*smoothstep(.04,.3,d.x)*smoothstep(e,-e,sbox(v-vec2(.7,.72),vec2(.85,.5),.4));
+ L+=vec3(.7,1.,.05)*2.2*smoothstep(.04,.3,d.x)*smoothstep(e*.6,-e*.6,sbox(v-vec2(.8,-.3),vec2(.9,.07),.07));
+ v=d.xy/max(d.z,.06);
+ L+=vec3(1.,.42,.04)*1.9*smoothstep(.04,.3,d.z)*smoothstep(.75+b*2.,.1,length(v-vec2(-.55,.1)));
+ float bk=smoothstep(.0,.3,d.z);
+ L+=vec3(.22,.08,.95)*.8*bk*smoothstep(1.1+b,.0,abs(v.y-.15));
+ vec2 sd=vec2(.05+b*.8,-.02);
+ L+=vec3(1.,.98,.95)*7.*bk*(smoothstep(.16+sd.x,.16+sd.y,length(v-vec2(.7,.75)))+smoothstep(.11+sd.x,.11+sd.y,length(v-vec2(-1.2,.9))))*.16/(.16+b*2.);
+ return L;}
+vec3 envF(vec3 r,float b){ // env with a flat mirror pool underneath
+ if(r.y<0.){vec2 w=r.xy/max(r.z,.06);float e=.06+b*2.6; // acid under-light, low behind the camera
+  vec3 c=mix(vec3(.6,1.,.1),vec3(.0,.75,.7),smoothstep(-.4,-1.8,w.y))*1.9*smoothstep(.04,.3,r.z)*smoothstep(e,-e,sbox(w-vec2(.1,-1.25),vec2(2.,.95),.5));
+  float k=smoothstep(0.,.3,-r.y);r.y=-r.y;return c+env(r,b+.03*k)*mix(vec3(1.),vec3(.5,.54,.78),k);}return env(r,b);}
+vec3 film(vec3 p,float nv,vec3 r){
+ float fl=sin(p.x*2.3+uT*.4+1.7*sin(p.y*3.1-uT*.3))*.5+sin(p.z*2.7+p.y*1.9+uT*.25)*.5;
+ float f=fl*.42+(1.-nv)*1.25+uHolo*(r.y*1.7+r.x*.9+fl*.3);
+ vec3 ir=.5+.5*cos(6.2832*(f+vec3(0.,.33,.67)));
+ ir=mix(vec3(1.),ir,.88)*1.12;
+ return mix(mix(uTint,ir,uIrid),vec3(1.),pow(1.-nv,5.)*.5);}
+vec3 tone(vec3 c){c=c*(2.51*c+.03)/(c*(2.43*c+.59)+.14);return pow(clamp(c,0.,1.),vec3(.4545));}
+`;
+const FS=`#version 300 es
+precision highp float;
+uniform vec2 uRes;uniform float uFl;uniform vec3 uRo;uniform mat3 uCam;
+uniform int uForm;uniform float uBR,uSc,uBloom,uSr,uSheet;
+uniform vec4 uD[${ND}];uniform vec3 uE[${ND}];uniform vec4 uDr[3];uniform vec3 uTgt,uOff;uniform vec4 uRip[4];uniform vec3 uS[6];
+out vec4 o;
+${ENV}
+float smin(float a,float b,float k){float h=max(k-abs(a-b),0.)/k;return min(a,b)-h*h*k*.25;}
+float smax(float a,float b,float k){return -smin(-a,-b,k);}
+float ell(vec3 p,vec3 r){float k0=length(p/r),k1=length(p/(r*r));return k0*(k0-1.)/max(k1,1e-4);}
+float petal(vec3 p,float ang,float cr,float tilt,vec3 rad){
+ p.xy*=rot(-ang);p.x-=cr*.3;p.xz*=rot(tilt);p.x-=cr*.7;
+ p.z-=.9*p.y*p.y-.22*p.x*abs(p.x); // cupped across its width, tip curling back
+ return ell(p,rad);}
+float fFlower(vec3 p){
+ p.yz*=rot(.26);
+ float a=atan(p.y,p.x),br=.5+.5*sin(uT*.8),w=1.0472;
+ float a0=floor((a+1.5708)/w+.5)*w-1.5708,a1=a0+(a>a0?w:-w);
+ vec3 R1=vec3(.72,.27,.12);float t1=.40+.14*br;
+ float d=smin(petal(p,a0,.76,t1,R1),petal(p,a1,.76,t1,R1),.05);
+ w=1.2566;float b0=floor((a-.45)/w+.5)*w+.45,b1=b0+(a>b0?w:-w);
+ vec3 q=p;q.z-=.16;vec3 R2=vec3(.50,.20,.10);float t2=1.05+.15*br;
+ d=smin(d,smin(petal(q,b0,.44,t2,R2),petal(q,b1,.50,t2,R2),.05),.08);
+ d=smin(d,length(p-vec3(0,0,.24))-.13,.10);
+ return d*.8;}
+float arm(vec3 s,float ang){
+ s.xy*=rot(ang);s.z*=1.5;
+ float t=clamp(s.y/1.32,0.,1.);
+ return length(s-vec3(0,1.32*t,0))-mix(.52,.085,pow(t,.85));}
+float fStar(vec3 p){
+ vec3 s=p;s.xz*=rot(.3*sin(uT*.5));s.xy*=rot(.07*sin(uT*.37));
+ float d=arm(s,0.);for(int i=1;i<5;i++)d=smin(d,arm(s,float(i)*1.2566),.26);d=smin(d,length(vec3(s.xy,s.z*1.5))-.6,.22)*.62;
+ vec3 q=p;q.xy*=rot(.5);q.yz*=rot(1.08);q.xz*=rot(uT*.3);
+ float dr=length(vec2(length(q.xz)-1.5,q.y))-.05;
+ dr=smin(dr,length(q-vec3(1.5,0,0))-.13,.16);
+ dr=smin(dr,length(q-vec3(-1.3,0,.75))-.09,.14);
+ return min(d,dr);}
+float fRibbon(vec3 p){
+ p.yz*=rot(-1.02);p.xy*=rot(.3);
+ float ph=atan(p.z,p.x);
+ float R=.95+.12*cos(3.*ph+uT*.5);
+ vec2 q=vec2(length(p.xz)-R,p.y-.14*sin(3.*ph-uT*.5));
+ q*=rot(1.5*ph+uT*.7);
+ vec2 b=abs(q)-vec2(.33,.004);
+ float d=length(max(b,0.))+min(max(b.x,b.y),0.)-.065;
+ vec3 p2=p.yxz;p2.xy*=rot(.6);
+ float ph2=atan(p2.z,p2.x);
+ vec2 q2=vec2(length(p2.xz)-.56,p2.y);
+ q2*=rot(2.5*ph2-uT*.9);
+ vec2 b2=abs(q2)-vec2(.17,.003);
+ d=smin(d,length(max(b2,0.))+min(max(b2.x,b2.y),0.)-.055,.07);
+ d=smin(d,length(p)-.22,.14);
+ return d*.55;}
+float fSplash(vec3 p){
+ float r=length(p.xz),a=atan(p.z,p.x)+.2,y=p.y-PY/uSc;
+ float s=.5+.5*cos(a*9.),pu=.5+.5*sin(uT*1.2);
+ float rw=.44+.30*y+.17*y*y;
+ float H=.80+.36*s*s+.05*pu;
+ float th=.07*(1.-.5*clamp(y/H,0.,1.))+.02+.12*exp(-y*6.);
+ float d=smax(abs(r-rw)-th,y-H,.12);
+ float sa=mod(a+.349066,.698132)-.349066;vec2 q=r*vec2(cos(sa),sin(sa));
+ float ht=1.20+.05*pu,rt=.44+.30*ht+.17*ht*ht;
+ d=smin(d,length(vec3(q.x-rt-.02,y-ht-.03,q.y))-.10,.14);
+ d=smin(d,length(vec3(q.x-rt-.17,y-ht-.32-.10*pu,q.y))-.055,.04);
+ float jr=.17-.07*clamp(y/2.2,0.,1.)+.32*exp(-y*4.)+.02*sin(y*8.-uT*3.);
+ d=smin(d,max(r-jr,y-2.2),.16);
+ d=smin(d,length(vec3(p.x,y-2.25,p.z))-.21,.12);
+ d=smin(d,length(vec3(p.x,y-2.75-.07*pu,p.z))-.10,.06);
+ return d*.55;}
+float fSheet(vec3 p,float u){ // the burst: a bowl-shaped sheet that tears into radial strands
+ p.yz*=rot(-.5);
+ float r=length(p.xy),a=atan(p.y,p.x);
+ float R=.3+1.5*(1.-exp(-u*2.6)),v=max(u-1.,0.)*5.;
+ float zc=.26*r*r/(R+.4);
+ float rib=pow(.5+.5*cos(a*13.+1.3*sin(a*3.)),3.);
+ float ho=.5+.5*sin(a*7.+r*5.)*sin(r*8.-a*3.+2.);
+ float th=.15*pow(max(1.-u,0.),1.3)+rib*(.075-.045*min(u,1.))-(.03+.2*u)*ho*(1.-rib)-v*.1;
+ float mk=smoothstep(R+.05,R-.3,r);th=th*mk-(1.-mk)*.4;
+ float d=abs(p.z-zc)-th;
+ float rim=length(vec2(r-R,p.z-.26*R*R/(R+.4)))-(.035+.10*rib)*(1.-.45*min(u,1.))*(1.-v);
+ return smin(d,rim,.10)*.5;}
+int gM;float gBest,gTb;
+void setMask(vec3 ro,vec3 rd){gM=0;for(int i=0;i<${ND};i++){vec4 s=uD[i];vec3 oc=.5*(s.xyz+uE[i])-ro;float R=.5*length(s.xyz-uE[i])+s.w*2.2+.28,b=dot(oc,rd);if(dot(oc,oc)-b*b<R*R)gM|=1<<i;}}
+float map(vec3 p){
+ vec3 p0=p,w=p-uTgt;p-=uOff*exp(-dot(w,w)*4.);
+ vec3 q=p+.04*sin(p.yzx*2.6+uT*1.3)+.014*sin(p.zxy*5.1-uT*1.9);
+ float d=length(q)-uSr;
+ if(uBloom>.002){float f;q/=uSc;
+  if(uForm==0)f=fFlower(q);else if(uForm==1)f=fStar(q);else if(uForm==2)f=fRibbon(q);else f=fSplash(q);
+  f*=uSc;d=mix(d,f*mix(.6,.95,smoothstep(.1,.45,f)),uBloom);}
+ if(uSheet>0.)d=smin(d,fSheet(p0,uSheet),.12);
+ for(int i=0;i<${ND};i++){if((gM>>i&1)==0)continue;vec4 s=uD[i];vec3 pa=p0-s.xyz,ba=uE[i]-s.xyz;
+  float h=clamp(dot(pa,ba)/(dot(ba,ba)+1e-5),0.,1.),k=1.-h;d=smin(d,length(pa-ba*h)-s.w*(1.-.8*smoothstep(0.,.6,length(ba))*(1.-k*k*k)),.08+s.w*1.2);}
+ for(int i=0;i<3;i++){vec4 s=uDr[i];if(s.w<0.)continue;vec3 w2=p0-s.xyz;if(dot(w2.xz,w2.xz)>.16)continue;
+  // a drip: the strand sags and thins, snaps, the bead falls and the stub retracts
+  float gr=min(s.w/.7,1.),fa=max(s.w-.7,0.),L=.8*gr*gr,rt=clamp(fa/.07,0.,1.),bot=L*(1.-rt)+.02;
+  float h=clamp(-w2.y/bot,0.,1.);
+  d=smin(d,length(vec3(w2.x,w2.y+h*bot,w2.z))-mix(.075,.016,gr)*(1.-.45*sin(h*3.1416))*(1.-.6*rt)-.03*(1.-h)*(1.-h),.10);
+  d=smin(d,length(p0-vec3(s.x,s.y-L-fa*fa*26.,s.z))-(.035+.06*gr),.07);}
+ return d;}
+vec3 nrm(vec3 p,float h){vec2 e=vec2(h,-h);
+ return normalize(e.xyy*map(p+e.xyy)+e.yyx*map(p+e.yyx)+e.yxy*map(p+e.yxy)+e.xxx*map(p+e.xxx));}
+float march(vec3 ro,vec3 rd,float t,float tm,int n){
+ gBest=1e9;gTb=t;
+ for(int i=0;i<80;i++){if(i>=n)break;float d=map(ro+rd*t);if(d<.001*t+.0005)return t;
+  float q=d/t;if(q<gBest){gBest=q;gTb=t;}t+=d;if(t>tm)break;}
+ return -1.;}
+vec2 bound(vec3 ro,vec3 rd){float b=dot(ro,rd),c=dot(ro,ro)-uBR*uBR,h=b*b-c;if(h<0.)return vec2(1.,-1.);h=sqrt(h);return vec2(-b-h,-b+h);}
+float star4(vec2 v,float s){v=abs(v);return pow(max(0.,1.-(sqrt(v.x)+sqrt(v.y))/sqrt(s)),3.);}
+float hash(float n){return fract(sin(n*91.345)*47453.5);}
+float rip(vec2 x){
+ float h=.007*sin(x.x*1.9+uT*.8)*sin(x.y*1.5-uT*.6)+.002*sin(x.x*4.7-uT*1.2+x.y*3.9);
+ for(int i=0;i<4;i++){vec4 r=uRip[i];float a=uT-r.z;if(a>7.)continue;float d=length(x-r.xy);
+  h+=r.w*sin(d*8.-a*9.)*exp(-a*.8-d*.3)*smoothstep(a*1.6+.5,a*1.6-.2,d);}
+ return h;}
+vec3 poolN(vec2 x,float t){const float e=.03;
+ vec3 n=normalize(vec3(rip(x-vec2(e,0))-rip(x+vec2(e,0)),2.*e,rip(x-vec2(0,e))-rip(x+vec2(0,e))));
+ return normalize(mix(n,vec3(0,1,0),smoothstep(3.,8.,t)));}
+// one soft bounce: what the metal (or the pool) sees, including the metal itself
+vec3 traceR(vec3 ro,vec3 rd,float b,bool self){
+ vec3 E=envF(rd,b);vec2 bb=bound(ro,rd);
+ if(bb.y>0.&&self){float tm=bb.y;if(rd.y<0.)tm=min(tm,(PY-ro.y)/rd.y);setMask(ro,rd);
+  float t=march(ro,rd,max(bb.x,.07),tm,22),ew=.05+b;
+  float cv=t>0.?1.:clamp(1.-gBest/ew,0.,1.);
+  if(cv>0.){if(t<0.)t=gTb;vec3 p=ro+rd*t,n=nrm(p,.012+b*.05);float k=dot(n,rd);if(k>0.)n=normalize(n-rd*k*1.05);
+   vec3 r=reflect(rd,n);float ao=clamp(map(p+n*.16)/.16,0.,1.);
+   E=mix(E,envF(r,b*2.+.12)*film(p,max(dot(n,-rd),0.),r)*(.5+.45*ao),cv);}}
+ return E;}
+void main(){
+ vec2 uv=(gl_FragCoord.xy*2.-uRes)/uRes.y;float px=2./(uRes.y*uFl);
+ vec3 ro=uRo,rd=normalize(uCam*vec3(uv,uFl));
+ float tp=rd.y<0.?(PY-ro.y)/rd.y:1e9;
+ vec2 bb=bound(ro,rd);float t=-1.,cov=0.,th=0.;
+ if(bb.y>0.){setMask(ro,rd);t=march(ro,rd,max(bb.x,.0),min(bb.y,tp),60);
+  cov=t>0.?1.:clamp(1.-gBest/(px*1.6),0.,1.);th=t>0.?t:gTb;}
+ vec3 P=ro+rd*th,n=vec3(0,1,0),r=rd;
+ if(cov>0.){n=nrm(P,clamp(th*px*1.6,.004,.02));float k=dot(n,rd);if(k>0.)n=normalize(n-rd*k*1.05);r=reflect(rd,n);}
+ vec3 pp=ro+rd*min(tp,99.),pn=vec3(0,1,0),pr=rd;
+ if(cov<1.&&tp<1e8){pn=poolN(pp.xz,tp);pr=reflect(rd,pn);pr.y=abs(pr.y);}
+ // blur radius = how far the mirror direction moves across one pixel (curvature x footprint)
+ float b=min(length(fwidth(r))*.6,.8),pb=min(length(fwidth(pr))*.9,.4)+.012;
+ vec3 col=vec3(0);
+ if(cov<1.){
+  if(tp<1e8){float fr=pow(1.-max(dot(pn,-rd),0.),3.);gM=${(1<<ND)-1};
+   float oc=dot(pp.xz,pp.xz)<5.?smoothstep(-.05,.7,map(pp+vec3(0,.05,0))):1.;
+   gW=0.;col=traceR(pp+vec3(0,.004,0),pr,pb,true)*mix(vec3(.30,.34,.64),vec3(.92),fr)*(.6+.4*oc);gW=1.;}
+  else{col=wall(rd,.0);vec2 q=vec2(atan(rd.x,-rd.z),asin(rd.y)-.14);
+   for(int i=0;i<7;i++){float f=float(i);vec2 sp=vec2(hash(f)*2.2-1.1,hash(f+7.)*.75-.1);sp.x+=sign(sp.x)*uOrb*.6;
+    col+=vec3(.9,.95,1.)*star4(q-sp,.04+.04*hash(f+3.))*(.55+.45*sin(uT*(1.+hash(f+5.))+f*2.))*1.4;}}}
+ if(cov>0.){float nv=max(dot(n,-rd),0.);setMask(ro,rd);
+  float ao=clamp(map(P+n*.2)/.2,0.,1.);
+  vec3 bc=traceR(P+n*.03,r,b,uSheet<=0.)*film(P,nv,r)*(.3+.7*ao);
+  col=mix(col,bc,cov);}
+ for(int i=0;i<6;i++){vec3 s=uS[i];col+=vec3(.85,.95,1.)*s.z*(star4(uv-s.xy,.13)+.5*star4((uv-s.xy)*rot(.7854),.03));}
+ col*=1.-.32*dot(uv*.42,uv*.42);
+ o=vec4(tone(col),1.);
+ gl_FragDepth=cov>.5?dpt(dot(P-ro,uCam[2])):.9999;}`;
+const VS=`#version 300 es
+void main(){vec2 p=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(p,0.,1.);}`;
+/* free droplets: instanced sphere impostors sharing the pre-filtered studio */
+const SVS=`#version 300 es
+layout(location=0) in vec4 aI;uniform vec3 uRo;uniform mat3 uCam;uniform float uFl,uAsp,uMir,uPxH;
+out vec2 vC;out vec3 vV;out float vR,vPx;
+void main(){vec2 c=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;
+ vec3 P=aI.xyz;if(uMir>.5)P.y=2.*(${PY.toFixed(2)})-P.y;
+ vec3 v=(P-uRo)*uCam;float r=aI.w;
+ if(r<=.0005||v.z<.12){gl_Position=vec4(2.,2.,2.,1.);return;}
+ vPx=r*uFl*uPxH/v.z;float m=1.+1.5/vPx;vC=c*m;vR=r;
+ vec3 q=v+vec3(c*m*r,0.);vV=q;
+ gl_Position=vec4(q.x*uFl/uAsp,q.y*uFl,0.,v.z);}`;
+const SFS=`#version 300 es
+precision highp float;
+uniform vec3 uRo;uniform mat3 uCam;uniform float uMir;
+in vec2 vC;in vec3 vV;in float vR,vPx;out vec4 o;
+${ENV}
+void main(){float l=length(vC),a=clamp((1.-l)*vPx+.5,0.,1.);if(a<=0.)discard;
+ vec2 c=vC/max(l,1.)*min(l,.999);float nz=sqrt(1.-dot(c,c));
+ vec3 n=uCam*vec3(c,-nz),rd=normalize(uCam*vV),r=reflect(rd,n);
+ float b=min(1.8/(vPx*max(nz,.25)),.8);
+ vec3 P=uRo+uCam*(vV-vec3(0,0,nz*vR));
+ vec3 col=envF(r,b)*film(P,nz,r)*(.55+.45*nz);
+ if(uMir>.5)col*=vec3(.30,.34,.64);
+ o=vec4(tone(col),a*min(1.,vPx*1.2));
+ gl_FragDepth=dpt(vV.z-nz*vR);}`;
+function prog(vs,fs){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);gl.attachShader(p,x)}
+ gl.linkProgram(p);return gl.getProgramParameter(p,gl.LINK_STATUS)?p:null}
+const pr=prog(VS,FS),sp=prog(SVS,SFS);
+if(!pr||!sp){const e=document.getElementById('err');e.textContent='Shader failed to start on this GPU.';e.style.display='flex';return}
+const locs=(p,names)=>{const u={};for(const n of names)u[n]=gl.getUniformLocation(p,n);return u};
+const U=locs(pr,['uRes','uT','uFl','uRo','uCam','uForm','uBR','uSc','uOrb','uBloom','uSr','uSheet','uIrid','uHolo','uPulse','uD','uE','uDr','uTgt','uOff','uTint','uRip','uS']);
+const V=locs(sp,['uT','uFl','uRo','uCam','uAsp','uMir','uPxH','uOrb','uIrid','uHolo','uPulse','uTint']);
+const vaoF=gl.createVertexArray(),vaoS=gl.createVertexArray();
+const inst=new Float32Array(NS*4),ibuf=gl.createBuffer();
+gl.bindVertexArray(vaoS);gl.bindBuffer(gl.ARRAY_BUFFER,ibuf);gl.bufferData(gl.ARRAY_BUFFER,inst,gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(0,1);
+gl.enable(gl.DEPTH_TEST);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+
+const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+/* finishes: tint rgb, iridescence, holo */
+const FIN=[[.93,.95,1,.10,0],[.5,.5,.58,1,0],[1,.5,.34,.13,0],[.8,.72,1,.8,1]];
+const fin=FIN[0].slice();let finGoal=0;
+const FSC=[1.22,1.1,1.15,1.2];
+/* where drips hang from, per form (world space) */
+const DRIP=[[[0,-1.33,.47],[-1.22,-.68,.24],[1.22,-.68,.24]],[[-.82,-1.02,0],[.82,-1.02,0],[0,-.5,0]],[[.1,-.95,.3],[-.75,-.45,.1],[.7,-.6,-.1]],null];
+/* resolution */
+let scale=1,W=0,H=0,cssW=0,cssH=0;
+function resize(){cssW=innerWidth;cssH=innerHeight;
+ const cap=Math.min(Math.max(devicePixelRatio||1,1.2),Math.sqrt(1.05e6/(cssW*cssH)));
+ const s=Math.min(scale,cap);W=Math.max(2,Math.round(cssW*s));H=Math.max(2,Math.round(cssH*s));
+ if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H;gl.viewport(0,0,W,H)}}
+addEventListener('resize',resize);resize();
+/* camera (shared by shaders and pointer picking) */
+const ro=[0,0,4],cam=new Float32Array(9);let mx=0,my=0,smx=0,smy=0,orb=.4;
+function camera(t){
+ const asp=cssW/cssH,D=3.15*Math.max(1,1.62/(2.1*asp));orb=Math.max(.2,.33*3.15/D);
+ const yaw=(.18*Math.sin(t*.13)+smx*.28)*Math.min(1,asp),pit=.11+.04*Math.sin(t*.17)-smy*.1;
+ const tx=0,ty=-.3,tz=0;
+ ro[0]=tx+D*Math.sin(yaw)*Math.cos(pit);ro[1]=ty+D*Math.sin(pit);ro[2]=tz+D*Math.cos(yaw)*Math.cos(pit);
+ let fx=tx-ro[0],fy=ty-ro[1],fz=tz-ro[2];const fl=Math.hypot(fx,fy,fz);fx/=fl;fy/=fl;fz/=fl;
+ let rx=-fz,rz=fx;const rl=Math.hypot(rx,rz);rx/=rl;rz/=rl;
+ const ux=-rz*fy,uy=rz*fx-rx*fz,uz=rx*fy;
+ cam[0]=rx;cam[1]=0;cam[2]=rz;cam[3]=ux;cam[4]=uy;cam[5]=uz;cam[6]=fx;cam[7]=fy;cam[8]=fz}
+function pick(px,py,out){
+ const u=(2*px-cssW)/cssH,v=(cssH-2*py)/cssH;
+ const dx=cam[0]*u+cam[3]*v+cam[6]*FL,dy=cam[1]*u+cam[4]*v+cam[7]*FL,dz=cam[2]*u+cam[5]*v+cam[8]*FL;
+ const t=-(ro[0]*cam[6]+ro[1]*cam[7]+ro[2]*cam[8])/(dx*cam[6]+dy*cam[7]+dz*cam[8]);
+ out[0]=ro[0]+dx*t;out[1]=ro[1]+dy*t;out[2]=ro[2]+dz*t}
+let seed=7;const rnd=()=>{seed=(seed*16807)%2147483647;return seed/2147483647};
+/* big droplets (part of the distance field: they merge, neck and pinch) */
+const dp=new Float32Array(ND*4),dv=new Float32Array(ND*3),dr=new Float32Array(ND),dq=new Float32Array(ND*4),de=new Float32Array(ND*3);
+for(let i=0;i<ND;i++){dr[i]=.06+.09*rnd()*rnd()+(i%4===0?.06:0);dq[i*4]=rnd()*6.28;dq[i*4+1]=(.22+.3*rnd())*(i%2?1:-1);dq[i*4+2]=rnd()*6.28;dq[i*4+3]=(rnd()-.5)*1.1;
+ dp[i*4]=Math.cos(dq[i*4])*.3;dp[i*4+2]=Math.sin(dq[i*4])*.3;dp[i*4+3]=dr[i]}
+/* small free droplets (sprites) */
+const sv=new Float32Array(NS*3),sr0=new Float32Array(NS),sdl=new Float32Array(NS),sq=new Float32Array(NS*3);
+for(let i=0;i<NS;i++){const k=rnd();sr0[i]=.012+.085*k*k*k+(i%29===0?.05:0);sq[i*3]=rnd()*6.283;sq[i*3+1]=1.9+1.3*rnd();sq[i*3+2]=rnd()*2-1;
+ if(i<NMIST){inst[i*4]=Math.cos(sq[i*3])*sq[i*3+1];inst[i*4+1]=sq[i*3+2]*.8;inst[i*4+2]=Math.sin(sq[i*3])*sq[i*3+1]}}
+const rips=new Float32Array(16).fill(-99);let ripI=0;
+function ripple(x,z,a,t){rips[ripI*4]=x;rips[ripI*4+1]=z;rips[ripI*4+2]=t;rips[ripI*4+3]=a;ripI=(ripI+1)%4}
+/* form state; burst clock bT runs in simulated (slow-motion) seconds */
+let form=0,bloom=0,bloomV=0,bloomGoal=0,sr=.5,bT=-1,exploded=false,recalled=false,idle=0,pulse=99,sheet=0,slow=1,opened=reduce,first=false;
+const drip=new Float32Array(12).fill(-1),dph=[-.5,-2.6,-4.4];
+function burst(){if(bT>=0)return;first=!opened;opened=true;bT=0;exploded=recalled=false;bloomGoal=0;idle=0}
+/* pull */
+const grab=[0,0,0],off=[0,0,0],offV=[0,0,0],offG=[0,0,0],tmp=[0,0,0];
+let down=false,dragging=false,dx0=0,dy0=0;
+cv.addEventListener('pointerdown',e=>{down=true;dragging=false;dx0=e.clientX;dy0=e.clientY;cv.setPointerCapture(e.pointerId)});
+cv.addEventListener('pointermove',e=>{mx=e.clientX/cssW*2-1;my=e.clientY/cssH*2-1;
+ if(!down)return;
+ if(!dragging&&Math.hypot(e.clientX-dx0,e.clientY-dy0)>=5){dragging=true;cv.classList.add('drag');
+  pick(dx0,dy0,grab);const l=Math.hypot(grab[0],grab[1],grab[2]);if(l>1.05){grab[0]*=1.05/l;grab[1]*=1.05/l;grab[2]*=1.05/l}}
+ if(dragging){pick(e.clientX,e.clientY,tmp);let ox=tmp[0]-grab[0],oy=tmp[1]-grab[1],oz=tmp[2]-grab[2];
+  const l=Math.hypot(ox,oy,oz);if(l>1.2){ox*=1.2/l;oy*=1.2/l;oz*=1.2/l}offG[0]=ox;offG[1]=oy;offG[2]=oz;idle=0}});
+function up(e){if(!down)return;down=false;cv.classList.remove('drag');
+ if(dragging){offG[0]=offG[1]=offG[2]=0;dragging=false}else if(e.type==='pointerup')burst()}
+cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
+for(const b of document.querySelectorAll('#fin button'))b.addEventListener('click',()=>{finGoal=+b.dataset.f;
+ for(const o of document.querySelectorAll('#fin button'))o.classList.toggle('on',o===b)});
+const sst=(a,b,x)=>{x=(x-a)/(b-a);x=x<0?0:x>1?1:x;return x*x*(3-2*x)};
+
+function explode(t){exploded=true;form=(form+1)%4;pulse=0;ripple(0,0,.05,t);
+ const a0=rnd()*6.283;
+ for(let i=0;i<ND;i++){const a=a0+i*6.283/ND+(rnd()-.5)*.25,z=(i%3-1)*.45+(rnd()-.5)*.3,s=Math.sqrt(1-z*z*.6),v=4.6+2.6*((i*5)%4)/3;
+  dv[i*3]=Math.cos(a)*s*v;dv[i*3+1]=(Math.sin(a)*s*.85+.2)*v;dv[i*3+2]=z*.7*v;
+  dp[i*4]=dv[i*3]*.03;dp[i*4+1]=dv[i*3+1]*.03;dp[i*4+2]=dv[i*3+2]*.03}
+ // sprites leave along the tilted sheet (normal 0,.48,.88); a few fly at the lens
+ for(let i=0;i<NS;i++){const a=rnd()*6.283,lens=i%13===0,vr=lens?.4+rnd():1.6+6.2*Math.pow(rnd(),1.4),vn=lens?4.5+3*rnd():(rnd()-.35)*2.6+vr*.25;
+  const cx=Math.cos(a)*vr,cy=Math.sin(a)*vr;
+  sv[i*3]=cx;sv[i*3+1]=cy*.88+vn*.48;sv[i*3+2]=-cy*.48+vn*.88;
+  inst[i*4]=sv[i*3]*.04;inst[i*4+1]=sv[i*3+1]*.04;inst[i*4+2]=sv[i*3+2]*.04;inst[i*4+3]=0;sdl[i]=rnd()*.22}}
+
+function sim(dt,t){ // dt already slowed
+ idle+=dt;pulse+=dt;
+ if(bT<0&&!reduce&&!down&&idle>10)burst();
+ if(t>.25&&bT<0&&bloomGoal===0)bloomGoal=1;
+ if(bT>=0){bT+=dt;
+  if(!exploded&&bT>.4)explode(t);
+  if(!recalled&&bT>1.5){recalled=true;bloomGoal=1;bloomV=0;ripple(0,0,.03,t)}
+  if(bT>2.9){bT=-1;idle=0}}
+ sheet=exploded&&bT>=0&&bT<1.0?Math.max(.001,(bT-.4)/.5):0;
+ if(bloomGoal===0){bloom+=(0-bloom)*Math.min(1,dt*11);bloomV=0}
+ else{bloomV+=((1-bloom)*62-bloomV*8.5)*dt;bloom+=bloomV*dt}
+ const fly=bT>=0&&exploded&&bT<.95,recall=bT>=.95&&bT<1.6;
+ const srG=bT<0?.5:!exploded?.4:bT<.8?.3:bT<.95?.16:.62;
+ sr+=(srG-sr)*Math.min(1,dt*(fly?14:7));
+ for(let i=0;i<ND;i++){const p=i*4,v=i*3;let rg=dr[i];
+  if(fly){const k=Math.exp(-2.1*dt);dv[v]*=k;dv[v+1]=dv[v+1]*k-1.1*dt;dv[v+2]*=k;rg=dr[i]*1.2+.1;dp[p+3]+=(rg-dp[p+3])*Math.min(1,dt*14)}
+  else{let tx=0,ty=0,tz=0,k=42,c=7;
+   if(!recall){k=7;c=2.6;
+    const a=dq[p]+t*dq[p+1],dip=Math.max(0,Math.sin(t*.21+dq[p+2])-.72)/.28;
+    const R=1.72+.3*Math.sin(t*.31+dq[p+2])-.8*dip,til=dq[p+3];
+    tx=Math.cos(a)*R;tz=Math.sin(a)*R*.8;ty=Math.sin(a)*R*til*.55+.28*Math.sin(t*.4+dq[p+2]*2)+.2}
+   dv[v]+=((tx-dp[p])*k-dv[v]*c)*dt;dv[v+1]+=((ty-dp[p+1])*k-dv[v+1]*c)*dt;dv[v+2]+=((tz-dp[p+2])*k-dv[v+2]*c)*dt}
+  dp[p]+=dv[v]*dt;dp[p+1]+=dv[v+1]*dt;dp[p+2]+=dv[v+2]*dt;
+  if(dp[p+1]<PY+.03){dp[p+1]=PY+.03;if(dv[v+1]<-.6)ripple(dp[p],dp[p+2],.02,t);dv[v+1]=Math.abs(dv[v+1])*.4}
+  const l=Math.hypot(dp[p],dp[p+1],dp[p+2]);if(l>2.3){const s=2.3/l;dp[p]*=s;dp[p+1]*=s;dp[p+2]*=s}
+  dp[p+3]+=(rg-dp[p+3])*Math.min(1,dt*6);
+  const sp=Math.hypot(dv[v],dv[v+1],dv[v+2]),st=Math.min(.035,.13/(sp+1e-3));de[v]=dp[p]-dv[v]*st;de[v+1]=Math.max(PY,dp[p+1]-dv[v+1]*st);de[v+2]=dp[p+2]-dv[v+2]*st;
+  if(fly){const k=1-Math.pow(Math.max(0,1-(bT-.4)/.5),1.5);if(k<1){de[v]=dp[p]*k;de[v+1]=dp[p+1]*k;de[v+2]=dp[p+2]*k}}}
+ // sprites
+ const age=bT-.4,kd=Math.exp(-1.7*dt),active=bT>=0&&exploded;
+ for(let i=0;i<NS;i++){const p=i*4,v=i*3;let rg=0;
+  if(active&&bT<1.0){sv[v]*=kd;sv[v+1]=sv[v+1]*kd-1.3*dt;sv[v+2]*=kd;rg=sr0[i]*sst(0,.12,age-sdl[i])}
+  else if(active&&bT<1.75){const k=26,c=5;sv[v]+=(-inst[p]*k-sv[v]*c)*dt;sv[v+1]+=(-inst[p+1]*k-sv[v+1]*c)*dt;sv[v+2]+=(-inst[p+2]*k-sv[v+2]*c)*dt;
+   rg=sr0[i]*sst(.25,.9,Math.hypot(inst[p],inst[p+1],inst[p+2]))}
+  else if(i<NMIST){const a=sq[v]+t*.08*(i%2?1:-1.4),R=sq[v+1];
+   const tx=Math.cos(a)*R,tz=Math.sin(a)*R*.75-.2,ty=sq[v+2]*.9+.2*Math.sin(t*.5+i);
+   sv[v]+=((tx-inst[p])*3-sv[v]*2.2)*dt;sv[v+1]+=((ty-inst[p+1])*3-sv[v+1]*2.2)*dt;sv[v+2]+=((tz-inst[p+2])*3-sv[v+2]*2.2)*dt;rg=Math.min(sr0[i],.03)*.8+.006}
+  else{inst[p+3]=0;continue}
+  inst[p]+=sv[v]*dt;inst[p+1]+=sv[v+1]*dt;inst[p+2]+=sv[v+2]*dt;
+  if(inst[p+1]<PY+rg){inst[p+1]=PY+rg;sv[v+1]=Math.abs(sv[v+1])*.35}
+  inst[p+3]+=(rg-inst[p+3])*Math.min(1,dt*18)}
+ // drips
+ const D=DRIP[form],on=bT<0&&bloom>.9&&D;
+ for(let i=0;i<3;i++){if(!on){dph[i]=-.4-i*1.9;drip[i*4+3]=-1;continue}
+  const was=dph[i];dph[i]+=dt*.2;if(dph[i]>1.25)dph[i]=-.3-rnd()*.5;
+  drip[i*4]=D[i][0];drip[i*4+1]=D[i][1];drip[i*4+2]=D[i][2];drip[i*4+3]=dph[i]<0?-1:dph[i];
+  const fa=Math.max(dph[i]-.7,0),fb=Math.max(was-.7,0),land=y=>D[i][1]-.8-y*y*26<PY;
+  if(land(fa)&&!land(fb))ripple(D[i][0],D[i][2],.03,t)}
+ for(let i=0;i<3;i++){offV[i]+=((offG[i]-off[i])*(dragging?90:55)-offV[i]*(dragging?16:5.5))*dt;off[i]+=offV[i]*dt}
+ const f=FIN[finGoal],k=Math.min(1,dt*4);for(let i=0;i<5;i++)fin[i]+=(f[i]-fin[i])*k}
+
+const spark=new Float32Array(18);
+function sparks(t){for(let i=0;i<6;i++){const p=i*4,r=dp[p+3];
+ const x=dp[p]+(cam[3]*.6-cam[0]*.45-cam[6]*.6)*r-ro[0],y=dp[p+1]+(cam[4]*.6-cam[7]*.6)*r-ro[1],z=dp[p+2]+(cam[5]*.6-cam[2]*.45-cam[8]*.6)*r-ro[2];
+ const zc=x*cam[6]+y*cam[7]+z*cam[8],zo=-(ro[0]*cam[6]+ro[1]*cam[7]+ro[2]*cam[8]);
+ spark[i*3]=(x*cam[0]+z*cam[2])/zc*FL;spark[i*3+1]=(x*cam[3]+y*cam[4]+z*cam[5])/zc*FL;
+ const tw=Math.pow(Math.max(0,Math.sin(t*1.5+i*2.4)),6);
+ spark[i*3+2]=zc<zo+.3&&sheet===0?(.25+.75*tw)*Math.min(1,r*9):0}}
+
+let last=0,T=0,acc=0,nf=0,good=0;const t0=performance.now();
+function frame(now){requestAnimationFrame(frame);
+ const wall=(now-t0)/1000;let dt=Math.min(.1,wall-last);last=wall;if(dt<=0)return;
+ // adaptive resolution with hysteresis
+ acc+=dt;nf++;if(nf>=24){const a=acc/nf;acc=0;nf=0;
+  if(a>.0215&&scale>.72){scale=Math.max(.72,scale*.88);good=0;resize()}
+  else if(a<.0175){if(++good>=4&&scale<1.5){scale=Math.min(1.5,scale*1.1);good=0;resize()}}else good=0}
+ if(!opened&&wall>3.0&&!down)burst(); // the opening plays the first burst by itself, on wall-clock time
+ smx+=(mx-smx)*Math.min(1,dt*3);smy+=(my-smy)*Math.min(1,dt*3);
+ let left=reduce?dt*.4:dt;
+ while(left>1e-5){const h=Math.min(left,1/60);left-=h;
+  slow=bT<0?1:1-(first?.86:.8)*sst(.5,.6,bT)*(1-sst(.84,.95,bT)); // slow motion at the peak of the burst
+  T+=h*slow;sim(h*slow,T)}
+ camera(T);sparks(T);
+ let BR=Math.max(2.1,Math.hypot(grab[0]+off[0],grab[1]+off[1],grab[2]+off[2])+.9);
+ for(let i=0;i<ND;i++)BR=Math.max(BR,Math.hypot(dp[i*4],dp[i*4+1],dp[i*4+2])+dp[i*4+3]*1.6+.4);
+ if(sheet>0)BR=Math.max(BR,2.3);
+ const asp=cssW/cssH;
+ gl.disable(gl.BLEND);gl.depthMask(true);gl.depthFunc(gl.ALWAYS);
+ gl.useProgram(pr);gl.bindVertexArray(vaoF);
+ gl.uniform2f(U.uRes,W,H);gl.uniform1f(U.uT,T);gl.uniform1f(U.uFl,FL);gl.uniform3fv(U.uRo,ro);gl.uniformMatrix3fv(U.uCam,false,cam);
+ gl.uniform1i(U.uForm,form);gl.uniform1f(U.uBR,Math.min(BR,2.7));gl.uniform1f(U.uBloom,Math.min(bloom,1));gl.uniform1f(U.uSc,FSC[form]*(1+Math.max(bloom-1,0)*.9));
+ gl.uniform1f(U.uSr,sr);gl.uniform1f(U.uOrb,orb);gl.uniform1f(U.uSheet,sheet);
+ gl.uniform3f(U.uTint,fin[0],fin[1],fin[2]);gl.uniform1f(U.uIrid,fin[3]);gl.uniform1f(U.uHolo,fin[4]);gl.uniform1f(U.uPulse,pulse);
+ gl.uniform4fv(U.uD,dp);gl.uniform3fv(U.uE,de);gl.uniform4fv(U.uDr,drip);gl.uniform3f(U.uTgt,grab[0]+off[0],grab[1]+off[1],grab[2]+off[2]);gl.uniform3fv(U.uOff,off);
+ gl.uniform4fv(U.uRip,rips);gl.uniform3fv(U.uS,spark);
+ gl.drawArrays(gl.TRIANGLES,0,3);
+ // sprites: mirrored in the pool first, then the real ones
+ gl.enable(gl.BLEND);gl.depthFunc(gl.LEQUAL);
+ gl.useProgram(sp);gl.bindVertexArray(vaoS);gl.bindBuffer(gl.ARRAY_BUFFER,ibuf);gl.bufferSubData(gl.ARRAY_BUFFER,0,inst);
+ gl.uniform1f(V.uT,T);gl.uniform1f(V.uFl,FL);gl.uniform3fv(V.uRo,ro);gl.uniformMatrix3fv(V.uCam,false,cam);gl.uniform1f(V.uAsp,asp);gl.uniform1f(V.uPxH,H/2);
+ gl.uniform1f(V.uOrb,orb);gl.uniform3f(V.uTint,fin[0],fin[1],fin[2]);gl.uniform1f(V.uIrid,fin[3]);gl.uniform1f(V.uHolo,fin[4]);gl.uniform1f(V.uPulse,pulse);
+ gl.depthMask(false);gl.uniform1f(V.uMir,1);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,NS);
+ gl.depthMask(true);gl.uniform1f(V.uMir,0);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,NS)}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
