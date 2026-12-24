@@ -1,0 +1,1196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Living Water — Three Wonders</title>
+<meta name="demo:title" content="Living Water">
+<meta name="demo:description" content="Simulated liquid gathers into crowns, helixes and leaping arcs above black marble, then crashes into a slow-motion splash.">
+<meta name="demo:tags" content="MLS-MPM Fluid, Volume Ray Tracing">
+<meta name="demo:engine" content="webgpu">
+<meta name="demo:author" content="spro1">
+<meta name="demo:author-url" content="https://github.com/spro1">
+<meta name="demo:added" content="2026-12-23">
+<style>
+html,body{margin:0;height:100%;background:#04050c;overflow:hidden}
+body{color:#fff;font-family:"Avenir Next",Avenir,"Segoe UI",system-ui,sans-serif;-webkit-user-select:none;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+.ui{position:fixed;text-shadow:0 1px 12px rgba(0,0,0,.8),0 0 3px rgba(0,0,0,.7)}
+#back{left:20px;top:17px;font-size:14px;letter-spacing:.03em;color:#fff;opacity:.88;text-decoration:none}
+#back:hover{opacity:1}
+#ttl{left:26px;bottom:44px;margin:0;font:400 clamp(34px,4.6vw,62px)/1 Didot,"Bodoni 72","Bodoni MT","Playfair Display",Georgia,serif;letter-spacing:-.01em;pointer-events:none}
+#hint{left:29px;bottom:22px;font-size:12.5px;letter-spacing:.02em;opacity:.8;pointer-events:none}
+#modes{position:fixed;right:22px;bottom:18px;display:flex;gap:4px}
+#modes button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:9px;min-height:40px;padding:0 13px;font:400 16px/1 Didot,"Bodoni 72","Bodoni MT",Georgia,serif;opacity:.72;text-shadow:0 1px 10px rgba(0,0,0,.9);border-bottom:1px solid transparent;transition:opacity .3s,border-color .3s}
+#modes button:hover{opacity:1}
+#modes button[aria-pressed=true]{opacity:1;border-color:rgba(255,255,255,.75)}
+#modes button:focus-visible,#back:focus-visible{outline:2px solid #fff;outline-offset:2px;border-radius:4px}
+#modes i{width:15px;height:15px;border-radius:50%;box-shadow:0 0 0 1px rgba(255,255,255,.35)}
+#msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;text-align:center;padding:30px;font-size:17px}
+@media (max-width:700px){#ttl{bottom:104px;left:22px}#hint{left:23px;bottom:80px}#modes{left:9px;right:9px;bottom:20px;justify-content:space-between}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a id="back" class="ui" href="../../">← Gallery</a>
+<h1 id="ttl" class="ui">Living Water</h1>
+<div id="hint" class="ui">Drag to push the liquid. Click to let it crash.</div>
+<div id="modes" role="group" aria-label="Liquid">
+<button aria-pressed="true"><i style="background:radial-gradient(circle at 35% 30%,#e9fbff,#3cc0e8 40%,#0a3f94)"></i>Water</button>
+<button aria-pressed="false"><i style="background:radial-gradient(circle at 35% 30%,#fff3c4,#f0a92c 45%,#7a3500)"></i>Molten gold</button>
+<button aria-pressed="false"><i style="background:linear-gradient(120deg,#0a0a12 50%,#f6e9f2 50%)"></i>Ink &amp; pearl</button>
+</div>
+<div id="msg" role="alert"></div>
+<script>
+'use strict';
+const NOGPU = 'This demo needs WebGPU (recent Chrome, Edge or Safari)';
+const msg = s => { const e = document.getElementById('msg'); e.textContent = s; e.style.display = 'flex'; };
+
+/* ------------------------------------------------------------------ sizes */
+const N = 98304;                        // particles
+const S = [160, 96, 128];               // simulation grid (1 cell = 1 world unit)
+const V = S.map(v => v * 1.5);          // surface volume
+const SB = S.map(v => v / 4);           // sparse blocks of the simulation grid
+const VB = V.map(v => v / 8);           // sparse blocks of the surface volume
+const D = V.map(v => v / 4);            // empty-space distance grid
+const FL = 2;                           // height of the stone
+const CA = 512, CAW = 256;              // caustic map: texels, world width
+const RP = 256;                         // ripple film: texels (same world width)
+
+const COMMON = `
+struct U {
+  cam: vec4f, cr: vec4f, cu: vec4f, cf: vec4f,
+  res: vec4f,
+  tm: vec4f,
+  form: vec4f,
+  burst: vec4f,
+  po: vec4f, pd: vec4f, pv: vec4f,
+  mat: vec4f,
+  light: vec4f,
+  absorb: vec4f,
+  dTop: vec4f, dLow: vec4f, bg: vec4f, hor: vec4f, sL: vec4f, sR: vec4f, key: vec4f, jit: vec4f, pc: vec4f, pr: vec4f, pu: vec4f, pf: vec4f, fill: vec4f, glow: vec4f
+};
+const S = vec3f(${S.join('.,')}.);
+const SI = vec3i(${S});
+const V = vec3f(${V.join('.,')}.);
+const VI = vec3i(${V});
+const SBI = vec3i(${SB});
+const VBI = vec3i(${VB});
+const DI = vec3i(${D});
+const FL = ${FL}.0;
+const C0 = vec3f(${S[0] / 2}., ${FL}., ${S[2] / 2}.);
+const CAW = ${CAW}.0;
+const TAU = 6.2831853;
+fn h11(n: u32) -> f32 { var x = n * 747796405u + 2891336453u; x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u; return f32((x >> 22u) ^ x) / 4294967295.0; }
+// density lives in two 8-bit channels (coarse + fine), which filter linearly as one value
+fn dcd(c: vec4f) -> f32 { return c.x + c.y * (1.0 / 255.0); }
+fn ecd(d: f32, q: f32) -> vec4f { let k = min(d, 0.9999) * 255.0; return vec4f(floor(k) / 255.0, fract(k), q, 0.0); }
+fn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
+`;
+const PSTRUCT = `struct P { p: vec4f, v: vec4f, a: vec4f, b: vec4f, c: vec4f };`;
+const WEIGHTS = `
+fn wts(f: vec3f) -> array<vec3f, 3> {
+  return array<vec3f, 3>(0.5 * (1.5 - f) * (1.5 - f), 0.75 - (f - 1.0) * (f - 1.0), 0.5 * (f - 0.5) * (f - 0.5));
+}`;
+
+/* -------------------------------------------------------------- simulation */
+const RHO0 = '3.0';
+const W_P2G = COMMON + PSTRUCT + WEIGHTS + `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> ps: array<P>;
+@group(0) @binding(2) var<storage, read_write> g: array<atomic<i32>>;
+@group(0) @binding(3) var<storage, read_write> fl: array<atomic<u32>>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let p = ps[id.x];
+  let b = vec3i(floor(p.p.xyz - 0.5));
+  let f = p.p.xyz - vec3f(b);
+  let w = wts(f);
+  let dt = u.tm.y;
+  let rho = max(p.p.w, 0.6);
+  let r = min(rho / ${RHO0}, 1.7);
+  let pr = max(u.tm.z * (r * r * r * r * r - 1.0), 0.0);
+  let k = 4.0 * dt / rho;
+  let mu = u.tm.w;
+  let C = mat3x3f(p.a.xyz, p.b.xyz, p.c.xyz);
+  let Q = C * (1.0 - k * mu) - transpose(C) * (k * mu) + mat3x3f(k * pr, 0., 0., 0., k * pr, 0., 0., 0., k * pr);
+  for (var z = 0; z < 3; z++) { for (var y = 0; y < 3; y++) { for (var x = 0; x < 3; x++) {
+    let o = vec3i(x, y, z);
+    let ww = w[x].x * w[y].y * w[z].z;
+    let m = (p.v.xyz + Q * (vec3f(o) - f)) * ww;
+    let c = b + o;
+    let i = 4 * (c.x + SI.x * (c.y + SI.y * c.z));
+    atomicAdd(&g[i], i32(m.x * 8192.0));
+    atomicAdd(&g[i + 1], i32(m.y * 8192.0));
+    atomicAdd(&g[i + 2], i32(m.z * 8192.0));
+    atomicAdd(&g[i + 3], i32(ww * 8192.0));
+  } } }
+  let b0 = b >> vec3u(2u); let b1 = (b + 2) >> vec3u(2u);
+  for (var j = 0; j < 8; j++) {
+    let q = select(b0, b1, vec3<bool>((j & 1) > 0, (j & 2) > 0, (j & 4) > 0));
+    let i = q.x + SBI.x * (q.y + SBI.y * q.z);
+    if (atomicLoad(&fl[i]) == 0u) { atomicStore(&fl[i], 1u); }
+  }
+}`;
+// Lists the blocks that hold liquid, so grid work scales with the water and not with the room.
+const W_LIST = keep => `
+@group(0) @binding(0) var<storage, read_write> fl: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> li: array<u32>;
+@group(0) @binding(2) var<storage, read_write> ar: array<atomic<u32>>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= arrayLength(&fl)) { return; }
+  let f = atomicLoad(&fl[id.x]);
+  if (f > 0u) { li[atomicAdd(&ar[0], 1u)] = id.x; atomicStore(&fl[id.x], ${keep ? 'select(0u, 1u, f > 1u)' : '0u'}); }
+}`;
+const W_RESET = `
+@group(0) @binding(0) var<storage, read_write> ar: array<u32>;
+@compute @workgroup_size(1) fn main() { ar[0] = 0u; ar[1] = VAL; ar[2] = 1u; ar[3] = 0u; }`;
+const W_GRID = COMMON + `
+@group(0) @binding(0) var<storage, read> li: array<u32>;
+@group(0) @binding(1) var<storage, read_write> g: array<atomic<i32>>;
+@group(0) @binding(2) var<storage, read_write> gv: array<vec4f>;
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u) {
+  let b = i32(li[wg.x]);
+  let c = vec3i(b % SBI.x, (b / SBI.x) % SBI.y, b / (SBI.x * SBI.y)) * 4 + vec3i(l);
+  let i = c.x + SI.x * (c.y + SI.y * c.z);
+  let m = f32(atomicExchange(&g[4 * i + 3], 0)) / 8192.0;
+  var v = vec3f(f32(atomicExchange(&g[4 * i], 0)), f32(atomicExchange(&g[4 * i + 1], 0)), f32(atomicExchange(&g[4 * i + 2], 0))) / 8192.0;
+  if (m > 0.0) { v /= m; }
+  if (c.y <= 2) { v.y = max(v.y, 0.0); v.x *= 0.985; v.z *= 0.985; }
+  if (c.y > SI.y - 4) { v.y = min(v.y, 0.0); }
+  if (c.x < 3) { v.x = max(v.x, 0.0); } if (c.x > SI.x - 4) { v.x = min(v.x, 0.0); }
+  if (c.z < 3) { v.z = max(v.z, 0.0); } if (c.z > SI.z - 4) { v.z = min(v.z, 0.0); }
+  gv[i] = vec4f(v, m);
+}`;
+
+/* The invisible gravity: every form is a velocity field the liquid is drawn into. */
+const FORMS = `
+struct F { v: vec3f, k: f32, g: f32 };
+fn cap(v: f32, m: f32) -> f32 { return clamp(v, -m, m); }
+fn spike(a: f32, t: f32) -> vec2f {
+  let n = 13.0;
+  let w = a + 0.10 * sin(a * 3.0 + 1.0) + 0.05 * sin(a * 5.0 + t * 0.2);
+  let q = 0.5 + 0.5 * cos(w * n);
+  let id = floor(w * n / TAU + 0.5);
+  let h = fract(sin((id + select(0.0, n, id < 0.0)) * 12.9898) * 43758.5453);
+  return vec2f(q * q * q * q * (0.45 + 0.75 * h), -sin(w * n));
+}
+fn orb(q: vec3f, c: vec3f, r: f32, spin: vec3f) -> F {
+  let d = q - c; let l = length(d); let n = d / max(l, 0.01);
+  let far = smoothstep(r, r + 6.0, l);
+  let v = -n * (min(l * 1.1, 34.0) * smoothstep(r * 0.7, r + 3.0, l)) + cross(spin, d) * (1.0 - far);
+  return F(v, 5.0, 0.0);
+}
+fn crown(q: vec3f, t: f32, H: f32) -> F {
+  let r = length(q.xz) + 0.001; let e = q.xz / r; let a = atan2(q.z, q.x);
+  let s = spike(a, t);
+  let y = max(q.y, 0.0);
+  let hy = y / H;
+  let R = 20.0 + 21.0 * pow(hy, 2.2) + 3.0 * hy + 9.0 * exp(-y * 0.45);
+  let top = H * (0.74 + 0.52 * s.x);
+  let dr = r - R;
+  let wall = exp(-dr * dr / 30.0);
+  let vr = cap(-dr * 5.0, 30.0);
+  let climb = -4.0 + 18.0 * smoothstep(0.2, 1.9, abs(dr));   // thick walls climb, thin walls rest
+  let up = mix(-14.0, clamp((top - y) * 1.8, -26.0, climb), wall);
+  let toSpike = s.y * 9.0 * smoothstep(0.55, 1.0, hy) * wall;
+  let sh = toSpike + sign(dr) * 9.0 * smoothstep(1.2, 3.0, abs(dr)) * wall;   // thick places shear round and even out
+  let v = vec3f(e.x * vr - e.y * sh, up, e.y * vr + e.x * sh);
+  return F(v, 5.5, 0.0);
+}
+fn helix(q: vec3f, t: f32) -> F {
+  let H = 52.0; let y = clamp(q.y, 0.0, H); let hy = y / H;
+  let R = 9.0 + 9.0 * sin(hy * 3.14159) + 16.0 * exp(-y * 0.16) - 5.0 * hy;
+  let a0 = y * 0.125 + t * 0.5;
+  let a = a0 + select(0.0, 3.14159265, cos(a0) * q.x + sin(a0) * q.z < 0.0);   // each drop joins the nearer strand
+  let c = vec2f(cos(a), sin(a)) * R;
+  let d = q.xz - c; let l = length(d) + 0.001;
+  let thin = 8.0 - 3.4 * hy;                      // thick at the foot, slender at the top
+  let vy = clamp((H - q.y) * 2.0, -24.0, 22.0 * smoothstep(thin - 1.6, thin + 1.0, l) - 6.0);
+  let tv = vec2f(-sin(a), cos(a)) * R * (0.5 + vy * 0.125);
+  let pull = d / l * cap(l * 3.0, 24.0) * smoothstep(0.6, 4.0, l);
+  return F(vec3f(tv.x - pull.x, vy, tv.y - pull.y), 6.0, 0.0);
+}
+// the crash: a low sheet races out over the stone, its rim throws drops, then the giant crown climbs out of it
+fn splash(q: vec3f, h: f32, b: f32) -> F {
+  let a = 1.0 - exp(-b * 4.0); let late = smoothstep(0.55, 1.75, b);
+  let r = length(q.xz) + 0.001; let e = q.xz / r;
+  if (h < 0.11) {
+    let up = max(b - 0.6, 0.0); let top = 70.0 * (1.0 - exp(-up * 2.0));
+    if (b < 0.6) { return F(vec3f(-e.x * cap(r * 5.0, 45.0), cap((4.0 - q.y) * 4.0, 45.0), -e.y * cap(r * 5.0, 45.0)), 7.0, 0.0); }
+    if (h > 0.045) { var f = orb(q, vec3f(0.0, top, 0.0), 6.5, vec3f(0.0, 0.5, 0.0)); f.v.y += 140.0 * exp(-up * 2.0) * smoothstep(0.0, 0.2, up); return f; }
+    let ty = top * h / 0.045;                 // the column that carries it
+    return F(vec3f(-e.x * cap(max(r - 1.5, 0.0) * 5.0, 34.0), cap((ty - q.y) * 3.0, 60.0), -e.y * cap(max(r - 1.5, 0.0) * 5.0, 34.0)), 6.0, 0.0);
+  }
+  if (h < 0.18 && b > 0.1) {                 // drops flung off the rim, each on its own arc
+    let k = floor(atan2(q.z, q.x) * 21.0 / TAU + 0.5); let m = fract(k * 0.618 + 7.0); let g = fract(k * 0.7549 + 9.0);
+    let an = k * TAU / 21.0; let vr = 7.0 + 8.0 * m; let vy = 34.0 + 20.0 * g; let w = b - 0.1;
+    let c = vec3f(cos(an) * (36.0 + vr * w), 6.0 + vy * w - 9.5 * w * w, sin(an) * (36.0 + vr * w) * 0.85);
+    let d = q - c; let l = length(d) + 0.001;
+    return F(vec3f(cos(an) * vr, vy - 19.0 * w, sin(an) * vr * 0.85) - d / l * cap(l * 6.0, 45.0) * smoothstep(0.6, 2.4, l), 12.0, 0.0);
+  }
+  if (h > 0.80) {                            // the foot: spread evenly round the ring, so the wall always stands on the stone
+    let an = fract(h * 997.0) * TAU; let Rf = 13.0 + 28.0 * a - 9.0 * late;
+    let d = vec3f(cos(an) * Rf, 8.0 * fract(h * 313.0), sin(an) * Rf) - q; let l = length(d) + 0.001;
+    return F(d / l * cap(l * 4.0, 60.0), 7.0, 0.0);
+  }
+  let s = spike(atan2(q.z, q.x), 3.0);
+  let H = 13.0 * a + 45.0 * late; let y = max(q.y, 0.0); let hy = min(y / max(H, 6.0), 1.25);
+  let R = 12.0 + 27.0 * a - 9.0 * late + (13.0 * a + 9.0 * late) * hy * hy + 8.0 * exp(-y * 0.4);
+  let top = H * (0.60 + 0.85 * s.x);
+  let dr = r - R; let wall = exp(-dr * dr / 40.0);
+  let v = mix(-8.0, clamp((top - y) * 3.2, -30.0, 4.0 + 52.0 * smoothstep(0.8, 3.0, abs(dr))), wall);
+  let g = s.y * 24.0 * smoothstep(0.35, 0.8, hy) * wall; let vr = cap(-dr * 5.0, mix(64.0, 34.0, late));
+  return F(vec3f(e.x * vr - e.y * g, v, e.y * vr + e.x * g), 5.0, 0.0);
+}
+fn arcs(q: vec3f, t: f32) -> F {
+  let n = 6.0;
+  let r = length(q.xz) + 0.001; let e = q.xz / r;
+  let a = atan2(q.z, q.x) - t * 0.10;
+  let id = floor(a * n / TAU + 0.5);
+  let da = a - id * TAU / n;
+  let hh = 50.0 + 9.0 * sin(id * 2.4 + 1.0 + t * 0.5);
+  let s = clamp((r - 9.0) / 40.0, 0.0, 1.0);
+  let yc = hh * 4.0 * s * (1.0 - s);
+  let sl = hh * 4.0 * (1.0 - 2.0 * s) / 40.0;
+  let il = 1.0 / sqrt(1.0 + sl * sl);
+  let up = q.y > 5.0 || s < 0.10;
+  if (!up) { return F(vec3f(-e.x * 32.0, -4.0, -e.y * 32.0), 4.0, 0.0); }
+  if (q.y > yc + 9.0 && q.y > 9.0) { return F(vec3f(e.x * 4.0, -24.0, e.y * 4.0), 3.0, 0.0); }
+  let dn = (q.y - yc) * il;
+  let tg = vec2f(1.0, sl) * il * 27.0;
+  let nn = vec2f(-sl, 1.0) * il * cap(-dn * 3.5, 26.0) * smoothstep(1.0, 4.0, abs(dn));
+  let vt = cap(-da * r * 4.0, 26.0) * smoothstep(1.0, 4.0, abs(da * r));
+  let vr = tg.x + nn.x; let vy = tg.y + nn.y;
+  return F(vec3f(e.x * vr - e.y * vt, vy, e.y * vr + e.x * vt), 5.0, 0.0);
+}
+// one great sphere and nine small worlds
+fn moons(q: vec3f, k: f32, t: f32) -> F {
+  let a = k * 2.399 + t * 0.22; let r = 33.0 + 8.0 * (k % 3.0);
+  let y = 17.0 + 5.4 * ((k * 7.0) % 9.0) + 2.0 * sin(t * 0.7 + k * 1.9);
+  let c = vec3f(cos(a) * r, y, sin(a) * r);
+  var f = orb(q, c, 5.0, vec3f(0.1, 0.5, 0.0)); f.v += vec3f(-sin(a), 0.0, cos(a)) * r * 0.22; return f;
+}
+// a low ring of standing water on the stone
+fn pool(q: vec3f, t: f32) -> F {
+  let r = length(q.xz) + 0.001; let e = q.xz / r; let a = atan2(q.z, q.x);
+  let dr = r - 34.0 - 3.0 * sin(a * 3.0 + t * 0.4) - 2.0 * sin(a * 5.0 - t * 0.6);
+  let vr = -cap(dr * 2.0, 26.0) * smoothstep(2.0, 9.0, abs(dr));
+  return F(vec3f(e.x * vr - e.y * 7.0, -cap(q.y * 2.0, 30.0), e.y * vr + e.x * 7.0), 4.0, 0.0);
+}
+fn beads(q: vec3f, k0: f32, t: f32) -> F {
+  var k = k0; if (abs(sin(k * TAU / 13.0)) > 0.93) { k += 1.0; }   // keep the view through the orb clear
+  let b = k * TAU / 13.0; let a = b - 0.10 * sin(b * 3.0 + 1.0) - 0.05 * sin(b * 5.0 + t * 0.2);
+  let s = spike(a, t); let r = 48.0 + 2.0 * s.x;
+  return orb(q, vec3f(cos(a) * r, 38.0 * (0.78 + 0.55 * s.x) + 5.0 + sin(t * 1.1 + k * 2.4), sin(a) * r), 1.8, vec3f(0.0, 0.4, 0.0));
+}
+fn halo(q: vec3f, t: f32) -> F {
+  // two wings that rise from the pool in front and sweep round the crown to the back
+  let sd = select(1.0, -1.0, q.x < 0.0);
+  let r = length(q.xz) + 0.001; let e = vec3f(q.x / r, 0.0, q.z / r); let tg = vec3f(-e.z, 0.0, e.x) * -sd;
+  let turn = 2.75;
+  let a = atan2(q.x * sd, q.z) - 0.16 * sin(t * 0.33) * sd;             // 0 in front, pi behind
+  let s = (a - 0.22) / turn; let c = clamp(s, 0.0, 1.0);
+  let R = 50.0 + 13.0 * sin(c * 2.6) + 1.4 * sin(c * 17.0 - t * 1.1);
+  let Y = 2.5 + 47.0 * pow(c, 1.35) + 1.2 * sin(c * 15.0 + t * 1.3);
+  let wd = 5.5 * sin(c * 3.14159);                                       // a blade in the middle, a thread at the ends
+  let dy = q.y - Y; let dyc = sign(dy) * max(abs(dy) - wd, 0.0);
+  let dl = vec2f(r - R - dy * 0.35, dyc); let l = length(dl) + 0.001;
+  let k = cap(l * 3.0, 34.0) * smoothstep(0.2, 2.2, l) / l;
+  let vt = select(-3.0 * (c - 0.42) + 4.0 * sin(c * 12.0 - t * 2.0), -sign(s) * 24.0, s < 0.0 || s > 1.0);
+  return F(-e * dl.x * k - vec3f(0.0, dl.y * k, 0.0) + tg * vt, 6.0, 0.0);
+}
+fn form(k: i32, q: vec3f, h: f32, t: f32) -> F {
+  if (k == 0) { 
+    if (h > 0.80) { return halo(q, t); }
+    if (h < 0.20) { let o = q - vec3f(0.0, 56.0, 0.0); return orb(q, vec3f(0.0, 56.0 + 1.5 * sin(t * 0.8), 0.0), 11.0 + 0.9 * sin(atan2(o.z, o.x) * 3.0 + t * 1.6) * sin(o.y * 0.22 - t * 1.2), vec3f(0.15, 0.5, 0.1)); }
+    if (h < 0.23) { return beads(q, floor((h - 0.20) / 0.03 * 13.0), t); }
+    if (h < 0.262) {   // the jet under the orb
+      let l = length(q.xz) + 0.001; let rr = 1.1 + 2.6 * exp(-q.y * 0.12);
+      return F(vec3f(-q.x / l * cap(max(l - rr, 0.0) * 4.0, 30.0), clamp((38.0 + 2.0 * sin(t * 0.9) - q.y) * 2.0, -20.0, -7.0 + 26.0 * smoothstep(rr - 0.8, rr + 1.2, l)), -q.z / l * cap(max(l - rr, 0.0) * 4.0, 30.0)), 5.0, 0.0);
+    }
+    return crown(q, t, 38.0);
+  }
+  if (k == 1) { if (h < 0.14) { return orb(q, vec3f(0.0, 69.0 + sin(t), 0.0), 9.0, vec3f(0.1, 0.6, 0.1)); } if (h > 0.68) { return pool(q, t); } return helix(q, t); }
+  if (k == 2) { return arcs(q, t); }
+  if (h > 0.80) { return pool(q, t); }
+  if (h > 0.52) { return moons(q, floor((h - 0.52) / 0.28 * 9.0), t); }
+  let o = q - vec3f(0.0, 41.0, 0.0);
+  return orb(q, vec3f(0.0, 41.0 + 1.5 * sin(t * 0.7), 0.0), 15.5 + 1.0 * sin(atan2(o.z, o.x) * 3.0 + t * 1.5) * sin(o.y * 0.16 - t * 1.1), vec3f(0.1, 0.45, 0.2));
+}`;
+const W_G2P = COMMON + PSTRUCT + WEIGHTS + FORMS + `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read_write> ps: array<P>;
+@group(0) @binding(2) var<storage, read> gv: array<vec4f>;
+@group(0) @binding(3) var vt: texture_3d<f32>;
+@group(0) @binding(4) var sm: sampler;
+fn fv(p: vec3f) -> f32 { return dcd(textureSampleLevel(vt, sm, p / S, 0.0)); }
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  var p = ps[id.x];
+  let b = vec3i(floor(p.p.xyz - 0.5));
+  let f = p.p.xyz - vec3f(b);
+  let w = wts(f);
+  let dt = u.tm.y;
+  var v = vec3f(0.0); var rho = 0.0;
+  var ca = vec3f(0.0); var cb = vec3f(0.0); var cc = vec3f(0.0);
+  for (var z = 0; z < 3; z++) { for (var y = 0; y < 3; y++) { for (var x = 0; x < 3; x++) {
+    let o = vec3i(x, y, z);
+    let ww = w[x].x * w[y].y * w[z].z;
+    let c = b + o;
+    let n = gv[c.x + SI.x * (c.y + SI.y * c.z)];
+    let d = vec3f(o) - f; let wv = n.xyz * ww;
+    v += wv; rho += n.w * ww;
+    ca += wv * d.x; cb += wv * d.y; cc += wv * d.z;
+  } } }
+  ca *= 4.0; cb *= 4.0; cc *= 4.0;
+  let div = ca.x + cb.y + cc.z;
+  let q = p.p.xyz - C0;
+  let h = h11(id.x);
+  let old = p.v.xyz;
+
+  // cohesion: the surface pulls itself together
+  let e = 1.0; let x0 = p.p.xyz - v * u.form.z;      // where it was when the surface was built
+  let gr = vec3f(fv(x0 + vec3f(e, 0., 0.)) - fv(x0 - vec3f(e, 0., 0.)), fv(x0 + vec3f(0., e, 0.)) - fv(x0 - vec3f(0., e, 0.)), fv(x0 + vec3f(0., 0., e)) - fv(x0 - vec3f(0., 0., e)));
+  v += gr * (COHESION * dt);
+
+  // drawn into the current form
+  let A = form(i32(u.form.x), q, h, u.tm.x);
+  let bt = u.burst.x;
+  let hold = u.burst.y;
+  v += (A.v - v) * (1.0 - exp(-A.k * hold * dt));
+  v.y -= u.burst.z * dt;
+
+  // the crash and the crown it throws up
+  if (bt >= 0.0) {
+    let r = length(q.xz) + 0.001; let er = vec3f(q.x / r, 0.0, q.z / r); let a = atan2(q.z, q.x);
+    if (bt > 0.3 && bt < 3.4) {
+      let B = splash(q, h, max(bt - 0.4, 0.0));
+      let gate = select(smoothstep(0.65, 1.0, bt), smoothstep(0.3, 0.45, bt), q.y < 11.0);
+      v += (B.v - v) * (1.0 - exp(-B.k * gate * u.burst.w * dt));
+    }
+    if (r > 52.0) { v -= er * (r - 52.0) * 6.0 * dt; }
+  }
+
+  // the visitor's hand
+  let pw = p.p.xyz - u.po.xyz;
+  let al = dot(pw, u.pd.xyz);
+  let off = pw - u.pd.xyz * al;
+  let near = exp(-dot(off, off) / (u.pd.w * u.pd.w));
+  v += (u.pv.xyz * 1.15 - v) * near * (1.0 - exp(-u.pv.w * dt));
+  v += off * near * u.po.w * dt;
+
+  // room
+  let m0 = vec3f(4.5); let m1 = S - 5.5;
+  v += (max(m0 + 3.0 - p.p.xyz, vec3f(0.0)) * vec3f(1.0, 0.0, 1.0) - max(p.p.xyz - m1 + 3.0, vec3f(0.0))) * 30.0 * dt;
+  let sp = length(v); if (sp > 95.0) { v *= 95.0 / sp; }
+
+  p.p = vec4f(clamp(p.p.xyz + v * dt, vec3f(3.5, FL + 0.05 + h * 0.2, 3.5), m1 + 1.0), clamp(rho * (1.0 - dt * div), 0.4, 10.0));
+  // aeration: made by violent shear and hard landings, rises and fades
+  let shear = length(old - v) ;
+  let air = sat(p.v.w + shear * 0.016 * smoothstep(1.8, 6.0, shear)) * exp(-dt * 1.7);
+  p.v = vec4f(v, air);
+  // ink and pearl: poured as marbling, then each keeps to its own kind
+  var ph = p.a.w;
+  let two = max(u.mat.x, u.mat.y) > 1.5;
+  if (u.form.y > 0.5) {
+    let k = q * 0.105; ph = select(0.0, 1.0, sin(k.x + 2.1 * sin(k.y * 0.9 + 1.0) + 1.3 * sin(k.z * 1.1)) + sin(k.y * 1.3 + 1.7 * sin(k.z * 0.8 + k.x * 0.5)) > 0.0);
+  } else if (two && u.burst.x > 0.4 && u.burst.x < 5.8) {      // a crash combs the two into streaks that climb the crown
+    let a = atan2(q.z, q.x); let st = sin(a * 5.0 + q.y * 0.09 + 1.6 * sin(q.y * 0.13 + a * 2.0));
+    ph += (smoothstep(-0.10, 0.10, st) - ph) * (1.0 - exp(-4.0 * dt));
+  } else if (two) {
+    let m = textureSampleLevel(vt, sm, p.p.xyz / S, 0.0).z;
+    ph += (smoothstep(0.38, 0.62, m) - ph) * (1.0 - exp(-2.0 * (1.0 - u.form.w) * dt));
+  }
+  p.a = vec4f(ca, ph); p.b = vec4f(cb, 0.0); p.c = vec4f(cc, 0.0);
+  ps[id.x] = p;
+}`.replace('COHESION', '55.0');
+
+/* ------------------------------------------------- particles -> smooth surface */
+const W_SPLAT = COMMON + PSTRUCT + WEIGHTS + `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> ps: array<P>;
+@group(0) @binding(2) var<storage, read_write> a: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> fl: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> im: array<atomic<i32>>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let p = ps[id.x];
+  let x = p.p.xyz * 1.5 - 0.5;
+  let b = vec3i(floor(x - 0.5));
+  let f = x - vec3f(b);
+  let w = wts(f);
+  let ink = u.mat.x > 1.5 || u.mat.y > 1.5;
+  let ph = select(p.v.w, p.a.w, ink);
+  for (var z = 0; z < 3; z++) { for (var y = 0; y < 3; y++) { for (var x = 0; x < 3; x++) {
+    let c = b + vec3i(x, y, z);
+    let ww = w[x].x * w[y].y * w[z].z * 2048.0;
+    atomicAdd(&a[c.x + VI.x * (c.y + VI.y * c.z)], u32(ww) | (u32(ww * ph) << 16u));
+  } } }
+  let g = select(0, 1, u.form.w > 0.01);
+  let b0 = max((b - 2 - g) >> vec3u(3u), vec3i(0)); let b1 = min((b + 4 + g) >> vec3u(3u), VBI - 1);
+  for (var j = 0; j < 8; j++) {
+    let s = vec3<bool>((j & 1) > 0, (j & 2) > 0, (j & 4) > 0);
+    let q = select(b0, b1, s); let i = q.x + VBI.x * (q.y + VBI.y * q.z);
+    if (atomicLoad(&fl[i]) != 2u) { atomicStore(&fl[i], 2u); }
+  }
+  if (p.p.y < FL + 1.6) {
+    let c = vec2i(((p.p.xz - C0.xz) / CAW + 0.5) * ${RP}.0);
+    if (all(c > vec2i(0)) && all(c < vec2i(${RP - 1}))) { atomicAdd(&im[c.x + ${RP} * c.y], i32(clamp(p.v.y, -40.0, 20.0) * 64.0)); }
+  }
+}`;
+const W_SPRAY = COMMON + PSTRUCT + `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> ps: array<P>;
+@group(0) @binding(2) var<storage, read_write> dr: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> da: array<atomic<u32>>;
+@group(0) @binding(4) var vt: texture_3d<f32>;
+@group(0) @binding(5) var sm: sampler;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (h11(id.x * 13u + 5u) < 0.90 * u.form.w) { return; }      // in the crash: fewer, larger, cleaner drops
+  let p = ps[id.x];
+  let d = dcd(textureSampleLevel(vt, sm, p.p.xyz / S, 0.0));
+  let kk = vec2f(1.7, 0.0); var nb = 0.0;
+  for (var j = 0; j < 6; j++) {
+    let o = select(kk.yyx, select(kk.yxy, kk.xyy, j < 2), j < 4) * select(-1.0, 1.0, (j & 1) > 0);
+    nb = max(nb, dcd(textureSampleLevel(vt, sm, (p.p.xyz + o) / S, 0.0)));
+  }
+  let lone = smoothstep(0.62, 0.34, nb);
+  if (d < 0.36 && lone > 0.02) {
+    let i = atomicAdd(&da[1], 1u);
+    if (i < 32768u) {
+      let r = h11(id.x * 7u + 3u);
+      dr[2u * i] = vec4f(p.p.xyz, mix(0.10 + 0.32 * r * r * r, 0.22 + 0.42 * r * r, u.form.w) * smoothstep(0.36, 0.16, d) * lone);
+      dr[2u * i + 1u] = vec4f(p.v.xyz, r);
+    }
+  }
+}`;
+const W_RESOLVE = COMMON + `
+@group(0) @binding(0) var<storage, read> li: array<u32>;
+@group(0) @binding(1) var<storage, read_write> a: array<atomic<u32>>;
+@group(0) @binding(2) var o: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(3) var<uniform> u: U;
+@compute @workgroup_size(8, 8, 4) fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u) {
+  let b = i32(li[wg.x]);
+  let c = vec3i(b % VBI.x, (b / VBI.x) % VBI.y, b / (VBI.x * VBI.y)) * 8 + vec3i(l) + vec3i(0, 0, 4 * i32(wg.y));
+  let n = atomicExchange(&a[c.x + VI.x * (c.y + VI.y * c.z)], 0u);
+  let d = f32(n & 0xffffu) / 2048.0; let q = f32(n >> 16u) / 2048.0;
+  let s = 1.0 - exp(-d * mix(3.2, 4.8, u.form.w));
+  textureStore(o, c, ecd(s, q / max(d, 1e-3) * s));
+}`;
+const W_BLUR = COMMON + `
+@group(0) @binding(0) var<storage, read> li: array<u32>;
+@group(0) @binding(1) var t: texture_3d<f32>;
+@group(0) @binding(2) var sm: sampler;
+@group(0) @binding(3) var o: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(4) var<storage, read_write> oc: array<atomic<u32>>;
+REACH
+@compute @workgroup_size(8, 8, 4) fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u) {
+  let b = i32(li[wg.x]);
+  let c = vec3i(b % VBI.x, (b / VBI.x) % VBI.y, b / (VBI.x * VBI.y)) * 8 + vec3i(l) + vec3i(0, 0, 4 * i32(wg.y));
+  let x = vec3f(c) + 0.5;
+  var s = vec4f(0.0);
+  for (var j = 0; j < 8; j++) {
+    let o = select(vec3f(-reach()), vec3f(reach()), vec3<bool>((j & 1) > 0, (j & 2) > 0, (j & 4) > 0));
+    let k = textureSampleLevel(t, sm, (x + o) / V, 0.0); s += vec4f(k.xy, k.z * WEIGHT, 0.0);
+  }
+  s *= 0.125;
+  let d = dcd(s);
+  textureStore(o, c, ecd(d, s.z / max(d, 1e-3)));
+  if (d > 0.10) { let k = c >> vec3u(2u); let n = k.x + DI.x * (k.y + DI.y * k.z); if (atomicLoad(&oc[n]) == 0u) { atomicStore(&oc[n], 1u); } }
+}`;
+// Separable distance to the nearest cell with liquid, for leaping over empty air.
+const W_DIST = COMMON + `
+@group(0) @binding(0) var<storage, read_write> oc: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> t: array<f32>;
+@group(0) @binding(2) var o: texture_storage_3d<rgba16float, write>;
+fn ix(c: vec3i) -> i32 { return c.x + DI.x * (c.y + DI.y * c.z); }
+const N = ${D[0] * D[1] * D[2]};
+@compute @workgroup_size(4, 4, 4) fn px(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(id); var m = 200.0;
+  for (var k = -10; k <= 10; k++) { let x = c.x + k; if (x >= 0 && x < DI.x && atomicLoad(&oc[ix(vec3i(x, c.yz))]) > 0u) { m = min(m, f32(k * k)); } }
+  t[ix(c)] = m;
+}
+@compute @workgroup_size(4, 4, 4) fn py(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(id); var m = 200.0;
+  for (var k = -10; k <= 10; k++) { let y = c.y + k; if (y >= 0 && y < DI.y) { m = min(m, f32(k * k) + t[ix(vec3i(c.x, y, c.z))]); } }
+  t[N + ix(c)] = m;
+  atomicStore(&oc[ix(c)], 0u);
+}
+@compute @workgroup_size(4, 4, 4) fn pz(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(id); var m = 200.0;
+  for (var k = -10; k <= 10; k++) { let z = c.z + k; if (z >= 0 && z < DI.z) { m = min(m, f32(k * k) + t[N + ix(vec3i(c.xy, z))]); } }
+  textureStore(o, c, vec4f(min(sqrt(m), 10.0), 0.0, 0.0, 0.0));
+}`;
+
+/* ------------------------------------------------------------ stone, ripples */
+const W_STONE = COMMON + `
+@group(0) @binding(0) var o: texture_storage_2d<rgba8unorm, write>;
+fn hh(p: vec2f) -> f32 { let q = vec2u(vec2i(p) & vec2i(1023)); return h11(q.x + q.y * 1031u); }
+fn ns(p: vec2f) -> f32 { let i = floor(p); var f = p - i; f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  return mix(mix(hh(i), hh(i + vec2f(1., 0.)), f.x), mix(hh(i + vec2f(0., 1.)), hh(i + 1.0), f.x), f.y); }
+fn fb(p0: vec2f, n: i32) -> f32 { var p = p0; var a = 0.5; var s = 0.0; for (var i = 0; i < n; i++) { s += a * ns(p); p = mat2x2f(0.8, 0.6, -0.6, 0.8) * p * 2.03 + 17.3; a *= 0.5; } return s; }
+fn vein(p: vec2f, sc: f32, wd: f32) -> f32 {
+  let q = p * sc + 1.7 * vec2f(fb(p * sc * 0.7 + 3.0, 5), fb(p * sc * 0.7 + 31.0, 5));
+  let n = abs(fb(q * vec2f(1.0, 0.55), 6) - 0.48);
+  return pow(sat(1.0 - n / wd), 3.0);
+}
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let p = (vec2f(id.xy) + 0.5) / 2048.0 * 10.0 + 60.0;
+  let r = mat2x2f(0.86, 0.5, -0.5, 0.86) * p;
+  let patchy = smoothstep(0.42, 0.68, fb(r * 0.6 + 9.0, 4));
+  let big = vein(r, 0.55, 0.035) * (0.25 + 0.75 * patchy);
+  let fine = vein(r + 40.0, 1.5, 0.028) * patchy * 0.8;
+  let white = vein(r.yx + 80.0, 0.8, 0.02) * 0.55 * smoothstep(0.4, 0.6, fb(r * 0.8 + 70.0, 3));
+  let cloud = fb(r * 3.0, 6);
+  var c = vec3f(0.050, 0.055, 0.075) * (0.35 + 1.3 * cloud * cloud);
+  c = mix(c, vec3f(0.95, 0.60, 0.22), sat(big + fine) * (0.55 + 0.45 * fb(r * 14.0, 4)));
+  c = mix(c, vec3f(0.62, 0.66, 0.75), white);
+  let rough = 0.25 * fb(r * 9.0, 5) + 0.5 * sat(big + white);
+  textureStore(o, id.xy, vec4f(sqrt(c), rough));
+}`;
+const W_MIP = `
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var o: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec2i(id.xy) * 2;
+  textureStore(o, id.xy, 0.25 * (textureLoad(t, c, 0) + textureLoad(t, c + vec2i(1, 0), 0) + textureLoad(t, c + vec2i(0, 1), 0) + textureLoad(t, c + 1, 0)));
+}`;
+const W_RIP = COMMON + `
+@group(0) @binding(1) var<storage, read> a: array<vec2f>;
+@group(0) @binding(2) var<storage, read_write> b: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> im: array<atomic<i32>>;
+@group(0) @binding(4) var o: texture_storage_2d<rgba16float, write>;
+const R = ${RP};
+fn h(c: vec2i) -> f32 { let q = clamp(c, vec2i(0), vec2i(R - 1)); return a[q.x + R * q.y].x; }
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec2i(id.xy); let i = c.x + R * c.y;
+  var s = a[i];
+  let l = h(c - vec2i(1, 0)); let r = h(c + vec2i(1, 0)); let d = h(c - vec2i(0, 1)); let t = h(c + vec2i(0, 1));
+  let lap = (l + r + d + t) * 0.2 + 0.05 * (h(c + 1) + h(c - 1) + h(c + vec2i(1, -1)) + h(c + vec2i(-1, 1))) - s.x;
+  let q = abs(vec2f(c) / f32(R) - 0.5) * 2.0; let edge = smoothstep(1.0, 0.8, max(q.x, q.y));
+  s.y = (s.y + lap * 0.55) * 0.988 * edge + clamp(f32(atomicExchange(&im[i], 0)) / 64.0 * 0.0016, -0.16, 0.16);
+  s.x = (s.x + s.y) * 0.982;
+  b[i] = s;
+  textureStore(o, c, vec4f((r - l) * 0.5, (t - d) * 0.5, s.x, 0.0));
+}`;
+
+/* ------------------------------------------------------------- light and trace */
+const TRACE = `
+fn boxf(x: vec2f, h: vec2f, s: f32) -> f32 { let d = abs(x) - h; return smoothstep(s, -s, d.x) * smoothstep(s, -s, d.y); }
+// The studio: a great luminous disc behind the liquid, two strips, an overhead bank and a window behind the lens.
+fn env(d: vec3f) -> vec3f {
+  let y = d.y;
+  let q = vec3f(dot(d, u.cr.xyz), y, -dot(d, normalize(vec3f(u.cf.x, 0.0, u.cf.z))));   // the set turns with the camera
+  var c = mix(u.hor.xyz, u.bg.xyz, smoothstep(-0.05, 0.75, abs(y)));
+  let bk = vec2f(q.x, y) / max(-q.z, 0.05);
+  // soft blue fill from the wings: out of shot, but the liquid sees it
+  let up = sat(y * 0.75 + 0.42);
+  c += u.fill.xyz * smoothstep(-0.88, -0.45, q.z) * (0.08 + 2.2 * up * up * up);
+  c += u.key.xyz * 2.6 * smoothstep(0.9965, 0.9985, dot(d, u.light.xyz));
+  if (q.z < 0.0) {
+    let e = bk - vec2f(0.0, u.dTop.w);
+    let r = length(e) / u.dLow.w;
+    let g = sat(e.y / u.dLow.w);
+    let disc = smoothstep(1.02, 0.97, r);
+    c += mix(u.dLow.xyz, u.dTop.xyz, smoothstep(0.05, 0.9, g)) * (disc * (0.55 + 0.75 * r * r) + 0.07 * exp(-max(r - 1.0, 0.0) * 2.6) * (1.0 - disc));
+  }
+  let az = atan2(q.x, -q.z);
+  c += u.sL.xyz * boxf(vec2f(az + 1.45, y - 0.28), vec2f(0.13, 0.46), 0.05);
+  c += u.sR.xyz * boxf(vec2f(az - 1.35, y - 0.22), vec2f(0.10, 0.38), 0.05);
+  let ov = q.xz / max(y, 0.05);
+  if (y > 0.0) { c += u.key.xyz * boxf(ov - vec2f(-0.1, -0.15), vec2f(0.62, 0.30), 0.05); }
+  if (q.z > 0.0) {
+    let w = vec2f(q.x, y) / max(q.z, 0.05) - vec2f(-0.75, 0.75);
+    c += u.key.xyz * 0.55 * boxf(w, vec2f(0.36, 0.30), 0.02) * (1.0 - 0.8 * (smoothstep(0.025, 0.012, abs(w.x)) + smoothstep(0.025, 0.012, abs(w.y))));
+  }
+  return c;
+}
+fn vol(p: vec3f) -> f32 { return dcd(textureSampleLevel(vt, sm, p / S, 0.0)); }
+fn tric(p: vec3f) -> f32 {
+  let x = p * 1.5 - 0.5; let i = floor(x); let f = x - i;
+  let f2 = f * f; let f3 = f2 * f;
+  let w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0; let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+  let w3 = f3 / 6.0; let w2 = 1.0 - w0 - w1 - w3;
+  let g0 = w0 + w1; let g1 = w2 + w3;
+  let a = (i - 0.5 + w1 / g0) / V; let b = (i + 1.5 + w3 / g1) / V;
+  return g0.z * (g0.y * (g0.x * dcd(textureSampleLevel(vt, sm, vec3f(a.x, a.y, a.z), 0.0)) + g1.x * dcd(textureSampleLevel(vt, sm, vec3f(b.x, a.y, a.z), 0.0)))
+               + g1.y * (g0.x * dcd(textureSampleLevel(vt, sm, vec3f(a.x, b.y, a.z), 0.0)) + g1.x * dcd(textureSampleLevel(vt, sm, vec3f(b.x, b.y, a.z), 0.0))))
+       + g1.z * (g0.y * (g0.x * dcd(textureSampleLevel(vt, sm, vec3f(a.x, a.y, b.z), 0.0)) + g1.x * dcd(textureSampleLevel(vt, sm, vec3f(b.x, a.y, b.z), 0.0)))
+               + g1.y * (g0.x * dcd(textureSampleLevel(vt, sm, vec3f(a.x, b.y, b.z), 0.0)) + g1.x * dcd(textureSampleLevel(vt, sm, vec3f(b.x, b.y, b.z), 0.0))));
+}
+fn nrm(p: vec3f) -> vec3f { return nrmE(p, mix(0.55, 1.1, u.form.w)); }
+fn nrmE(p: vec3f, e: f32) -> vec3f {
+  let k = vec2f(1.0, -1.0);
+  return -normalize(k.xyy * tric(p + k.xyy * e) + k.yyx * tric(p + k.yyx * e) + k.yxy * tric(p + k.yxy * e) + k.xxx * tric(p + k.xxx * e) + vec3f(1e-6));
+}
+fn nrmFast(p: vec3f) -> vec3f {
+  let e = 0.9; let k = vec2f(1.0, -1.0);
+  return -normalize(k.xyy * vol(p + k.xyy * e) + k.yyx * vol(p + k.yyx * e) + k.yxy * vol(p + k.yxy * e) + k.xxx * vol(p + k.xxx * e) + vec3f(1e-6));
+}
+// fine flow lines that ride up the liquid
+fn flow(p: vec3f, n: vec3f) -> vec3f {
+  let t = u.tm.x; let a = atan2(p.z - C0.z, p.x - C0.x) * 14.0; let y = p.y * 0.42 - t * 1.7;
+  let g = vec3f(sin(p.x * 0.83 + 1.7 * sin(y * 0.7 + p.z * 0.31)) , 0.7 * sin(y + 1.9 * sin(a * 0.6 + p.x * 0.23)), sin(p.z * 0.79 + 1.5 * sin(y * 0.8 - p.x * 0.27)))
+        + 0.5 * vec3f(sin(p.x * 1.9 + y * 0.9 + 2.0 * sin(p.z * 0.6)), sin(y * 1.7 + a * 0.8), sin(p.z * 2.1 - y * 1.1 + 2.0 * sin(p.x * 0.7)));
+  return normalize(n + (g - n * dot(g, n)) * 0.045);
+}
+const ISO = 0.40;
+// distance to the liquid from outside, or -1
+fn marchOut(ro: vec3f, rd: vec3f, tm: f32) -> f32 {
+  let iv = 1.0 / rd; let a = (vec3f(1.0, FL - 0.5, 1.0) - ro) * iv; let b = (S - 1.0 - ro) * iv;
+  let mn = min(a, b); let mx = max(a, b);
+  var t = max(max(mn.x, mn.y), max(mn.z, 0.0)); let te = min(min(min(mx.x, mx.y), mx.z), tm);
+  var pf = 0.0; var pt = t;
+  for (var i = 0; i < 90; i++) {
+    if (t >= te) { return -1.0; }
+    let p = ro + rd * t;
+    let e = textureSampleLevel(dt, sm, p / S, 0.0).x;
+    if (e > 1.35) { t += (e - 1.05) * 2.6667; pf = 0.0; pt = t; continue; }
+    let f = vol(p);
+    if (f > ISO) { return mix(pt, t, sat((ISO - pf) / max(f - pf, 1e-4))); }
+    pf = f; pt = t;
+    t += mix(1.05, 0.6, sat(f * 3.0));
+  }
+  return -1.0;
+}
+// distance through the liquid to the far side
+fn marchIn(ro: vec3f, rd: vec3f) -> f32 {
+  var t = 0.5; var pt = 0.0; var pf = 0.7;
+  for (var i = 0; i < 48; i++) {
+    let p = ro + rd * t;
+    let f = vol(p);
+    if (f < ISO || p.y < FL) { return mix(pt, t, sat((pf - ISO) / max(pf - f, 1e-4))); }
+    pf = f; pt = t; t += 0.9 + 0.5 * sat(f * 4.0 - 2.8);
+  }
+  return t;
+}
+fn schl(c: f32, f0: f32) -> f32 { let x = 1.0 - sat(c); let x2 = x * x; return f0 + (1.0 - f0) * x2 * x2 * x; }
+`;
+const W_CAUS = COMMON + `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var vt: texture_3d<f32>;
+@group(0) @binding(2) var dt: texture_3d<f32>;
+@group(0) @binding(3) var sm: sampler;
+@group(0) @binding(4) var<storage, read_write> a: array<atomic<u32>>;
+` + TRACE.replace(/\/\/ The studio[\s\S]*?\nfn vol/, 'fn vol') + `
+const M = ${CA};
+fn put(p: vec2f, ch: i32, e: f32) {
+  let x = ((p - C0.xz) / CAW + 0.5) * f32(M) - 0.5; let i = vec2i(floor(x)); let f = x - floor(x);
+  if (any(i < vec2i(0)) || any(i >= vec2i(M - 1))) { return; }
+  let k = 3 * (i.x + M * i.y) + ch;
+  atomicAdd(&a[k], u32(e * (1.0 - f.x) * (1.0 - f.y))); atomicAdd(&a[k + 3], u32(e * f.x * (1.0 - f.y)));
+  atomicAdd(&a[k + 3 * M], u32(e * (1.0 - f.x) * f.y)); atomicAdd(&a[k + 3 * M + 3], u32(e * f.x * f.y));
+}
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let g = C0 + vec3f(((vec2f(id.xy) + 0.5) / f32(M) - 0.5) * CAW, 0.0).xzy;
+  let L = u.light.xyz;
+  var ro = g + L * ((S.y - FL) / L.y); var rd = -L;
+  var thr = vec3f(1.0); var dis = vec3f(0.0); var hits = 0;
+  for (var e = 0; e < 5; e++) {
+    let tf = select(1e4, (FL - ro.y) / rd.y, rd.y < -1e-3);
+    let t = marchOut(ro, rd, tf);
+    if (t < 0.0) { ro += rd * tf; break; }
+    hits++;
+    var p = ro + rd * t; var n = nrm(p);
+    let m = select(u.mat.x, u.mat.y, length(p - C0 - vec3f(0., 30., 0.)) < u.mat.z);
+    if (m > 1.5) { return; }
+    if (m > 0.5) { if (e > 1) { return; } rd = reflect(rd, n); ro = p + n * 0.8; thr *= vec3f(1.0, 0.72, 0.30) * 0.8; continue; }
+    thr *= 1.0 - schl(-dot(rd, n), 0.02);
+    rd = refract(rd, n, 0.75); dis += n * 0.012;
+    ro = p + rd * 0.3;
+    for (var k = 0; k < 2; k++) {
+      let s = marchIn(ro, rd); thr *= exp(-u.absorb.xyz * s);
+      p = ro + rd * s; n = nrm(p);
+      let o = refract(rd, -n, 1.333);
+      if (dot(o, o) > 0.1) { rd = o; ro = p + rd * 0.5; dis -= n * 0.02; break; }
+      rd = reflect(rd, -n); ro = p + rd * 0.4;
+      if (k == 1) { return; }
+    }
+    if (p.y < FL + 0.6) { ro = p; break; }
+  }
+  if (rd.y > -0.05 && ro.y > FL + 0.7) { return; }
+  let h = max(ro.y - FL, 0.0);
+  for (var c = 0; c < 3; c++) {
+    let d2 = normalize(rd + dis * f32(c - 1));
+    put(ro.xz + d2.xz / max(-d2.y, 0.2) * h * select(0.0, 1.0, hits > 0), c, 256.0 * thr[c]);
+  }
+}`;
+const W_CRES = `
+@group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> b: array<vec4f>;
+@group(0) @binding(2) var o: texture_storage_2d<rgba16float, write>;
+const M = ${CA};
+@compute @workgroup_size(8, 8) fn rd(@builtin(global_invocation_id) id: vec3u) {
+  let i = i32(id.x) + M * i32(id.y);
+  b[i] = vec4f(f32(atomicExchange(&a[3 * i], 0u)), f32(atomicExchange(&a[3 * i + 1], 0u)), f32(atomicExchange(&a[3 * i + 2], 0u)), 0.0) / 256.0;
+}
+@compute @workgroup_size(8, 8) fn bl(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec2i(id.xy); var s = vec4f(0.0);
+  for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) {
+    let q = clamp(c + vec2i(x, y), vec2i(0), vec2i(M - 1));
+    s += b[q.x + M * q.y] * exp(-f32(x * x + y * y) * 0.42);
+  } }
+  textureStore(o, c, s / 7.05);
+}`;
+const VS = `
+struct O { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O { let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return O(vec4f(q * 2.0 - 1.0, 0.0, 1.0), vec2f(q.x, 1.0 - q.y)); }`;
+const W_MAIN = COMMON + VS + `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var vt: texture_3d<f32>;
+@group(0) @binding(2) var dt: texture_3d<f32>;
+@group(0) @binding(3) var sm: sampler;
+@group(0) @binding(4) var st: texture_2d<f32>;
+@group(0) @binding(5) var ct: texture_2d<f32>;
+@group(0) @binding(6) var rt: texture_2d<f32>;
+@group(0) @binding(7) var sr: sampler;
+` + TRACE + `
+fn fuv(p: vec3f) -> vec2f { return (p.xz - C0.xz) / CAW + 0.5; }
+// light that leaves the stone itself: marble lit by the caustic map
+fn stone(p: vec3f, lod: f32) -> vec4f {
+  let s = textureSampleLevel(st, sr, p.xz / 190.0 + 0.37, lod);
+  let r = length(p.xz - C0.xz);
+  let q = fuv(p);
+  let ca = textureSampleLevel(ct, sm, q, 0.0).xyz;
+  let ed = max(abs(q.x - 0.5), abs(q.y - 0.5));
+  let li = mix(ca, vec3f(1.0), smoothstep(0.40, 0.5, ed));
+  let pool = exp(-r * r / 5200.0);
+  let k = u.key.w * pool * (min(li, vec3f(1.0)) * 0.45 + max(li - 1.0, vec3f(0.0)) * 2.2);
+  let al = s.xyz * s.xyz;
+  return vec4f((al * 1.2 + 0.009) * k * u.sL.w + al * u.hor.xyz * 0.6, s.w);
+}
+fn rippleN(p: vec3f, dist: f32) -> vec3f {
+  let g = textureSampleLevel(rt, sm, fuv(p), 0.0).xy;
+  return normalize(vec3f(-g.x * 1.6, 1.0, -g.y * 1.6));
+}
+fn cheap(p: vec3f, d: vec3f) -> vec3f {   // reflected light without another march
+  if (d.y >= 0.0) { return env(d); }
+  let t = (FL - p.y) / d.y; let q = p + d * t;
+  return stone(q, 3.0).xyz + env(vec3f(d.x, -d.y, d.z)) * (0.06 + 0.94 * pow(1.0 + d.y, 5.0)) ;
+}
+fn occl(p: vec3f, n: vec3f) -> f32 { return sat(1.0 - 0.55 * (vol(p + n * 2.0) + 0.7 * vol(p + n * 4.5) + 0.5 * vol(p + n * 8.0))); }
+struct FO { @location(0) c: vec4f, @location(1) d: f32 };
+@fragment fn fs(i: O) -> FO {
+  let uv = ((i.uv + u.jit.xy * u.res.zw) * 2.0 - 1.0) * vec2f(1.0, -1.0);
+  var rd = normalize(u.cf.xyz + u.cr.xyz * uv.x * u.cr.w + u.cu.xyz * uv.y * u.cu.w);
+  var ro = u.cam.xyz;
+  var col = vec3f(0.0); var thr = vec3f(1.0); var dep = 1e4; var tot = 0.0;
+  var inside = false; var floors = 0; var dis = vec3f(0.0); var done = false; var tir = 0; var bounces = 0; var ne = vec3f(0.0, 1.0, 0.0);
+  for (var e = 0; e < i32(8.0 - 3.0 * u.form.w); e++) {      // violent water: long refraction chains only make sparkle
+    if (max(thr.x, max(thr.y, thr.z)) < 0.015) { done = true; break; }
+    let soft = e > 2 || floors > 0;
+    if (!inside) {
+      let tf = select(1e4, (FL - ro.y) / rd.y, rd.y < -1e-4);
+      let t = marchOut(ro, rd, tf);
+      if (t < 0.0) {
+        if (tf > 1500.0 || floors > 0) {
+          if (tf < 1500.0) { col += thr * cheap(ro, rd); } else {
+            rd.y = abs(rd.y);
+            if (dot(dis, dis) > 0.0) { col += thr * vec3f(env(normalize(rd - dis)).x, env(rd).y, env(normalize(rd + dis)).z); } else { col += thr * env(rd); }
+          }
+          done = true; break;
+        }
+        let p = ro + rd * tf; tot += tf; if (e == 0) { dep = tot; }
+        let lod = log2(max(tot * u.cu.w * 2.0 * u.res.w * (2048.0 / 190.0) / sqrt(max(-rd.y, 0.02)), 1.0));
+        let fog = smoothstep(150.0, 900.0, length(p.xz - C0.xz));
+        if (fog > 0.0) { col += thr * fog * env(normalize(vec3f(rd.x, abs(rd.y), rd.z))); thr *= 1.0 - fog; }
+        let s = stone(p, lod);
+        let n = rippleN(p, tot);
+        col += thr * s.xyz;
+        let F = schl(-dot(rd, n), 0.055) ;
+        thr *= F * mix(vec3f(1.0), vec3f(0.92, 0.95, 1.0), 0.5);
+        rd = reflect(rd, n); rd.y = max(abs(rd.y), 0.004); rd = normalize(rd);     // mirrored, not clamped: clamped rays all strike one line and smear into bars
+        ro = p + vec3f(0.0, 0.35, 0.0); floors++;
+        continue;
+      }
+      let p = ro + rd * t; tot += t; if (e == 0) { dep = tot; }
+      var n: vec3f; if (soft) { n = nrmFast(p); } else { n = nrm(p); }
+      let m = select(u.mat.x, u.mat.y, length(p - C0 - vec3f(0., 30., 0.)) < u.mat.z);
+      if (!soft) { n = flow(p, n); }
+      let cs = max(-dot(rd, n), 0.0);
+      if (m > 0.5 && !soft) { n = nrmE(p, 1.25); }           // heavy liquids carry no fine ripples
+      if (m > 1.5) {                                        // ink and pearl
+        let ph = smoothstep(0.40, 0.60, textureSampleLevel(vt, sm, p / S, 0.0).z);
+        let ao = occl(p, n);
+        let R = reflect(rd, n);
+        let F = schl(cs, mix(0.045, 0.09, ph));
+        let film = 0.5 + 0.5 * cos(TAU * (vec3f(0.0, 0.33, 0.67) + 1.25 * cs + 0.10 * n.y));
+        let wrap = sat(dot(n, u.light.xyz) * 0.55 + 0.45);
+        let back = sat(-dot(n, u.cf.xyz) * 0.5 + 0.5);
+        var dif = vec3f(0.93, 0.86, 0.86) * (wrap * 0.85 + 0.16 * (0.5 + 0.5 * n.y)) * mix(vec3f(0.55, 0.40, 0.48), vec3f(1.0), ao);
+        dif += (film - 0.5) * 0.20 * (1.0 - cs * 0.6) + u.dLow.xyz * 0.05 * (1.0 - back);
+        col += thr * mix(vec3f(0.004, 0.005, 0.012), max(dif, vec3f(0.0)) * 1.05, ph);
+        thr *= F * mix(vec3f(1.0), 0.75 + 0.5 * film, ph) * mix(0.35, 1.0, ao); 
+        rd = R; ro = p + n * 0.9; bounces++;
+        if (bounces > 1 || floors > 0) { col += thr * cheap(ro, rd); done = true; break; }
+        continue;
+      }
+      if (m > 0.5) {                                        // molten gold
+        let ao = occl(p, n);
+        let F = vec3f(1.0, 0.68, 0.25) + (1.0 - vec3f(1.0, 0.68, 0.25)) * schl(cs, 0.0);
+        let hot = textureSampleLevel(vt, sm, p / S, 0.0).z;
+        col += thr * vec3f(1.0, 0.24, 0.02) * (0.06 + 1.1 * smoothstep(0.25, 0.9, hot)) * (0.5 + 0.5 * (1.0 - ao));
+        thr *= F * mix(0.72, 1.0, ao);
+        rd = reflect(rd, n); ro = p + n * 0.9; bounces++;
+        if (bounces > 2 || floors > 0) { col += thr * cheap(ro, rd); done = true; break; }
+        continue;
+      }
+      let F = schl(cs, 0.021);
+      col += thr * F * cheap(p, reflect(rd, n));
+      thr *= 1.0 - F;
+      rd = refract(rd, n, 0.75); dis += n * 0.010;
+      ro = p + rd * 0.25; inside = true; ne = n;
+    } else {
+      let s = marchIn(ro, rd);
+      let mid = textureSampleLevel(vt, sm, (ro + rd * s * 0.5) / S, 0.0);
+      let air = mid.z * mid.z;
+      let ex = exp(-(u.absorb.xyz + air * 0.012) * s);
+      col += thr * (1.0 - exp(-air * 0.012 * s)) * (u.dTop.xyz * 0.12 + u.dLow.xyz * 0.06 + vec3f(0.50, 0.78, 0.90) * (0.25 + 0.75 * sat(dot(ne, u.light.xyz) * 0.6 + 0.4)));
+      thr *= ex; tot += s;
+      let p = ro + rd * s;
+      if (p.y <= FL + 0.15) {
+        let st0 = stone(p, 2.0); col += thr * st0.xyz * 1.4; thr *= 0.08; rd.y = abs(rd.y); ro = vec3f(p.x, FL + 0.3, p.z); continue;
+      }
+      var n: vec3f; if (soft) { n = nrmFast(p); } else { n = nrm(p); }
+      let lit = smoothstep(-0.5, 1.0, dot(n, u.light.xyz));
+      col += thr * u.glow.xyz * (1.0 - exp(-s * 0.06)) * (0.05 + 0.9 * lit * lit + 1.7 * pow(sat(0.5 - 0.5 * dot(ne, u.light.xyz)), 3.0));   // light that entered on the lit side
+      let o = refract(rd, -n, 1.333);
+      if (dot(o, o) < 0.1) {
+        rd = reflect(rd, -n); ro = p + rd * 0.4; tir++;
+        if (tir > 2) { col += thr * cheap(p, rd); done = true; break; }
+      } else {
+        thr *= 1.0 - schl(dot(o, n), 0.021);
+        rd = o; ro = p + rd * 0.6; dis -= n * 0.016; inside = false;
+      }
+    }
+  }
+  if (!done) { col += thr * cheap(ro, rd); }
+  return FO(vec4f(min(col, vec3f(40.0)), 1.0), dep);
+}`;
+const W_DROP = COMMON + `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> dr: array<vec4f>;
+@group(0) @binding(2) var dp: texture_2d<f32>;
+struct O { @builtin(position) p: vec4f, @location(0) q: vec2f, @location(1) z: f32, @location(2) k: f32, @location(3) ax: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> O {
+  let a = dr[2u * n]; let b = dr[2u * n + 1u];
+  let c = vec2f(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0;
+  let d = a.xyz - u.cam.xyz; let z = dot(d, u.cf.xyz);
+  let v = vec2f(dot(b.xyz, u.cr.xyz), dot(b.xyz, u.cu.xyz)); let sp = length(v);
+  let ax = select(vec2f(1.0, 0.0), v / max(sp, 1e-3), sp > 0.5);
+  let px = z * u.cu.w * 2.0 * u.res.w;
+  let r = max(a.w, px * 0.6); let len = r + min(sp * 0.010, 1.6);
+  let o = ax * c.x * len + vec2f(-ax.y, ax.x) * c.y * r;
+  let s = vec2f(dot(d, u.cr.xyz) + o.x, dot(d, u.cu.xyz) + o.y) / (vec2f(u.cr.w, u.cu.w) * z);
+  return O(vec4f(s, 0.0, select(1.0, 0.0, a.w <= 0.0)), c, length(d), min(a.w / r, 1.0), ax);
+}
+@fragment fn fs(i: O) -> @location(0) vec4f {
+  let r2 = dot(i.q, i.q); if (r2 > 1.0) { discard; }
+  let d = textureLoad(dp, vec2i(i.p.xy), 0).x; if (i.z > d + 0.5) { discard; }
+  let q = vec2f(i.q.x * i.ax.x - i.q.y * i.ax.y, i.q.x * i.ax.y + i.q.y * i.ax.x);
+  let m = select(u.mat.x, u.mat.y, u.mat.z > 60.0);
+  var c: vec3f;
+  let rim = r2 * r2;
+  let hl = smoothstep(0.42, 0.10, length(q - vec2f(-0.35, 0.42)));
+  if (m < 0.5) {     // a clear bead: dark rim, the sun upside down inside it, one bright window
+    let sun = smoothstep(0.62, 0.40, length(q * vec2f(1.0, 0.9)));
+    c = mix(u.glow.xyz * 0.35 + u.hor.xyz, mix(u.dLow.xyz, u.dTop.xyz, sat(0.5 - q.y)) * 0.45, sun) * (1.0 - 0.85 * rim) + u.key.xyz * hl * 0.35;
+  }
+  else if (m < 1.5) { c = vec3f(1.0, 0.60, 0.18) * (mix(0.10, 0.9, sat(q.y * 0.6 + 0.4)) + 2.4 * hl); }
+  else { c = vec3f(0.8, 0.74, 0.76) * (0.35 + 0.5 * sat(q.y + 0.4)) + hl; }
+  return vec4f(c, 1.0) * smoothstep(1.0, 0.72, r2) * i.k * i.k;
+}`;
+
+/* ------------------------------------------------------------------ finishing */
+const W_DOWN = VS + `
+@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var sm: sampler;
+@fragment fn fs(i: O) -> @location(0) vec4f {
+  let p = 1.0 / vec2f(textureDimensions(t));
+  var s = textureSampleLevel(t, sm, i.uv, 0.0) * 4.0;
+  for (var j = 0; j < 4; j++) { let o = select(vec2f(-1.0), vec2f(1.0), vec2<bool>((j & 1) > 0, (j & 2) > 0)) * p;
+    s += textureSampleLevel(t, sm, i.uv + o, 0.0) * 2.0; s += textureSampleLevel(t, sm, i.uv + vec2f(o.x + o.y, o.y - o.x), 0.0); }
+  let c = s.xyz / 16.0; let l = max(c.x, max(c.y, c.z));
+  return vec4f(select(c, c * smoothstep(0.9, 3.0, l), FIRST), 1.0);
+}`;
+const W_UP = VS + `
+@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var sm: sampler;
+@fragment fn fs(i: O) -> @location(0) vec4f {
+  let p = 1.0 / vec2f(textureDimensions(t)); var s = vec4f(0.0);
+  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) { s += textureSampleLevel(t, sm, i.uv + vec2f(f32(x), f32(y)) * p, 0.0) * f32((2 - abs(x)) * (2 - abs(y))); } }
+  return s / 16.0;
+}`;
+// Temporal accumulation: history is followed through the camera move and clipped to what is there now.
+const W_TAA = COMMON + VS + `
+@group(0) @binding(0) var<uniform> u: U; @group(0) @binding(1) var t: texture_2d<f32>; @group(0) @binding(2) var d: texture_2d<f32>; @group(0) @binding(3) var hi: texture_2d<f32>; @group(0) @binding(4) var sm: sampler;
+fn enc(c: vec3f) -> vec3f { let k = c / (1.0 + max(c.x, max(c.y, c.z))); return vec3f(dot(k, vec3f(0.25, 0.5, 0.25)), k.x - k.z, k.y - 0.5 * (k.x + k.z)); }
+fn dec(c: vec3f) -> vec3f { let g = c.x + 0.5 * c.z; let s = c.x - 0.5 * c.z; let k = max(vec3f(s + 0.5 * c.y, g, s - 0.5 * c.y), vec3f(0.0)); return k / max(1.0 - max(k.x, max(k.y, k.z)), 0.02); }
+@fragment fn fs(i: O) -> @location(0) vec4f {
+  let lp = i.uv * u.res.xy - u.jit.xy; let c = vec2i(floor(lp)); let mx = vec2i(u.res.xy) - 1;
+  var m1 = vec3f(0.0); var m2 = vec3f(0.0); var me = vec3f(0.0); var z = 1e5; var ws = 0.0; var wm = 0.0;
+  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+    let q = clamp(c + vec2i(x, y), vec2i(0), mx); let k = enc(textureLoad(t, q, 0).xyz);
+    m1 += k; m2 += k * k; let o = vec2f(q) + 0.5 - lp; let w = exp(-mix(2.6, 1.3, u.form.w) * dot(o, o)); me += k * w; ws += w; wm = max(wm, w); z = min(z, textureLoad(d, q, 0).x);
+  } }
+  me /= ws; m1 /= 9.0; let sd = sqrt(max(m2 / 9.0 - m1 * m1, vec3f(0.0)));
+  let a = (i.uv * 2.0 - 1.0) * vec2f(1.0, -1.0);
+  let w = u.cam.xyz + normalize(u.cf.xyz + u.cr.xyz * a.x * u.cr.w + u.cu.xyz * a.y * u.cu.w) * z - u.pc.xyz;
+  let f = dot(w, u.pf.xyz); let b = vec2f(dot(w, u.pr.xyz) / (f * u.pr.w), dot(w, u.pu.xyz) / (f * u.pu.w));
+  let uv = b * vec2f(0.5, -0.5) + 0.5;
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || u.jit.z < 0.5) { return vec4f(dec(me), 1.0); }
+  let h = enc(textureSampleLevel(hi, sm, uv, 0.0).xyz);
+  let k = clamp(h, m1 - sd * 1.15, m1 + sd * 1.15);
+  return vec4f(dec(mix(k, me, mix(0.05 + 0.13 * wm, 0.12 + 0.24 * wm, u.form.w))), 1.0);
+}`;
+const W_POST = COMMON + VS + `
+@group(0) @binding(0) var<uniform> u: U; @group(0) @binding(1) var t: texture_2d<f32>; @group(0) @binding(2) var bl: texture_2d<f32>; @group(0) @binding(3) var sm: sampler;
+fn tone(c0: vec3f) -> vec3f {   // filmic, keeps hue in the highlights
+  let c = c0 * u.cam.w;
+  let m = max(c.x, max(c.y, c.z)); let k = 1.0 - exp(-m * 1.05);
+  let a = c / max(m, 1e-4) * k;
+  let b = 1.0 - exp(-c * 1.05);
+  let x = mix(a, b, 0.38);
+  let s = x * x * (3.0 - 2.0 * x);
+  return mix(x, s, 0.72);
+}
+fn tap(p: vec2f) -> vec3f { return tone(textureSampleLevel(t, sm, p, 0.0).xyz); }
+fn lm(c: vec3f) -> f32 { return dot(c, vec3f(0.35, 0.5, 0.15)); }
+@fragment fn fs(i: O) -> @location(0) vec4f {
+  let px = 1.0 / vec2f(textureDimensions(t));
+  let m = tap(i.uv);
+  let nw = lm(tap(i.uv + px * vec2f(-.5, -.5))); let ne = lm(tap(i.uv + px * vec2f(.5, -.5)));
+  let sw = lm(tap(i.uv + px * vec2f(-.5, .5))); let se = lm(tap(i.uv + px * vec2f(.5, .5)));
+  let lo = min(lm(m), min(min(nw, ne), min(sw, se))); let hi = max(lm(m), max(max(nw, ne), max(sw, se)));
+  var c = m;
+  if (hi - lo > 0.035) {
+    var d = vec2f(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    d = clamp(d / (min(abs(d.x), abs(d.y)) + 0.02), vec2f(-6.0), vec2f(6.0)) * px;
+    let a = 0.5 * (tap(i.uv - d / 6.0) + tap(i.uv + d / 6.0));
+    let b = 0.5 * a + 0.25 * (tap(i.uv - d * 0.5) + tap(i.uv + d * 0.5));
+    let l = lm(b); c = select(b, a, l < lo || l > hi);
+  }
+  let nb = (tap(i.uv + px * vec2f(1.2, 0.)) + tap(i.uv - px * vec2f(1.2, 0.)) + tap(i.uv + px * vec2f(0., 1.2)) + tap(i.uv - px * vec2f(0., 1.2))) * 0.25;
+  c = max(c + clamp((m - nb) * 0.55, vec3f(-0.10), vec3f(0.10)), vec3f(0.0));
+  let g = textureSampleLevel(bl, sm, i.uv, 0.0).xyz * 0.16;
+  c = 1.0 - (1.0 - c) * exp(-g * u.cam.w);
+  let q = (i.uv - 0.5) * vec2f(1.0, 0.9);
+  c *= 1.0 - dot(q, q) * 0.62;
+  c = pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.2));
+  let n = fract(52.9829189 * fract(dot(i.p.xy, vec2f(0.06711056, 0.00583715))));
+  return vec4f(c + (n - 0.5) / 255.0, 1.0);
+}`;
+
+/* ------------------------------------------------------------------- palettes */
+const PAL = [
+  { // water: sunset disc through aqua
+    fill: [.03, .22, .34], glow: [.0, .27, .46], absorb: [.050, .010, .005], dTop: [.03, .42, 1.6], dLow: [3.2, .48, .17], bg: [.001, .003, .018], hor: [.003, .010, .046],
+    sL: [6.0, 11, 14], sR: [14, 7.6, 4.4], key: [11, 13, 15], ca: 1.0, li: 2.2, ex: 1.0 },
+  { // gold
+    fill: [.20, .07, .02], glow: [0, 0, 0], absorb: [.05, .05, .05], dTop: [.9, .16, .05], dLow: [2.6, .95, .22], bg: [.016, .005, .006], hor: [.06, .016, .010],
+    sL: [9, 7.4, 5.4], sR: [8, 3.4, 1.3], key: [7, 6, 4.8], ca: 1.0, li: 1.6, ex: 1.0 },
+  { // ink and pearl
+    fill: [.06, .05, .13], glow: [0, 0, 0], absorb: [.05, .05, .05], dTop: [.45, .16, .62], dLow: [1.7, .42, .55], bg: [.007, .003, .016], hor: [.030, .008, .034],
+    sL: [6, 6.6, 9], sR: [9, 5.4, 6.2], key: [5.6, 5.4, 6.0], ca: 1.0, li: 1.5, ex: 1.0 }
+];
+
+async function main() {
+  if (!navigator.gpu) return msg(NOGPU);
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) return msg(NOGPU);
+  if (adapter.limits.maxStorageBuffersPerShaderStage < 8) return msg(NOGPU);
+  const device = await adapter.requestDevice();
+  device.lost.then(i => { if (i.reason !== 'destroyed') msg('The GPU device was lost. Reload the page to restart.'); });
+  device.addEventListener('uncapturederror', e => console.error(e.error.message));
+  const canvas = document.getElementById('c'), ctx = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+
+  const BU = GPUBufferUsage, TU = GPUTextureUsage;
+  const buf = (size, x = 0) => device.createBuffer({ size, usage: BU.STORAGE | BU.COPY_DST | x });
+  const prod = a => a[0] * a[1] * a[2];
+  const uD = new Float32Array(4 * 28), uB = device.createBuffer({ size: uD.byteLength, usage: BU.UNIFORM | BU.COPY_DST });
+  const parts = buf(N * 80), gridA = buf(prod(S) * 16), gridV = buf(prod(S) * 16);
+  const sFlag = buf(prod(SB) * 4), sList = buf(prod(SB) * 4), sArg = buf(16, BU.INDIRECT);
+  const vAcc = buf(prod(V) * 4), vFlag = buf(prod(VB) * 4), vList = buf(prod(VB) * 4), vArg = buf(16, BU.INDIRECT);
+  const occ = buf(prod(D) * 4), dTmp = buf(prod(D) * 8);
+  const drops = buf(32768 * 32), dArg = buf(16, BU.INDIRECT), imp = buf(RP * RP * 4), rip = [buf(RP * RP * 8), buf(RP * RP * 8)];
+  const cAcc = buf(CA * CA * 12), cTmp = buf(CA * CA * 16);
+  const t3 = (s, format) => device.createTexture({ size: s, dimension: '3d', format, usage: TU.STORAGE_BINDING | TU.TEXTURE_BINDING }).createView();
+  const vol0 = t3(V, 'rgba8unorm'), vol1 = t3(V, 'rgba8unorm'), dist = t3(D, 'rgba16float');
+  const t2 = (w, h, f = 'rgba16float', x = 0, m = 1) => device.createTexture({ size: [w, h], format: f, mipLevelCount: m, usage: TU.TEXTURE_BINDING | x });
+  const cTex = t2(CA, CA, 'rgba16float', TU.STORAGE_BINDING).createView(), rTex = t2(RP, RP, 'rgba16float', TU.STORAGE_BINDING).createView();
+  const MIP = 9, stTex = t2(2048, 2048, 'rgba8unorm', TU.STORAGE_BINDING, MIP);
+  const lin = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  const rep = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+
+  const mod = code => device.createShaderModule({ code });
+  const cp = (code, entryPoint = 'main') => device.createComputePipelineAsync({ layout: 'auto', compute: { module: typeof code === 'string' ? mod(code) : code, entryPoint } });
+  const rp = (code, targets, primitive) => { const m = mod(code); return device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: m, entryPoint: 'vs' }, fragment: { module: m, entryPoint: 'fs', targets }, primitive }); };
+  const H = 'rgba16float', add = { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } };
+  const over = { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } };
+  const dm = mod(W_DIST), cm = mod(W_CRES);
+  const [pP2G, pList, pVList, pReset, pReset2, pGrid, pG2P, pSplat, pRes, pBlur, pSoft, pSpray, pDx, pDy, pDz, pStone, pMip, pRip, pCaus, pCr, pCb, pMain, pDrop, pD0, pD1, pUp, pTaa, pPost, pResetD] = await Promise.all([
+    cp(W_P2G), cp(W_LIST(false)), cp(W_LIST(true)), cp(W_RESET.replace('VAL', '1u')), cp(W_RESET.replace('VAL', '2u')), cp(W_GRID), cp(W_G2P), cp(W_SPLAT), cp(W_RESOLVE), cp(W_BLUR.replace('WEIGHT', '1.0').replace('REACH', 'fn reach() -> f32 { return 0.8; }')), cp(W_BLUR.replace('WEIGHT', 'dcd(k)').replace('REACH', '@group(0) @binding(5) var<uniform> u: U;\nfn reach() -> f32 { return 1.35 * u.form.w; }')), cp(W_SPRAY),
+    cp(dm, 'px'), cp(dm, 'py'), cp(dm, 'pz'), cp(W_STONE), cp(W_MIP), cp(W_RIP), cp(W_CAUS), cp(cm, 'rd'), cp(cm, 'bl'),
+    rp(W_MAIN, [{ format: H }, { format: 'r32float' }]), rp(W_DROP, [{ format: H, blend: over }], { topology: 'triangle-strip' }),
+    rp(W_DOWN.replace('FIRST', 'true'), [{ format: H }]), rp(W_DOWN.replace('FIRST', 'false'), [{ format: H }]), rp(W_UP, [{ format: H, blend: add }]), rp(W_TAA, [{ format: H }]), rp(W_POST, [{ format }]),
+    cp(W_RESET.replace('ar[0] = 0u; ar[1] = VAL; ar[2] = 1u;', 'ar[0] = 4u; ar[1] = 0u; ar[2] = 0u;'))
+  ]);
+  const bg = (pipe, ...r) => device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: r.map((x, binding) => x && ({ binding, resource: x.constructor === GPUBuffer ? { buffer: x } : x })).filter(Boolean) });
+
+  const G = {
+    p2g: bg(pP2G, uB, parts, gridA, sFlag), rs: bg(pReset, sArg), ls: bg(pList, sFlag, sList, sArg), grid: bg(pGrid, sList, gridA, gridV), g2p: bg(pG2P, uB, parts, gridV, vol1, lin),
+    rv: bg(pReset2, vArg), rd: bg(pResetD, dArg), splat: bg(pSplat, uB, parts, vAcc, vFlag, imp), spray: bg(pSpray, uB, parts, drops, dArg, vol1, lin), lv: bg(pVList, vFlag, vList, vArg),
+    res: bg(pRes, vList, vAcc, vol0, uB), blur: bg(pBlur, vList, vol0, lin, vol1, occ),
+    soft: [bg(pSoft, vList, vol1, lin, vol0, occ, uB), bg(pSoft, vList, vol0, lin, vol1, occ, uB)],
+    dx: bg(pDx, occ, dTmp), dy: bg(pDy, occ, dTmp), dz: bg(pDz, null, dTmp, dist),
+    rip: [0, 1].map(k => bg(pRip, null, rip[k], rip[1 - k], imp, rTex)),
+    caus: bg(pCaus, uB, vol1, dist, lin, cAcc), cr: bg(pCr, cAcc, cTmp), cb: bg(pCb, null, cTmp, cTex),
+    main: bg(pMain, uB, vol1, dist, lin, stTex.createView(), cTex, rTex, rep)
+  };
+
+  { // bake the marble
+    const e = device.createCommandEncoder(), mv = l => stTex.createView({ baseMipLevel: l, mipLevelCount: 1 });
+    let p = e.beginComputePass(); p.setPipeline(pStone); p.setBindGroup(0, bg(pStone, mv(0))); p.dispatchWorkgroups(256, 256);
+    p.setPipeline(pMip);
+    for (let l = 1; l < MIP; l++) { p.setBindGroup(0, bg(pMip, mv(l - 1), mv(l))); const n = Math.max(1, 2048 >> l + 3); p.dispatchWorkgroups(n, n); }
+    p.end(); device.queue.submit([e.finish()]);
+  }
+  { // the liquid starts already gathered into the first form
+    const a = new Float32Array(N * 20); let s = 7; const rnd = () => (s = Math.imul(s ^ s >>> 15, 2246822519) + 0x6D2B79F5 | 0, ((s ^ s >>> 13) >>> 0) / 4294967296);
+    const h11 = n => { let x = (Math.imul(n, 747796405) + 2891336453) >>> 0; x = Math.imul(((x >>> ((x >>> 28) + 4)) ^ x) >>> 0, 277803737) >>> 0; return ((x >>> 22) ^ x) >>> 0; };
+    const spike = a => { const w = a + .1 * Math.sin(a * 3 + 1) + .05 * Math.sin(a * 5), q = .5 + .5 * Math.cos(w * 13), h = Math.sin(Math.floor(w * 13 / 6.2832 + .5) % 13 * 12.9898) * 43758.5453; return q ** 4 * (.45 + .75 * (h - Math.floor(h))); };
+    for (let i = 0; i < N; i++) {
+      const j = i * 20; let x, y, z;
+      if (h11(i) / 4294967295 < .20) { do { x = rnd() * 2 - 1; y = rnd() * 2 - 1; z = rnd() * 2 - 1; } while (x * x + y * y + z * z > 1); x *= 11.6; y = 56 + y * 11.6; z *= 11.6; }
+      else if (h11(i) / 4294967295 > .8) { const c = (rnd() + rnd()) / 2, sd = h11(i) / 4294967295 > .9 ? -1 : 1, o = () => rnd() * 3 - 1.5, a = c * 2.75 + .22, dy = o() * 3.5 * Math.sin(c * 3.1416), r = 50 + 13 * Math.sin(c * 2.6) + o() + dy * .35; x = Math.sin(a) * r * sd; y = Math.max(0, 2.5 + 47 * c ** 1.35 + dy); z = Math.cos(a) * r; }
+      else if (h11(i) / 4294967295 < .23) { const k = Math.floor((h11(i) / 4294967295 - .2) / .03 * 13), b = k * 6.2832 / 13, th = b - .1 * Math.sin(b * 3 + 1) - .05 * Math.sin(b * 5), o = () => rnd() * 4 - 2; x = Math.cos(th) * 49 + o(); y = 47 + o(); z = Math.sin(th) * 49 + o(); }
+      else if (h11(i) / 4294967295 < .262) { const y0 = rnd() * 36, r = Math.sqrt(rnd()) * 3.4, th = rnd() * 6.2832; x = Math.cos(th) * r; y = y0; z = Math.sin(th) * r; }
+      else { let th, hy; do { th = rnd() * 6.2832; hy = rnd() * 1.2; } while (hy > .74 + .52 * spike(th) || (hy > .74 && rnd() > .6)); const r = 20 + 21 * hy ** 2.2 + 3 * hy + 9 * Math.exp(-hy * 15) + (rnd() - .5) * 4; x = Math.cos(th) * r; z = Math.sin(th) * r; y = hy * 38; }
+      a[j] = x + S[0] / 2; a[j + 1] = y + FL + .1; a[j + 2] = z + S[2] / 2; a[j + 3] = 3;
+    }
+    device.queue.writeBuffer(parts, 0, a);
+  }
+
+  /* ---- screen-sized targets, rebuilt when the window or the quality step changes */
+  let W = 0, HH = 0, T = null, scale = .76, OW = 0, OH = 0;
+  const BL = 6;
+  function targets() {
+    const cw = Math.max(1, innerWidth), ch = Math.max(1, innerHeight), dpr = Math.min(devicePixelRatio || 1, 2);
+    const cap = Math.min(dpr, Math.sqrt(1.25e6 / (cw * ch)));
+    canvas.width = Math.round(cw * Math.min(dpr, Math.max(1, cap * 1.25))); canvas.height = Math.round(ch * Math.min(dpr, Math.max(1, cap * 1.25)));
+    OW = Math.round(cw * cap); OH = Math.round(ch * cap); W = Math.max(64, Math.round(cw * cap * scale)); HH = Math.max(64, Math.round(ch * cap * scale));
+    if (T) T.all.forEach(t => t.destroy());
+    const all = [], mk = (w, h, f) => { const t = t2(Math.max(1, w), Math.max(1, h), f, TU.RENDER_ATTACHMENT); all.push(t); return t.createView(); };
+    const col = mk(W, HH, H), dep = mk(W, HH, 'r32float'), hi = [mk(OW, OH, H), mk(OW, OH, H)], b = [];
+    for (let i = 0; i < BL; i++) b.push(mk(OW >> i + 1, OH >> i + 1, H));
+    T = { all, col, dep, hi, b, fresh: true, taa: [0, 1].map(k => bg(pTaa, uB, col, dep, hi[1 - k], lin)), drop: bg(pDrop, uB, drops, dep), dn: b.map((_, i) => i ? bg(pD1, b[i - 1], lin) : [0, 1].map(k => bg(pD0, hi[k], lin))), up: b.slice(1).map(v => bg(pUp, v, lin)), post: [0, 1].map(k => bg(pPost, uB, hi[k], b[0], lin)) };
+  }
+  targets(); addEventListener('resize', targets);
+
+  /* ---- state */
+  if (matchMedia('(hover: none)').matches) document.getElementById('hint').textContent = 'Drag to push the liquid. Tap to let it crash.';
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let form = 0, burst = -1, nextIn = 10.5, mode = 0, prevMode = 0, wave = 999, simT = 0, last = 0, t0 = 0, yaw = 0, rk = 0;
+  const cur = JSON.parse(JSON.stringify(PAL[0]));
+  const ptr = { x: 0, y: 0, vx: 0, vy: 0, on: false, down: false, sx: 0, sy: 0, f: 0 };
+  canvas.addEventListener('pointerdown', e => { ptr.down = true; ptr.on = true; ptr.moved = false; ptr.sx = ptr.x = e.clientX; ptr.sy = ptr.y = e.clientY; ptr.lx = ptr.x; ptr.ly = ptr.y; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener('pointermove', e => { ptr.x = e.clientX; ptr.y = e.clientY; if (!ptr.on) { ptr.lx = ptr.x; ptr.ly = ptr.y; ptr.on = true; } if (Math.hypot(ptr.x - ptr.sx, ptr.y - ptr.sy) >= 5) ptr.moved = true; });
+  const up = e => { if (ptr.down && !ptr.moved && e.type === 'pointerup') crash(); if (ptr.down && ptr.moved) nextIn = Math.max(nextIn, 7); ptr.down = false; if (e.pointerType !== 'mouse') ptr.on = false; };
+  canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up); canvas.addEventListener('pointerleave', () => { if (!ptr.down) ptr.on = false; });
+  function crash() { if (burst < 0 || burst > 3.4) { burst = 0; } }
+  const btns = [...document.querySelectorAll('#modes button')];
+  btns.forEach((b, i) => b.addEventListener('click', () => { if (i === mode) return; prevMode = mode; mode = i; wave = 0; if (i === 2) pour = 2; nextIn = Math.max(nextIn, 6); btns.forEach((q, j) => q.setAttribute('aria-pressed', j === i)); }));
+
+  const ss = (a, b, x) => { x = Math.min(1, Math.max(0, (x - a) / (b - a))); return x * x * (3 - 2 * x); };
+  const nz = v => { const l = Math.hypot(...v); return v.map(x => x / l); };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  let soft = 0, fr = 0, pour = 2, fn = 0, prev = [[0, 0, 0, 0], [0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 0]], slow = 0, fast = 0, ema = 16, patience = 4;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (!t0) { t0 = last = now; }
+    const raw = now - last; last = now;
+    const dt = Math.min(raw / 1000, .1), t = (now - t0) / 1000;
+    if (!raw) return;
+    if (raw < 200) { // quality follows the frame rate, with hysteresis
+      ema += (raw - ema) * .06; slow = ema > 20.5 ? slow + dt : 0; fast = ema < 17.6 ? fast + dt : 0;
+      if (slow > 1 && scale > .5) { scale = Math.max(.5, scale * .87); slow = 0; ema = 17; patience = Math.min(30, patience * 1.6); targets(); }
+      else if (fast > patience && scale < .9) { scale = Math.min(.9, scale * 1.13); fast = 0; targets(); }
+    }
+    /* story: hold a form, crash, crown, next form */
+    const rate = calm ? .7 : t < 1.6 ? 1.8 : 1, adv = Math.min(dt, .034) * rate, sub = Math.max(1, Math.min(5, Math.ceil(adv * 120 - .1)));
+    if (burst >= 0) { burst += adv; if (burst > 6) { burst = -1; nextIn = 10; } } else if (!calm) { nextIn -= dt; if (nextIn <= 0) crash(); }
+    if (burst > 3.2 && !crash.done) { form = (form + 1) % 4; crash.done = true; } if (burst < 1) crash.done = false;
+    const inB = burst >= 0;
+    const hold = inB ? (burst < 3.2 ? 0 : ss(3.2, 5.4, burst)) : ss(-.1, .3, t);
+    const grav = inB ? (burst < .7 ? 150 : burst < 3.2 ? 30 : 30 * (1 - ss(3.2, 4.2, burst))) : 0;
+    const hit = inB ? 1 - ss(2.9, 3.4, burst) : 0;
+    const glow = inB ? ss(.35, .9, burst) * (1 - ss(1.6, 4.5, burst)) : 0;
+
+    soft += ((inB && burst > .1 ? 1 : 0) - soft) * (1 - Math.exp(-adv * (inB ? 7 : .45)));
+    wave += dt * 85; const k = 1 - Math.exp(-dt * 2.6), tgt = PAL[mode];
+    for (const n in cur) if (Array.isArray(cur[n])) cur[n].forEach((v, i) => { cur[n][i] += (tgt[n][i] - v) * k; }); else cur[n] += (tgt[n] - cur[n]) * k;
+
+    /* camera */
+    const asp = innerWidth / innerHeight, drift = calm ? 0 : 1;
+    yaw = drift * (.16 * Math.sin(t * .11) + .05 * Math.sin(t * .23)) ;
+    const dist0 = 205 - glow * 8, C = [S[0] / 2, FL, S[2] / 2];
+    const eye = [C[0] + Math.sin(yaw) * dist0, FL + 33 + drift * 2.5 * Math.sin(t * .17), C[2] + Math.cos(yaw) * dist0];
+    const look = [C[0], FL + (asp < 1 ? 21 : 29), C[2]], f = nz(look.map((v, i) => v - eye[i])), r = nz(cross(f, [0, 1, 0])), uu = cross(r, f);
+    const tanY = Math.max(98, 110 / asp) / 2 / 205, tanX = tanY * asp;
+
+    /* pointer as a ray with a velocity */
+    const nx = ptr.x / innerWidth * 2 - 1, ny = 1 - ptr.y / innerHeight * 2;
+    const pd = nz(f.map((v, i) => v + r[i] * nx * tanX + uu[i] * ny * tanY));
+    const u2w = 2 * tanY * 205 / innerHeight, dvx = ptr.on ? (ptr.x - (ptr.lx ?? ptr.x)) * u2w / dt : 0, dvy = ptr.on ? -(ptr.y - (ptr.ly ?? ptr.y)) * u2w / dt : 0;
+    ptr.lx = ptr.x; ptr.ly = ptr.y; const ks = 1 - Math.exp(-dt * 22);
+    ptr.vx += (dvx - ptr.vx) * ks; ptr.vy += (dvy - ptr.vy) * ks;
+    const sp = Math.hypot(ptr.vx, ptr.vy), lim = Math.min(1, 110 / (sp + 1e-3));
+    const want = ptr.on ? (ptr.down && ptr.moved ? 26 : 5) * ss(2, 30, sp) : 0; ptr.f += (want - ptr.f) * ks;
+
+    /* clock */
+    simT += adv;
+    const c = cur, L = nz([-.42, 1, -.38]);
+    const set = (i, a, w) => { uD.set(a, i * 4); if (w !== undefined) uD[i * 4 + 3] = w; };
+    set(0, eye, c.ex * ss(-.1, .6, t) * (1 + glow * .12)); set(1, r, tanX); set(2, uu, tanY); set(3, f, 0);
+    set(4, [W, HH, 1 / W, 1 / HH]); set(5, [simT, adv / sub, 950, 2 + 8 * soft]); set(6, [form, pour > 0 ? 1 : 0, (sub - 1) * .5 * adv / sub, soft]); pour--;
+    set(7, [burst, hold, grav, hit]); set(8, eye, ptr.down && ptr.moved ? 8 : 0); set(9, pd, ptr.down ? 13 : 9);
+    set(10, r.map((v, i) => (v * ptr.vx + uu[i] * ptr.vy) * lim), ptr.f); set(11, [prevMode, mode, wave, 0]);
+    set(12, L, 0); set(13, c.absorb, 0); const gl = 1 + glow * .4;
+    set(14, c.dTop.map(v => v * gl), 0); set(15, c.dLow.map(v => v * gl), .205); set(16, c.bg, 0); set(17, c.hor.map(v => v * gl), 0);
+    set(18, c.sL, c.ca); set(19, c.sR, 0); set(20, c.key, c.li * (1 + glow * .8)); 
+    const hal = (n, b) => { let f = 1, r = 0; while (n) { f /= b; r += f * (n % b); n = Math.floor(n / b); } return r; };
+    fn = fn % 16 + 1; set(21, [hal(fn, 2) - .5, hal(fn, 3) - .5, T.fresh ? 0 : 1, 0]); T.fresh = false;
+    set(22, prev[0]); set(23, prev[1]); set(24, prev[2]); set(25, prev[3]); set(26, c.fill, 0); set(27, c.glow, 0);
+    prev = [[...eye, 0], [...r, tanX], [...uu, tanY], [...f, 0]];
+    device.queue.writeBuffer(uB, 0, uD);
+
+    const e = device.createCommandEncoder(); let p = e.beginComputePass();
+    const run = (pipe, g, x, y = 1, z = 1) => { p.setPipeline(pipe); p.setBindGroup(0, g); p.dispatchWorkgroups(x, y, z); };
+    const ind = (pipe, g, a) => { p.setPipeline(pipe); p.setBindGroup(0, g); p.dispatchWorkgroupsIndirect(a, 0); };
+    for (let i = 0; i < sub; i++) {
+      run(pP2G, G.p2g, N / 64); run(pReset, G.rs, 1); run(pList, G.ls, Math.ceil(prod(SB) / 64)); ind(pGrid, G.grid, sArg); run(pG2P, G.g2p, N / 64);
+    }
+    run(pResetD, G.rd, 1); run(pSplat, G.splat, N / 64); run(pReset2, G.rv, 1); run(pVList, G.lv, Math.ceil(prod(VB) / 64)); ind(pRes, G.res, vArg); ind(pBlur, G.blur, vArg);
+    if (soft > .02) G.soft.forEach(g => ind(pSoft, g, vArg));
+    run(pSpray, G.spray, N / 64);
+    const d4 = D.map(v => v / 4); run(pDx, G.dx, ...d4); run(pDy, G.dy, ...d4); run(pDz, G.dz, ...d4);
+    run(pRip, G.rip[rk ^= 1], RP / 8, RP / 8);
+    if (fr ^= 1) { run(pCaus, G.caus, CA / 8, CA / 8); run(pCr, G.cr, CA / 8, CA / 8); run(pCb, G.cb, CA / 8, CA / 8); }   // caustics at half rate
+    p.end();
+    const pass = (views, load, fn) => { const q = e.beginRenderPass({ colorAttachments: views.map(view => ({ view, loadOp: load, storeOp: 'store', clearValue: [0, 0, 0, 1] })) }); fn(q); q.end(); };
+    const full = (pipe, g) => q => { q.setPipeline(pipe); q.setBindGroup(0, g); q.draw(3); };
+    pass([T.col, T.dep], 'clear', full(pMain, G.main));
+    pass([T.col], 'load', q => { q.setPipeline(pDrop); q.setBindGroup(0, T.drop); q.drawIndirect(dArg, 0); });
+    const hk = fn & 1; pass([T.hi[hk]], 'clear', full(pTaa, T.taa[hk]));
+    T.b.forEach((v, i) => pass([v], 'clear', full(i ? pD1 : pD0, i ? T.dn[i] : T.dn[0][hk])));
+    for (let i = BL - 2; i >= 0; i--) pass([T.b[i]], 'load', full(pUp, T.up[i]));
+    pass([ctx.getCurrentTexture().createView()], 'clear', full(pPost, T.post[hk]));
+    device.queue.submit([e.finish()]);
+  }
+  requestAnimationFrame(frame);
+}
+main().catch(e => { msg(NOGPU); console.error(e); });
+</script>
+</body>
+</html>
